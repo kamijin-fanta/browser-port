@@ -644,7 +644,8 @@ if (!window.__BrowserPort_listener) {
   }
 
   function announceVideoSource() {
-    if (!currentPlayerId || !captureActive || !videoWatchSupported
+    if (!currentPlayerId || !captureActive || !videoWatchSupported || !controlMediaId
+      || !capturedVideoIsCurrent(videoElement)
       || !webSocket || webSocket.readyState !== WebSocket.OPEN
       || !encoder || encoder.state !== 'configured' || announcedVideoEncoder === encoder) return;
     webSocket.send(JSON.stringify({
@@ -1126,6 +1127,15 @@ if (!window.__BrowserPort_listener) {
 
   function handleEncodedChunk(chunk, metadata) {
     if (!webSocket || webSocket.readyState !== WebSocket.OPEN) return;
+    // An encoder may deliver an already queued callback before the DOM's
+    // recapture timer runs. Retire the old video watch before more packets.
+    if (!controlMediaId || !capturedVideoIsCurrent(videoElement)) {
+      controlMediaId = null;
+      retireVideoSource();
+      retireAudioSource();
+      if (!recaptureTimer) scheduleRecapture();
+      return;
+    }
 
     if (metadata && metadata.decoderConfig) {
       const config = metadata.decoderConfig;
@@ -1800,6 +1810,7 @@ if (!window.__BrowserPort_listener) {
         // Keep the original source pin until startCapture binds a fresh
         // decoder and media ID, even if the next source already has metadata.
         controlMediaId = null;
+        retireVideoSource();
         scheduleRecapture();
       }
     }

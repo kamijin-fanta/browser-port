@@ -91,11 +91,12 @@ test('track timestamp pacing is not reset by callback-only seek state', () => {
 function encoderFixture() {
   const checks = [];
   const configured = [];
+  let selectedVideo;
   const encoders = [];
   const sent = [];
   const ctx = {
     console,
-    document: { body: {}, addEventListener() {} },
+    document: { body: {}, addEventListener() {}, querySelector: () => selectedVideo },
     MutationObserver: class { observe() {} },
     chrome: { runtime: { onMessage: { addListener() {} }, sendMessage: () => Promise.resolve() } },
     performance: { now: () => 1 },
@@ -108,6 +109,7 @@ function encoderFixture() {
       configure(config) { configured.push([encoders.indexOf(this), config.width]); this.state = 'configured'; }
       close() { this.state = 'closed'; }
     },
+    selectVideo: video => { selectedVideo = video; },
     check: video => new Promise(resolve => checks.push(() => resolve({
       codec: 'avc1.42002A', width: video.videoWidth, height: 180,
     }))),
@@ -120,10 +122,15 @@ function encoderFixture() {
   captureActive = true;
   globalThis.videoEncoding = {
     begin: (player, width) => {
-      videoElement = { videoWidth: width, requestVideoFrameCallback: () => 1 };
+      videoElement = { videoWidth: width, currentSrc: 'fixture-' + player, requestVideoFrameCallback: () => 1 };
+      selectVideo(videoElement);
+      lastVideoSrc = videoElement.currentSrc;
+      currentCaptureId = 'capture-' + player;
+      controlMediaId = 'media-' + player;
       currentPlayerId = player;
       return startEncoding();
     },
+    replaceSource: (src = 'replacement-before-recapture') => { videoElement.currentSrc = src; },
     retire: () => { retireVideoSource(); encoder.close(); },
     optIn: () => { videoWatchSupported = true; announceVideoSource(); },
   };
@@ -224,4 +231,36 @@ test('scoped announcements begin only after Agent opt-in and end before retiring
   await second;
   assert.deepEqual(notices().map(entry => [entry.playerId, entry.state]),
     [[1, 'start'], [1, 'stop'], [2, 'start']]);
+});
+
+
+test('a replacement source retires its old video watch before another encoded packet', async () => {
+  const f = encoderFixture();
+  const old = f.begin(1, 320);
+  f.checks[0]();
+  await old;
+  f.optIn();
+  const frame = { byteLength: 1, copyTo: dest => dest.set([1]), type: 'key', timestamp: 42 };
+  const notices = () => f.sent.filter(packet => typeof packet === 'string').map(packet => JSON.parse(packet))
+    .filter(m => m.type === 'video-source-v1').map(m => [m.playerId, m.state]);
+  const pixels = () => f.sent.filter(packet => typeof packet !== 'string');
+  f.encoders[0].output(frame);
+  assert.equal(pixels().length, 1);
+  f.replaceSource();
+  f.encoders[0].output(frame);
+  f.optIn();
+  f.encoders[0].output(frame);
+  f.replaceSource('fixture-1');
+  f.optIn();
+  f.encoders[0].output(frame);
+  assert.deepEqual(notices(), [[1, 'start'], [1, 'stop']]);
+  assert.equal(pixels().length, 1, 'replacement packets cannot use the old watch');
+
+  f.retire();
+  const fresh = f.begin(1, 640);
+  f.checks[1]();
+  await fresh;
+  f.encoders[1].output(frame);
+  assert.deepEqual(notices(), [[1, 'start'], [1, 'stop'], [1, 'start']]);
+  assert.equal(pixels().length, 2);
 });
