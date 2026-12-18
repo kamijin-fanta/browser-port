@@ -50,6 +50,7 @@ if (!window.__BrowserPort_listener) {
   let encoder = null;
   let webSocket = null;
   let currentPlayerId = null;
+  let currentCaptureId = null;
   let frameCallbackHandle = null;
   let trackProcessor = null;
   let trackReader = null;
@@ -97,16 +98,31 @@ if (!window.__BrowserPort_listener) {
   // Listen for messages from background
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     switch (message.type) {
+      case 'PREPARE_CAPTURE':
+        sendResponse({ ok: captureReady() });
+        return false;
       case 'START_CAPTURE':
+        if (typeof message.captureId !== 'string' || (message.requireReady && !captureReady())) {
+          sendResponse({ ok: false });
+          return false;
+        }
         captureActive = true;
         applyRuntimeSettings(message.settings);
         cleanup();
         currentPlayerId = message.playerId;
-        connectWebSocket();
-        startCapture();
-        sendResponse({ ok: true });
+        currentCaptureId = message.captureId;
+        // If opening this player's source throws before startup, do not
+        // acknowledge it and withdraw the previous player's remote slot.
+        const started = startCapture();
+        if (!started) {
+          captureActive = false;
+          cleanup();
+          currentCaptureId = null;
+        }
+        sendResponse({ ok: started });
         return false;
       case 'UPDATE_SETTINGS':
+        if (message.captureId !== currentCaptureId) return false;
         applyRuntimeSettings(message.settings);
         if (captureActive && currentPlayerId !== null) {
           cleanup(true, false);
@@ -116,7 +132,9 @@ if (!window.__BrowserPort_listener) {
         sendResponse({ ok: true });
         return false;
       case 'STOP_CAPTURE':
+        if (message.captureId !== currentCaptureId) return false;
         captureActive = false;
+        currentCaptureId = null;
         cleanup();
         sendResponse({ ok: true });
         return false;
@@ -314,18 +332,23 @@ if (!window.__BrowserPort_listener) {
     }
   }
 
+  function captureReady() {
+    const video = findVideo();
+    return Boolean(video && video.readyState >= 2 && !video.error);
+  }
+
   function startCapture() {
     try {
       const video = findVideo();
       if (!video) {
         console.log('[BrowserPort] Waiting for video element');
         scheduleRecapture();
-        return;
+        return false;
       }
       if (video.readyState < 2) {
         // Wait for video to be ready
         video.addEventListener('loadeddata', () => startCapture(), { once: true });
-        return;
+        return false;
       }
 
       if (videoElement !== video) {
@@ -368,9 +391,11 @@ if (!window.__BrowserPort_listener) {
 
       connectWebSocket();
       maybeStartEncoding();
+      return true;
     } catch (err) {
       console.error('[BrowserPort] Failed to capture:', err);
       reportStatus('error', err.message);
+      return false;
     }
   }
 
@@ -1576,6 +1601,7 @@ if (!window.__BrowserPort_listener) {
     chrome.runtime.sendMessage({
       type: 'STREAM_STATUS',
       playerId: currentPlayerId,
+      captureId: currentCaptureId,
       status,
       error,
       stats,

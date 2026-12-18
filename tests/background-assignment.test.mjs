@@ -1,0 +1,165 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { runInNewContext } from 'node:vm';
+
+const source = readFileSync(new URL('../extention/background.js', import.meta.url), 'utf8');
+const popup = 'chrome-extension://fixture/popup.html';
+const page = id => 'https://video.example/watch/' + id;
+const activeTab = id => ({ id, url: page(id), status: 'complete' });
+const tick = () => new Promise(setImmediate);
+
+function fixture() {
+  let listener, update, remove, selected = activeTab(11);
+  const calls = [];
+  const hook = {};
+  class Socket {
+    static CONNECTING = 0;
+    static OPEN = 1;
+    static CLOSED = 3;
+    readyState = Socket.CONNECTING;
+  }
+  const ctx = {
+    console: { log() {}, warn() {} },
+    crypto: { randomUUID },
+    setInterval() {},
+    setTimeout() {},
+    clearTimeout() {},
+    WebSocket: Socket,
+    chrome: {
+      storage: { local: { async get() { return {}; } } },
+      runtime: {
+        getURL: () => popup,
+        onMessage: { addListener(fn) { listener = fn; } },
+      },
+      tabs: {
+        query: async () => [selected],
+        onRemoved: { addListener(fn) { remove = fn; } },
+        onReplaced: { addListener() {} },
+        onUpdated: { addListener(fn) { update = fn; } },
+        async sendMessage(tabId, message, target) {
+          calls.push([message.type, tabId, target?.documentId, message.captureId]);
+          return hook.message?.(tabId, message, target) ?? { ok: true };
+        },
+      },
+      scripting: {
+        async executeScript(request) {
+          const { tabId } = request.target;
+          assert.equal(request.target.frameIds.join(','), '0');
+          calls.push(['inject', tabId]);
+          return hook.inject?.(tabId) ?? [{ frameId: 0, documentId: 'doc-' + tabId }];
+        },
+      },
+    },
+  };
+  runInNewContext(source, ctx);
+  const request = (message, sender = { url: popup }) => new Promise(resolve => {
+    if (!listener(message, sender, resolve)) resolve(undefined);
+  });
+  const assign = (id, player) => request({ type: 'ASSIGN_PLAYER', tabId: id, playerId: player, pageUrl: page(id) });
+  const assignments = async () => (await request({ type: 'GET_STATUS' })).assignments;
+  return { calls, hook, request, assign, assignments, update, remove, select: id => { selected = activeTab(id); } };
+}
+
+async function seeded() {
+  const f = fixture();
+  assert.equal((await f.assign(11, 1)).success, true);
+  f.select(12);
+  assert.equal((await f.assign(12, 2)).success, true);
+  f.select(13);
+  f.calls.length = 0;
+  return f;
+}
+
+test('a permission or readiness failure preserves both old captures', async () => {
+  for (const failure of ['script', 'ready', 'start']) {
+    const f = await seeded();
+    f.hook.inject = () => {
+      if (failure === 'script') throw new Error('Cannot access contents');
+    };
+    f.hook.message = (_tab, m) => {
+      if ((failure === 'ready' && m.type === 'PREPARE_CAPTURE')
+          || (failure === 'start' && m.type === 'START_CAPTURE')) {
+        return { ok: false };
+      }
+    };
+    const r = await f.assign(13, 1);
+    assert.equal(r.success, false);
+    const state = await f.assignments();
+    assert.equal(state[1].tabId, 11);
+    assert.equal(state[2].tabId, 12);
+    assert.deepEqual(f.calls.filter(([type, id]) => type === 'STOP_CAPTURE' && id !== 13), []);
+  }
+});
+
+test('acknowledged handoff retires only the old targeted document', async () => {
+  const f = await seeded();
+  const old = (await f.assignments())[1];
+  assert.equal((await f.assign(13, 1)).success, true);
+  assert.deepEqual(f.calls.map(e => e.slice(0, 3)), [
+    ['inject', 13], ['PREPARE_CAPTURE', 13, 'doc-13'],
+    ['START_CAPTURE', 13, 'doc-13'], ['STOP_CAPTURE', 11, 'doc-11'],
+  ]);
+  assert.equal(f.calls[3][3], old.captureId);
+  const state = await f.assignments();
+  assert.equal(state[1].tabId, 13);
+  assert.equal(state[2].tabId, 12);
+  await f.request({ type: 'STREAM_STATUS', playerId: 1, captureId: old.captureId, status: 'error' },
+    { tab: { id: 11 }, documentId: 'doc-11' });
+  assert.equal((await f.assignments())[1].status, 'capturing');
+  f.select(13);
+  f.calls.length = 0;
+  assert.equal((await f.assign(13, 3)).success, true);
+  assert.deepEqual(f.calls.filter(([type]) => type === 'STOP_CAPTURE'), []);
+  assert.equal((await f.assignments())[1].tabId, null);
+  assert.equal((await f.assignments())[3].tabId, 13);
+});
+
+test('navigation during startup retires the attempted capture, not the old player', async () => {
+  const f = await seeded();
+  let release;
+  f.hook.message = (_tab, m) => {
+    if (m.type === 'START_CAPTURE') return new Promise(resolve => { release = resolve; });
+  };
+  const pending = f.assign(13, 1);
+  await tick();
+  assert.ok(release);
+  f.update(13, { status: 'loading' });
+  f.update(13, { status: 'complete' });
+  release({ ok: true });
+  assert.equal((await pending).success, false);
+  assert.deepEqual(f.calls.filter(e => e[0] === 'STOP_CAPTURE').map(e => e.slice(0, 3)), [
+    ['STOP_CAPTURE', 13, 'doc-13'],
+  ]);
+  const state = await f.assignments();
+  assert.equal(state[1].tabId, 11);
+  assert.equal(state[2].tabId, 12);
+});
+
+test('a changed active tab receives no startup and a page cannot request an assignment', async () => {
+  const f = await seeded();
+  f.hook.inject = () => { f.select(12); };
+  assert.equal((await f.assign(13, 1)).success, false);
+  assert.deepEqual(f.calls, [['inject', 13]]);
+  assert.equal(await f.request({ type: 'ASSIGN_PLAYER', tabId: 12, playerId: 1 },
+    { url: page(12), tab: { id: 12 } }), undefined);
+  assert.equal((await f.assignments())[1].tabId, 11);
+});
+
+test('stopping an attempt while it waits cannot resurrect that player', async () => {
+  const f = await seeded();
+  let release;
+  f.hook.message = (_tab, m) => {
+    if (m.type === 'START_CAPTURE') return new Promise(resolve => { release = resolve; });
+  };
+  const pending = f.assign(13, 1);
+  await tick();
+  assert.ok(release);
+  assert.equal((await f.request({ type: 'UNASSIGN_PLAYER', playerId: 1 })).success, true);
+  release({ ok: true });
+  assert.equal((await pending).success, false);
+  const state = await f.assignments();
+  assert.equal(state[1].tabId, null);
+  assert.equal(state[2].tabId, 12);
+});

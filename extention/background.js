@@ -2,6 +2,8 @@
 // Multi-player assignment management (full feature).
 
 const SETTINGS_STORAGE_KEY = 'browserPortSettings';
+let pendingAssignment = null;
+let assignmentRevision = 0;
 
 const DEFAULT_SETTINGS = {
   wsUrl: 'ws://127.0.0.1:1844',
@@ -263,13 +265,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       return true;
 
     case 'ASSIGN_PLAYER':
+      if (sender.url !== chrome.runtime.getURL('popup.html')) return false;
       settingsReady
-        .then(() => handleAssignPlayer(message.tabId, message.playerId))
+        .then(() => handleAssignPlayer(message.tabId, message.playerId, message.pageUrl))
         .then(result => sendResponse(result))
         .catch(err => sendResponse({ success: false, error: err.message }));
       return true;
 
     case 'UNASSIGN_PLAYER':
+      if (sender.url !== chrome.runtime.getURL('popup.html')) return false;
       handleUnassignPlayer(message.playerId)
         .then(result => sendResponse(result))
         .catch(err => sendResponse({ success: false, error: err.message }));
@@ -291,58 +295,96 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 });
 
-async function handleAssignPlayer(tabId, playerId) {
-  for (const [pid, assignment] of Object.entries(state.assignments)) {
-    if (assignment.tabId === tabId && Number(pid) !== playerId) {
-      await handleUnassignPlayer(Number(pid));
-    }
-  }
+const TAB_CHANGED = 'The selected tab changed or is still loading. Reopen BrowserPort on the playing tab.';
+const TAB_UNAVAILABLE = 'Cannot prepare this tab. Wait for playback, then reopen BrowserPort on that tab.';
 
-  if (
-    state.assignments[playerId].tabId !== null
-    && state.assignments[playerId].tabId !== tabId
-  ) {
-    await handleUnassignPlayer(playerId);
+function knownPlayer(playerId) {
+  return Number.isInteger(playerId) && Object.hasOwn(state.assignments, playerId);
+}
+
+async function handleAssignPlayer(tabId, playerId, pageUrl) {
+  if (!knownPlayer(playerId) || !Number.isInteger(tabId) || tabId < 0 || !pageUrl) {
+    return { success: false, error: TAB_CHANGED };
   }
+  if (pendingAssignment) return { success: false, error: 'Another assignment is being prepared.' };
+
+  const attempt = { tabId, revision: assignmentRevision };
+  pendingAssignment = attempt;
+  let candidate;
+  const isCurrent = () => attempt.revision === assignmentRevision;
+  const isSelected = async () => {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    return isCurrent() && tab?.id === tabId && tab.url === pageUrl && tab.status === 'complete';
+  };
 
   try {
-    await chrome.scripting.executeScript({
-      target: { tabId },
+    if (!await isSelected()) return { success: false, error: TAB_CHANGED };
+    // Preparing a replacement must never start capture or stop another tab.
+    const [injection] = await chrome.scripting.executeScript({
+      target: { tabId, frameIds: [0] },
       files: ['content.js'],
     });
+    if (!injection?.documentId || injection.frameId !== 0 || !await isSelected()) {
+      return { success: false, error: TAB_CHANGED };
+    }
+    const documentId = injection.documentId;
+    const options = { documentId };
+    const ready = await chrome.tabs.sendMessage(tabId, { type: 'PREPARE_CAPTURE' }, options);
+    if (!ready?.ok) return { success: false, error: TAB_UNAVAILABLE };
+    if (!await isSelected()) return { success: false, error: TAB_CHANGED };
 
-    await chrome.tabs.sendMessage(tabId, {
+    const captureId = crypto.randomUUID();
+    candidate = { tabId, documentId, captureId, status: 'capturing', stats: null };
+    const started = await chrome.tabs.sendMessage(tabId, {
       type: 'START_CAPTURE',
       playerId,
       settings: state.settings,
-    });
+      captureId,
+      requireReady: true,
+    }, options);
+    if (!started?.ok || !isCurrent()) {
+      await stopAssignment(candidate);
+      return { success: false, error: isCurrent() ? TAB_UNAVAILABLE : TAB_CHANGED };
+    }
 
-    state.assignments[playerId] = {
-      tabId,
-      status: 'capturing',
-      stats: null,
-    };
+    const displaced = [];
+    for (const [id, assignment] of Object.entries(state.assignments)) {
+      if (assignment.tabId === null || (Number(id) !== playerId && assignment.tabId !== tabId)) continue;
+      state.assignments[id] = createIdleAssignment();
+      // Capture in the same document was replaced by START_CAPTURE. The
+      // old grant must not stop the new capture in that same tab.
+      if (assignment.tabId !== tabId || assignment.documentId !== documentId) {
+        displaced.push(assignment);
+      }
+    }
+    state.assignments[playerId] = candidate;
+    await Promise.all(displaced.map(stopAssignment));
     return { success: true };
-  } catch (err) {
-    console.error(`Failed to assign player ${playerId}:`, err);
-    return { success: false, error: err.message };
+  } catch {
+    if (candidate) await stopAssignment(candidate);
+    return { success: false, error: isCurrent() ? TAB_UNAVAILABLE : TAB_CHANGED };
+  } finally {
+    pendingAssignment = null;
+  }
+}
+
+async function stopAssignment(assignment) {
+  try {
+    await chrome.tabs.sendMessage(assignment.tabId, {
+      type: 'STOP_CAPTURE', captureId: assignment.captureId,
+    }, { documentId: assignment.documentId });
+  } catch {
+    // A stopped or navigated-away document may no longer exist. Never
+    // send the stop to a different page that happens to reuse its tab ID.
   }
 }
 
 async function handleUnassignPlayer(playerId) {
+  if (!knownPlayer(playerId)) return { success: false };
   const assignment = state.assignments[playerId];
-  if (!assignment || assignment.tabId === null) {
-    state.assignments[playerId] = createIdleAssignment();
-    return { success: true };
-  }
-
-  try {
-    await chrome.tabs.sendMessage(assignment.tabId, { type: 'STOP_CAPTURE' });
-  } catch (err) {
-    console.warn(`Failed to send STOP_CAPTURE to player ${playerId}:`, err.message);
-  }
-
+  assignmentRevision++;
   state.assignments[playerId] = createIdleAssignment();
+  if (assignment.tabId !== null) await stopAssignment(assignment);
   return { success: true };
 }
 
@@ -366,7 +408,8 @@ async function handleSaveSettings(rawSettings) {
           await chrome.tabs.sendMessage(assignment.tabId, {
             type: 'UPDATE_SETTINGS',
             settings: normalized,
-          });
+            captureId: assignment.captureId,
+          }, { documentId: assignment.documentId });
         } catch (err) {
           console.warn('[BrowserPort] Failed to push settings to tab:', assignment.tabId, err);
         }
@@ -377,11 +420,14 @@ async function handleSaveSettings(rawSettings) {
 }
 
 function handleStreamStatus(message, sender) {
-  const { playerId, status, error, stats } = message;
-  if (!playerId || !state.assignments[playerId]) return;
+  const { playerId, status, error, stats, captureId } = message;
+  if (!knownPlayer(playerId)) return;
+  const assignment = state.assignments[playerId];
+  if (assignment.tabId !== sender.tab?.id || !assignment.documentId
+      || assignment.documentId !== sender.documentId || assignment.captureId !== captureId) return;
 
   if (stats) {
-    state.assignments[playerId].stats = normalizeStats(stats);
+    assignment.stats = normalizeStats(stats);
   }
 
   if (status === 'error' || status === 'ended') {
@@ -392,33 +438,20 @@ function handleStreamStatus(message, sender) {
   }
 }
 
-chrome.tabs.onRemoved.addListener((tabId) => {
-  for (const [pid, assignment] of Object.entries(state.assignments)) {
+function retireTab(tabId) {
+  if (pendingAssignment?.tabId === tabId) assignmentRevision++;
+  for (const [id, assignment] of Object.entries(state.assignments)) {
     if (assignment.tabId === tabId) {
-      state.assignments[pid] = createIdleAssignment();
-      console.log(`Player ${pid}: tab ${tabId} closed, unassigned`);
+      state.assignments[id] = createIdleAssignment();
+      void stopAssignment(assignment);
     }
   }
-});
+}
 
+chrome.tabs.onRemoved.addListener(retireTab);
+chrome.tabs.onReplaced.addListener((_added, removed) => retireTab(removed));
 chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
-  if (changeInfo.status !== 'complete') return;
-  const entry = Object.entries(state.assignments).find(
-    ([, assignment]) => assignment.tabId === tabId,
-  );
-  if (!entry) return;
-
-  const playerId = Number(entry[0]);
-  chrome.scripting.executeScript({
-    target: { tabId },
-    files: ['content.js'],
-  }).then(() => {
-    chrome.tabs.sendMessage(tabId, {
-      type: 'START_CAPTURE',
-      playerId,
-      settings: state.settings,
-    });
-  }).catch((err) => {
-    console.warn(`Failed to re-inject content script for player ${playerId}:`, err);
-  });
+  // Reload/navigation ends the document's selection. Same-document
+  // player changes are handled by the content script as before.
+  if (changeInfo.status === 'loading') retireTab(tabId);
 });

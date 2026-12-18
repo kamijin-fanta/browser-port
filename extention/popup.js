@@ -424,7 +424,7 @@ async function onPlayerClick(playerId, isActive, isCurrentTab) {
   }
 
   chrome.runtime.sendMessage(
-    { type: 'ASSIGN_PLAYER', tabId: currentTab.id, playerId },
+    { type: 'ASSIGN_PLAYER', tabId: currentTab.id, playerId, pageUrl: currentTab.url },
     (response) => {
       if (response?.success) {
         refreshState();
