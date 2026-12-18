@@ -94,6 +94,10 @@ jobs:
       - name: Build Windows Installer + Standalone
         if: matrix.os_name == 'windows'
         shell: pwsh
+        env:
+          # ndi 0.1.2 copies its runtime relative to Cargo's old OUT_DIR.
+          # Remove this compatibility switch when that dependency is replaced.
+          __CARGO_TEMPORARY_BUILD_DIR_NEW_LAYOUT_OPT_OUT: '1'
         run: |
           ./agent/installer/windows/build-msi.ps1 `
             -Target "${{ matrix.target }}" `
@@ -104,6 +108,10 @@ jobs:
       - name: Build Linux Installer + Standalone
         if: matrix.os_name == 'linux'
         shell: bash
+        env:
+          # ndi 0.1.2 copies its runtime relative to Cargo's old OUT_DIR.
+          # Remove this compatibility switch when that dependency is replaced.
+          __CARGO_TEMPORARY_BUILD_DIR_NEW_LAYOUT_OPT_OUT: '1'
         run: |
           chmod +x ./agent/installer/linux/build-tar.sh
           OUTPUT_DIR="$PWD/agent/target/dist" \
