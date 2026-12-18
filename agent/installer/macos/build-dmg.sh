@@ -27,6 +27,7 @@ BUILD_BIN="$AGENT_DIR/target/$TARGET_TRIPLE/release/browser-port"
 SYPHON_FRAMEWORK_SOURCE="$AGENT_DIR/target/release/Frameworks/Syphon.framework"
 EXTENSION_ICON_SOURCE="$REPO_DIR/icons/trimed@4x.png"
 CODESIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
+mkdir -p "$AGENT_DIR/target"
 ICONSET_DIR="$(mktemp -d "$AGENT_DIR/target/browser-port-iconset.XXXXXX.iconset")"
 STAGING_DIR="$(mktemp -d "$AGENT_DIR/target/browser-port-dmg.XXXXXX")"
 
