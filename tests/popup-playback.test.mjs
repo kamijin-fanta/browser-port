@@ -224,7 +224,10 @@ test('YouTube native grants are revoked even for a transient ad on the same medi
   assert.equal(pauses, 2, 'only explicit new approval works');
   events.get('yt-navigate-start')();
   assert.equal(ctx.grant(request).ok, false, 'pending navigation can reuse the same URL');
-  assert.equal(transcript.at(-1).token, null);
+  assert.equal(transcript.at(-2).type, 'video-control-grant-v1');
+  assert.equal(transcript.at(-2).token, null);
+  assert.equal(transcript.at(-1).type, 'video-source-v1');
+  assert.equal(transcript.at(-1).state, 'stop');
   await ctx.command(cmd(next), socket);
   assert.equal(pauses, 2);
 });

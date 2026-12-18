@@ -211,16 +211,25 @@ if (!window.__BrowserPort_listener) {
 
   // --- Auto-recapture: MutationObserver ---
   let recaptureTimer = null;
+  function cancelScheduledRecapture() {
+    if (recaptureTimer === null) return;
+    clearTimeout(recaptureTimer);
+    recaptureTimer = null;
+  }
+
   function scheduleRecapture() {
     const captureId = currentCaptureId;
-    if (!isCurrentCapture(captureId)) return;
-    if (recaptureTimer) clearTimeout(recaptureTimer);
-    recaptureTimer = setTimeout(() => {
-      if (!isCurrentCapture(captureId)) return;
+    if (!isCurrentCapture(captureId) || youtubeNavigationPending) return;
+    cancelScheduledRecapture();
+    const timer = setTimeout(() => {
+      if (recaptureTimer !== timer) return;
+      recaptureTimer = null;
+      if (!isCurrentCapture(captureId) || youtubeNavigationPending) return;
       console.log('[BrowserPort] Recapturing after video change');
       cleanup(true, true); // keepPlayerId = true, keepWebSocket = true
       startCapture();
     }, 500);
+    recaptureTimer = timer;
   }
 
   const observer = new MutationObserver((mutations) => {
@@ -239,7 +248,11 @@ if (!window.__BrowserPort_listener) {
     if (!isYouTube()) return;
     youtubeNavigationPending = true;
     preparedCapture = null;
-    clearNativeGrant();
+    cancelScheduledRecapture();
+    // YouTube may keep the old URL, video and MediaSource during a route
+    // transition. Only a fresh binding can publish pictures and playhead.
+    controlMediaId = null;
+    retireVideoSource();
     retireAudioSource();
   });
   document.addEventListener('yt-navigate-finish', () => {
@@ -380,7 +393,7 @@ if (!window.__BrowserPort_listener) {
   }
 
   function ensureCaptureForPlayback(reason) {
-    if (!captureActive || !currentPlayerId) return;
+    if (!captureActive || !currentPlayerId || youtubeNavigationPending) return;
     if (!videoElement) {
       scheduleRecapture();
       return;
@@ -418,7 +431,8 @@ if (!window.__BrowserPort_listener) {
   }
 
   function capturedVideoIsCurrent(video) {
-    return documentActive && video && video === videoElement && findVideo() === video
+    return documentActive && !youtubeNavigationPending
+      && video && video === videoElement && findVideo() === video
       && getVideoSrc(video) === lastVideoSrc && video.srcObject === lastVideoStream;
   }
 
@@ -570,7 +584,7 @@ if (!window.__BrowserPort_listener) {
 
   function startCapture() {
     const captureId = currentCaptureId;
-    if (!isCurrentCapture(captureId)) return false;
+    if (!isCurrentCapture(captureId) || youtubeNavigationPending) return false;
     try {
       const video = findVideo();
       if (!video) {
@@ -597,7 +611,6 @@ if (!window.__BrowserPort_listener) {
       scopedAudioCapturePage = location.href;
       audioTrack = null;
       attachVideoListeners(videoElement);
-      startPlaybackReporter();
       startStatusReporter();
       if (captureStreamSupported) {
         mediaStream = video.captureStream?.(ENCODE.targetFps) || video.captureStream();
@@ -638,6 +651,7 @@ if (!window.__BrowserPort_listener) {
       connectWebSocket();
       maybeStartEncoding();
       controlMediaId = String(++controlMediaRevision);
+      startPlaybackReporter();
       return true;
     } catch (err) {
       console.error('[BrowserPort] Failed to capture:', err);
@@ -1823,8 +1837,8 @@ if (!window.__BrowserPort_listener) {
   function reportPlayback(force) {
     if (nativeGrant && !isNativeGrantCurrent(nativeGrant)) clearNativeGrant();
     if (audioScope && !scopedAudioMediaIsCurrent(audioScope)) retireAudioSource();
-    if (!videoElement || !webSocket || webSocket.readyState !== WebSocket.OPEN) return;
-    if (!currentPlayerId) return;
+    if (!currentPlayerId || !controlMediaId || !capturedVideoIsCurrent(videoElement)
+      || !webSocket || webSocket.readyState !== WebSocket.OPEN) return;
 
     const duration = Number.isFinite(videoElement.duration) ? videoElement.duration : null;
     const currentTime = Number.isFinite(videoElement.currentTime)
@@ -1910,10 +1924,7 @@ if (!window.__BrowserPort_listener) {
   }
 
   function cleanup(keepPlayerId = false, keepWebSocket = false) {
-    if (recaptureTimer) {
-      clearTimeout(recaptureTimer);
-      recaptureTimer = null;
-    }
+    cancelScheduledRecapture();
     stopReconnectTimer();
     if (connectTimeoutTimer) {
       clearTimeout(connectTimeoutTimer);

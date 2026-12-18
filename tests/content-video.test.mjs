@@ -94,14 +94,17 @@ function encoderFixture() {
   let selectedVideo;
   const encoders = [];
   const sent = [];
+  const events = new Map();
+  const timers = new Map();
   const ctx = {
     console,
-    document: { body: {}, addEventListener() {}, querySelector: () => selectedVideo },
+    URL, location: { href: 'https://www.youtube.com/watch?v=fixture' },
+    document: { body: {}, addEventListener: (type, fn) => events.set(type, fn), querySelector: () => selectedVideo },
     MutationObserver: class { observe() {} },
     chrome: { runtime: { onMessage: { addListener() {} }, sendMessage: () => Promise.resolve() } },
     performance: { now: () => 1 },
-    setTimeout: () => 1,
-    clearTimeout() {},
+    setTimeout(fn) { const id = Symbol(); timers.set(id, fn); return id; },
+    clearTimeout(id) { timers.delete(id); },
     WebSocket: { OPEN: 1 },
     VideoEncoder: class {
       state = 'unconfigured';
@@ -133,10 +136,12 @@ function encoderFixture() {
     replaceSource: (src = 'replacement-before-recapture') => { videoElement.currentSrc = src; },
     retire: () => { retireVideoSource(); encoder.close(); },
     optIn: () => { videoWatchSupported = true; announceVideoSource(); },
+    report: () => reportPlayback(true),
+    recapture: () => scheduleRecapture(),
   };
 }`;
   runInNewContext(source.slice(0, -entry.length) + inject, ctx);
-  return { ...ctx.videoEncoding, checks, configured, encoders, sent };
+  return { ...ctx.videoEncoding, checks, configured, encoders, sent, events, timers };
 }
 
 test('slow support detection cannot configure the replacement encoder', async () => {
@@ -263,4 +268,65 @@ test('a replacement source retires its old video watch before another encoded pa
   f.encoders[1].output(frame);
   assert.deepEqual(notices(), [[1, 'start'], [1, 'stop'], [1, 'start']]);
   assert.equal(pixels().length, 2);
+});
+
+test('YouTube navigation ends the old watch even when URL and media identity have not changed', async () => {
+  const a = encoderFixture(), b = encoderFixture();
+  const start = async (f, player) => {
+    const ready = f.begin(player, 320);
+    f.checks.at(-1)();
+    await ready;
+    f.optIn();
+  };
+  await start(a, 1);
+  await start(b, 2);
+  const chunk = { byteLength: 1, copyTo: dest => dest.set([1]), type: 'key', timestamp: 42 };
+  const events = f => f.sent.filter(packet => typeof packet === 'string').map(packet => JSON.parse(packet))
+    .filter(m => m.type === 'video-source-v1').map(m => [m.playerId, m.state]);
+  const playback = f => f.sent.filter(packet => typeof packet === 'string').map(packet => JSON.parse(packet))
+    .filter(m => m.type === 'playback').length;
+  const pictures = f => f.sent.filter(packet => typeof packet !== 'string').length;
+
+  a.recapture(); // already queued before the navigation event
+  const [retiredTimer] = a.timers.values();
+  a.encoders[0].output(chunk);
+  a.report();
+  const reportCount = playback(a);
+  assert.equal(reportCount, 1);
+  a.events.get('yt-navigate-start')();
+  assert.deepEqual(events(a), [[1, 'start'], [1, 'stop']], 'end before any queued frame');
+  a.encoders[0].output(chunk);
+  a.report();
+  a.optIn();
+  a.recapture(); // intermediate DOM mutations must not start capture
+  assert.equal(a.timers.size, 0);
+  assert.equal(pictures(a), 1);
+  assert.equal(playback(a), reportCount);
+
+  a.events.get('yt-navigate-finish')();
+  assert.equal(a.timers.size, 1, 'only the post-navigation recapture remains');
+  retiredTimer();
+  assert.equal(a.timers.size, 1, 'a canceled timer cannot interfere');
+  a.optIn();
+  a.encoders[0].output(chunk);
+  a.report();
+  assert.deepEqual(events(a), [[1, 'start'], [1, 'stop']], 'old encoder never reannounces');
+  assert.equal(pictures(a), 1);
+  assert.equal(playback(a), reportCount);
+
+  b.encoders[0].output(chunk);
+  b.report();
+  assert.deepEqual(events(b), [[2, 'start']]);
+  assert.equal(pictures(b), 1);
+  assert.equal(playback(b), 1, 'the other tab remains live');
+
+  // The normal successful rebind creates the only encoder allowed to publish.
+  a.retire();
+  await start(a, 1);
+  a.encoders[0].output(chunk);
+  a.encoders[1].output(chunk);
+  a.report();
+  assert.deepEqual(events(a), [[1, 'start'], [1, 'stop'], [1, 'start']]);
+  assert.equal(pictures(a), 2);
+  assert.equal(playback(a), reportCount + 1);
 });
