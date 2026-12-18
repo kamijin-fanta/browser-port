@@ -104,6 +104,7 @@ if (!window.__BrowserPort_listener) {
   const audioElementNodeCache = new WeakMap();
   let captureStreamSupported = false;
   let lastVideoSrc = null;
+  let lastVideoStream;
   let measuredFps = null;
   let measuredBitrate = null;
   let metricsWindowStartMs = null;
@@ -416,10 +417,15 @@ if (!window.__BrowserPort_listener) {
     }
   }
 
+  function capturedVideoIsCurrent(video) {
+    return documentActive && video && video === videoElement && findVideo() === video
+      && getVideoSrc(video) === lastVideoSrc && video.srcObject === lastVideoStream;
+  }
+
   async function toolbarPlayback({ action, time, captureId, mediaId, pageUrl }, valid = () => true) {
     const video = videoElement;
-    const current = () => valid() && video && captureActive && videoElement === video && findVideo() === video
-      && pageUrl === location.href && getVideoSrc(video) === lastVideoSrc
+    const current = () => valid() && captureActive && capturedVideoIsCurrent(video)
+      && pageUrl === location.href
       && captureId === currentCaptureId && mediaId && mediaId === controlMediaId;
     if (!current()) return { ok: false };
     if (action === 'play') {
@@ -487,8 +493,8 @@ if (!window.__BrowserPort_listener) {
   function isNativeGrantCurrent(grant) {
     return grant && grant === nativeGrant && nativePlaybackSupported
       && grant.socket === webSocket && webSocket?.readyState === WebSocket.OPEN
-      && announcedVideoEncoder && captureActive && grant.video === videoElement
-      && grant.video === findVideo() && grant.src === getVideoSrc(grant.video)
+      && announcedVideoEncoder && captureActive && capturedVideoIsCurrent(grant.video)
+      && grant.src === lastVideoSrc && grant.stream === lastVideoStream
       && grant.pageUrl === location.href && grant.captureId === currentCaptureId
       && grant.mediaId === controlMediaId
       && (!grant.youtubePlayer || (grant.youtubePlayer === youtubeControlPlayer(grant.video)
@@ -521,14 +527,13 @@ if (!window.__BrowserPort_listener) {
     }
     if (allow !== true || !isNativeRelayUrl() || !nativePlaybackSupported || !announcedVideoEncoder
       || !webSocket || webSocket.readyState !== WebSocket.OPEN
-      || !videoElement || findVideo() !== videoElement
-      || getVideoSrc(videoElement) !== lastVideoSrc) return { ok: false };
+      || !capturedVideoIsCurrent(videoElement)) return { ok: false };
     const youtube = isYouTube();
     const youtubePlayer = youtube ? youtubeControlPlayer(videoElement) : null;
     if (youtube && youtubeControlBlocked(youtubePlayer)) return { ok: false };
     clearNativeGrant();
     nativeGrant = { token: crypto.randomUUID(), socket: webSocket, video: videoElement,
-      src: lastVideoSrc, captureId, mediaId, pageUrl, youtubePlayer };
+      src: lastVideoSrc, stream: lastVideoStream, captureId, mediaId, pageUrl, youtubePlayer };
     if (youtubePlayer) observeYouTubeGrant(nativeGrant);
     sendJsonMessage({ type: 'video-control-grant-v1', playerId: currentPlayerId, token: nativeGrant.token });
     return { ok: true };
@@ -588,6 +593,7 @@ if (!window.__BrowserPort_listener) {
       videoElement = video;
       captureStreamSupported = typeof video.captureStream === 'function';
       lastVideoSrc = getVideoSrc(video);
+      lastVideoStream = video.srcObject;
       scopedAudioCapturePage = location.href;
       audioTrack = null;
       attachVideoListeners(videoElement);
@@ -1445,8 +1451,8 @@ if (!window.__BrowserPort_listener) {
   }
 
   function scopedAudioMediaIsCurrent(scope) {
-    return scope && scope.socket === webSocket && scope.video === videoElement
-      && scope.video === findVideo() && scope.src === getVideoSrc(scope.video)
+    return scope && scope.socket === webSocket && capturedVideoIsCurrent(scope.video)
+      && scope.src === lastVideoSrc && scope.stream === lastVideoStream
       && scope.page === location.href && scope.player === currentPlayerId
       && scope.capture === currentCaptureId && scope.media === controlMediaId
       && scope.mode === audioCaptureMode && captureActive && !scope.video.paused
@@ -1472,9 +1478,9 @@ if (!window.__BrowserPort_listener) {
     const youtubePlayer = youtube ? youtubeControlPlayer(videoElement) : null;
     const eligible = captureActive && currentCaptureId && controlMediaId && audioCaptureMode
       && scopedAudioCapturePage === location.href
-      && videoElement && videoElement === findVideo() && !videoElement.paused
+      && capturedVideoIsCurrent(videoElement) && !videoElement.paused
       && !videoElement.seeking && !videoElement.ended && Math.abs(videoElement.playbackRate - 1) <= 0.001
-      && lastVideoSrc && getVideoSrc(videoElement) === lastVideoSrc
+      && lastVideoSrc
       && (!youtube || !youtubeControlBlocked(youtubePlayer))
       && Number.isFinite(videoElement.currentTime) && Number.isFinite(videoElement.duration)
       && videoElement.duration <= 604800 && videoElement.currentTime <= videoElement.duration
@@ -1486,7 +1492,7 @@ if (!window.__BrowserPort_listener) {
       return;
     }
     if (audioScope || performance.now() < scopedAudioNotBefore) return;
-    const scope = { socket: webSocket, video: videoElement, src: lastVideoSrc, page: location.href,
+    const scope = { socket: webSocket, video: videoElement, src: lastVideoSrc, stream: lastVideoStream, page: location.href,
       player: currentPlayerId, capture: currentCaptureId, media: controlMediaId,
       mode: audioCaptureMode, rate: sampleRate, youtubePlayer };
     audioScope = scope;
@@ -1776,6 +1782,7 @@ if (!window.__BrowserPort_listener) {
   }
 
   function onPlaybackEvent(event) {
+    if (event?.currentTarget && event.currentTarget !== videoElement) return;
     if (event?.type === 'emptied') clearNativeGrant();
     if (['pause', 'seeking', 'seeked', 'ratechange', 'ended', 'loadedmetadata', 'emptied'].includes(event?.type)) {
       retireAudioSource();
@@ -1789,9 +1796,10 @@ if (!window.__BrowserPort_listener) {
       reportStatus('ended');
       scheduleRecapture();
     } else if (event?.type === 'loadedmetadata' || event?.type === 'emptied') {
-      const src = getVideoSrc(videoElement);
-      if (src && src !== lastVideoSrc) {
-        lastVideoSrc = src;
+      if (event.type === 'emptied' || !capturedVideoIsCurrent(videoElement)) {
+        // Keep the original source pin until startCapture binds a fresh
+        // decoder and media ID, even if the next source already has metadata.
+        controlMediaId = null;
         scheduleRecapture();
       }
     }
@@ -1944,6 +1952,7 @@ if (!window.__BrowserPort_listener) {
     scopedAudioCapturePage = null;
     captureStreamSupported = false;
     lastVideoSrc = null;
+    lastVideoStream = undefined;
     resetMetricsWindow();
     activeEncoderConfig = null;
     currentCodec = null;

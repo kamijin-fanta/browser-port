@@ -125,6 +125,7 @@ function scopedFixture(youtube = false) {
     },
     chrome: { runtime: { onMessage: { addListener() {} } } },
     performance: { now: () => now },
+    setTimeout() {}, clearTimeout() {},
     WebSocket: { OPEN: 1 },
     socket, tab, URL, location,
   };
@@ -197,4 +198,20 @@ test('a transient YouTube ad closes scoped PCM but does not change legacy playba
   f.classes('html5-video-player ad-interrupting');
   f.packet();
   assert.deepEqual(states(f.count).slice(-2), ['pcm', 'pcm']);
+});
+
+
+test('same-element media replacement retires scoped PCM until a new capture is bound', () => {
+  const f = scopedFixture();
+  f.enable();
+  f.packet();
+  assert.deepEqual(states(f.count).slice(-3), ['start', 'playback', 'pcm']);
+  f.tab.srcObject = {};
+  f.packet();
+  assert.deepEqual(states(f.count).slice(-2), ['stop', 'pcm']);
+  f.tab.currentSrc = 'blob:replacement';
+  f.event('loadedmetadata');
+  f.tick(500);
+  f.packet();
+  assert.equal(f.count.filter(m => m.type === 'audio-source-v1' && m.state === 'start').length, 1);
 });

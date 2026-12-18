@@ -33,7 +33,7 @@ test('toolbar seek changes only the pinned media and never starts playback', asy
   };
   const ctx = {
     tab,
-    location,
+    location, setTimeout() {}, clearTimeout() {},
     window: { addEventListener() {} },
     document: { body: {}, addEventListener() {}, querySelector: () => tab },
     MutationObserver: class { observe() {} },
@@ -44,8 +44,10 @@ test('toolbar seek changes only the pinned media and never starts playback', asy
     currentCaptureId = 'cap-a';
     controlMediaId = 'media-a';
     videoElement = tab;
+    currentPlayerId = 1;
     lastVideoSrc = tab.currentSrc;
     globalThis.control = toolbarPlayback;
+    globalThis.metadata = () => onPlaybackEvent({type:'loadedmetadata', currentTarget:tab});
   }`;
   runInNewContext(source.slice(0, -entry.length - 1) + inject, ctx);
   const command = { captureId: 'cap-a', mediaId: 'media-a', pageUrl: location.href, action: 'seek', time: 62.5 };
@@ -55,7 +57,12 @@ test('toolbar seek changes only the pinned media and never starts playback', asy
   assert.equal((await ctx.control({ ...command, time: 89 })).notSeekable, true);
   assert.equal((await ctx.control({ ...command, action: 'pause' })).ok, true);
   assert.equal(pauses, 1);
+  tab.srcObject = {};
+  assert.equal((await ctx.control({ ...command, action: 'pause' })).ok, false);
+  assert.equal(pauses, 1, 'same element and URL is not the same media stream');
+  tab.srcObject = undefined;
   tab.currentSrc = 'new.mp4';
+  ctx.metadata();
   assert.equal((await ctx.control({ ...command, action: 'play' })).ok, false);
   assert.equal(plays, 0);
 });
@@ -93,6 +100,7 @@ test('native transport requires opt-in, exact tab media and fresh commands', asy
     nativePlaybackSupported = true;
     globalThis.grant = setNativeGrant;
     globalThis.command = receiveNativePlayback;
+    globalThis.pollPlayback = () => reportPlayback(false);
     globalThis.useRelay = url => CONFIG.WS_URL = url;
   }`, ctx);
   const target = { captureId: 'cap-a', mediaId: 'media-a', pageUrl: location.href };
@@ -130,6 +138,15 @@ test('native transport requires opt-in, exact tab media and fresh commands', asy
   assert.equal(pauses, 1);
   assert.equal(ctx.grant({ ...target, pageUrl: location.href, allow: false }).ok, true);
   assert.equal(frames.at(-1).token, null);
+  location.href = target.pageUrl;
+  assert.equal(ctx.grant({ ...target, allow: true }).ok, true);
+  tab.srcObject = {};
+  await ctx.command(command, socket);
+  assert.equal(pauses, 1, 'an old native grant cannot pause the replacement stream');
+  assert.equal(ctx.grant({ ...target, allow: true }).ok, false, 'cannot extend before recapture');
+  ctx.pollPlayback();
+  assert.ok(frames.some(m => m.type === 'video-control-grant-v1' && m.token === null));
+  assert.equal(frames.filter(m => m.type === 'video-control-grant-v1').at(-1).token, null);
 });
 
 test('YouTube native grants are revoked even for a transient ad on the same media and URL', async () => {
