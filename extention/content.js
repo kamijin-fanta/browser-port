@@ -1743,7 +1743,8 @@ if (!window.__BrowserPort_listener) {
     stopStatusReporter();
     if (!captureActive || currentPlayerId === null) return;
     statusTimer = setInterval(() => {
-      if (!captureActive || currentPlayerId === null) return;
+      // Preserve connection errors while no socket can carry the stream.
+      if (!captureActive || currentPlayerId === null || webSocket?.readyState !== WebSocket.OPEN) return;
       reportStatus('capturing');
     }, STATUS_REPORT_INTERVAL_MS);
   }

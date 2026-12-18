@@ -50,6 +50,7 @@ function fixture() {
     clearTimeout(id) { timers.delete(id); },
     setInterval(fn) { const id = Symbol(); intervals.set(id, fn); return id; },
     clearInterval(id) { intervals.delete(id); },
+    fireInterval(id) { intervals.get(id)?.(); },
     location: { href: 'https://example.test/video' },
     started() { starts++; },
     window: { addEventListener(name, handler) { events.set(name, handler); } },
@@ -95,6 +96,8 @@ function fixture() {
     };
     globalThis.pollPlayback = () => reportPlayback(false);
     globalThis.reconnect = () => connectWebSocket();
+    globalThis.statusHeartbeat = () => fireInterval(statusTimer);
+    globalThis.stubEncoder = () => { maybeStartEncoding = () => {}; };
   }`, ctx);
   const request = (message) => {
     let response;
@@ -317,4 +320,33 @@ test('recapturing the same media while connecting keeps the original handshake d
   a.sockets[0].readyState = 1;
   a.sockets[0].onopen();
   assert.equal(a.timers.size, 0, 'successful open clears that deadline');
+});
+
+test('the status heartbeat cannot turn a disconnected relay back to capturing', () => {
+  const f = fixture();
+  f.ctx.stubEncoder();
+  assert.equal(f.request({ type: 'PREPARE_CAPTURE', captureId: 'deck-a' }).ok, true);
+  assert.equal(f.request({ type: 'START_CAPTURE', playerId: 1, captureId: 'deck-a' }).ok, true);
+  const original = f.sockets[0];
+  original.readyState = 1;
+  original.onopen();
+  f.ctx.statusHeartbeat();
+  assert.equal(f.messages.at(-1).status, 'capturing');
+
+  original.close();
+  original.onclose();
+  assert.equal(f.messages.at(-1).status, 'error');
+  f.ctx.statusHeartbeat();
+  assert.equal(f.messages.at(-1).status, 'error', 'do not hide the error without an open relay');
+  f.ctx.reconnect();
+  f.ctx.statusHeartbeat();
+  assert.equal(f.messages.at(-1).status, 'error', 'connecting is not capturing');
+
+  const replacement = f.sockets[1];
+  replacement.readyState = 1;
+  replacement.onopen();
+  f.ctx.statusHeartbeat();
+  assert.equal(f.messages.at(-1).status, 'capturing');
+  assert.equal(replacement.sent.at(-1).type, 'status');
+  assert.equal(replacement.sent.at(-1).playerId, 1);
 });
