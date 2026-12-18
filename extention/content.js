@@ -52,6 +52,7 @@ if (!window.__BrowserPort_listener) {
   let videoWatchSupported = false;
   let nativePlaybackSupported = false;
   let nativeGrant = null;
+  let youtubeNavigationPending = false;
   let nativePlaybackPending = null;
   let announcedVideoEncoder = null;
   let currentPlayerId = null;
@@ -180,7 +181,16 @@ if (!window.__BrowserPort_listener) {
   observer.observe(document.body, { childList: true, subtree: true });
 
   // --- YouTube SPA navigation ---
+  document.addEventListener('yt-navigate-start', () => {
+    if (!isYouTube()) return;
+    youtubeNavigationPending = true;
+    clearNativeGrant();
+  });
   document.addEventListener('yt-navigate-finish', () => {
+    if (isYouTube()) {
+      youtubeNavigationPending = false;
+      clearNativeGrant();
+    }
     scheduleRecapture();
     consumePendingSearchRequest();
   });
@@ -229,6 +239,7 @@ if (!window.__BrowserPort_listener) {
     return settings;
   }
   window.addEventListener('popstate', () => {
+    clearNativeGrant();
     scheduleRecapture();
     consumePendingSearchRequest();
   });
@@ -378,18 +389,59 @@ if (!window.__BrowserPort_listener) {
     return { ok: true };
   }
 
+  function isYouTube() {
+    try {
+      const host = new URL(location.href).hostname;
+      return host === 'youtube.com' || host.endsWith('.youtube.com');
+    } catch {
+      return false;
+    }
+  }
+
+  function youtubeAdClass(classes) {
+    return typeof classes === 'string'
+      && classes.split(/\s+/).some(c => c === 'ad-showing' || c === 'ad-interrupting');
+  }
+
+  function youtubeControlPlayer(video) {
+    return video?.closest?.('#movie_player') ?? null;
+  }
+
+  function youtubeControlBlocked(player) {
+    return youtubeNavigationPending || !player || youtubeAdClass(player.getAttribute('class'));
+  }
+
+  function observeYouTubeGrant(grant) {
+    // Watch only the exact player, only during opt-in. The old class value
+    // also catches an ad that entered and left between observer callbacks.
+    const observer = new MutationObserver(records => {
+      if (nativeGrant !== grant) return;
+      if (!isNativeGrantCurrent(grant) || records.some(record => youtubeAdClass(record.oldValue))) {
+        clearNativeGrant();
+      }
+    });
+    observer.observe(grant.youtubePlayer, {
+      attributes: true, attributeFilter: ['class'], attributeOldValue: true,
+    });
+    grant.observer = observer;
+  }
+
   function isNativeGrantCurrent(grant) {
     return grant && grant === nativeGrant && nativePlaybackSupported
       && grant.socket === webSocket && webSocket?.readyState === WebSocket.OPEN
       && announcedVideoEncoder && captureActive && grant.video === videoElement
       && grant.video === findVideo() && grant.src === getVideoSrc(grant.video)
       && grant.pageUrl === location.href && grant.captureId === currentCaptureId
-      && grant.mediaId === controlMediaId;
+      && grant.mediaId === controlMediaId
+      && (!grant.youtubePlayer || (grant.youtubePlayer === youtubeControlPlayer(grant.video)
+        && !youtubeControlBlocked(grant.youtubePlayer)));
   }
 
   function clearNativeGrant() {
     if (!nativeGrant) return;
+    const old = nativeGrant;
     nativeGrant = null;
+    old.observer?.disconnect();
     sendJsonMessage({ type: 'video-control-grant-v1', playerId: currentPlayerId, token: null });
   }
 
@@ -409,8 +461,13 @@ if (!window.__BrowserPort_listener) {
       || !webSocket || webSocket.readyState !== WebSocket.OPEN
       || !videoElement || findVideo() !== videoElement
       || getVideoSrc(videoElement) !== lastVideoSrc) return { ok: false };
+    const youtube = isYouTube();
+    const youtubePlayer = youtube ? youtubeControlPlayer(videoElement) : null;
+    if (youtube && youtubeControlBlocked(youtubePlayer)) return { ok: false };
+    clearNativeGrant();
     nativeGrant = { token: crypto.randomUUID(), socket: webSocket, video: videoElement,
-      src: lastVideoSrc, captureId, mediaId, pageUrl };
+      src: lastVideoSrc, captureId, mediaId, pageUrl, youtubePlayer };
+    if (youtubePlayer) observeYouTubeGrant(nativeGrant);
     sendJsonMessage({ type: 'video-control-grant-v1', playerId: currentPlayerId, token: nativeGrant.token });
     return { ok: true };
   }
@@ -543,7 +600,7 @@ if (!window.__BrowserPort_listener) {
     suppressReconnect = false;
     videoWatchSupported = false;
     nativePlaybackSupported = false;
-    nativeGrant = null;
+    clearNativeGrant();
     announcedVideoEncoder = null;
     webSocket = new WebSocket(CONFIG.WS_URL);
     webSocket.binaryType = 'arraybuffer';
@@ -601,7 +658,7 @@ if (!window.__BrowserPort_listener) {
 
     webSocket.onclose = () => {
       if (socket !== webSocket) return;
-      nativeGrant = null;
+      clearNativeGrant();
       console.log('[BrowserPort] WebSocket closed');
       if (connectTimeoutTimer) {
         clearTimeout(connectTimeoutTimer);

@@ -131,3 +131,83 @@ test('native transport requires opt-in, exact tab media and fresh commands', asy
   assert.equal(ctx.grant({ ...target, pageUrl: location.href, allow: false }).ok, true);
   assert.equal(frames.at(-1).token, null);
 });
+
+test('YouTube native grants are revoked even for a transient ad on the same media and URL', async () => {
+  const source = read('../extention/content.js');
+  const entry = '  consumePendingSearchRequest();\n}';
+  const transcript = [];
+  const observers = [];
+  const events = new Map();
+  const location = { href: 'https://www.youtube.com/watch?v=fixture' };
+  let classes = 'html5-video-player';
+  let pauses = 0;
+  const player = { getAttribute: name => name === 'class' ? classes : null };
+  const tab = {
+    currentSrc: 'blob:https://www.youtube.com/fixture',
+    closest: selector => selector === '#movie_player' ? player : null,
+    pause: () => { pauses++; },
+  };
+  const socket = { readyState: 1, send: raw => transcript.push(JSON.parse(raw)) };
+  const ctx = {
+    tab, socket, URL, location,
+    WebSocket: { OPEN: 1 },
+    crypto: { randomUUID: () => '10000000-0000-4000-8000-' + String(transcript.length).padStart(12, '0') },
+    MutationObserver: class {
+      constructor(callback) { this.callback = callback; observers.push(this); }
+      observe(target, opts) { this.target = target; this.opts = opts; }
+      disconnect() { this.disconnected = true; }
+    },
+    window: { addEventListener() {} },
+    document: {
+      body: {}, querySelector: () => tab,
+      addEventListener: (name, fn) => events.set(name, fn),
+    },
+    chrome: { runtime: { onMessage: { addListener() {} } } },
+  };
+  runInNewContext(source.slice(0, -entry.length - 1) + `
+    captureActive = true;
+    currentPlayerId = 1;
+    currentCaptureId = 'cap';
+    controlMediaId = 'media';
+    videoElement = tab;
+    lastVideoSrc = tab.currentSrc;
+    webSocket = socket;
+    announcedVideoEncoder = {};
+    nativePlaybackSupported = true;
+    globalThis.grant = setNativeGrant;
+    globalThis.command = receiveNativePlayback;
+  }`, ctx);
+  const request = { captureId: 'cap', mediaId: 'media', pageUrl: location.href, allow: true };
+  const cmd = token => ({
+    playerId: 1, token, requestId: '1', expiresMs: Date.now() + 1500, action: 'pause',
+  });
+  classes += ' ad-interrupting';
+  assert.equal(ctx.grant(request).ok, false, 'opt-in during an ad is refused');
+  assert.equal(transcript.length, 0);
+  classes = 'html5-video-player';
+  assert.equal(ctx.grant(request).ok, true);
+  const token = transcript.at(-1).token;
+  assert.equal(observers.at(-1).target, player);
+  assert.equal(observers.at(-1).opts.attributeOldValue, true);
+  await ctx.command(cmd(token), socket);
+  assert.equal(pauses, 1);
+  classes += ' ad-showing';
+  await ctx.command(cmd(token), socket);
+  assert.equal(pauses, 1, 'command itself checks current ad state before observer delivery');
+  classes = 'html5-video-player';
+  observers.at(-1).callback([{ oldValue: 'html5-video-player' }, { oldValue: 'html5-video-player ad-showing' }]);
+  assert.equal(transcript.at(-1).token, null);
+  assert.equal(observers.at(-1).disconnected, true);
+  await ctx.command(cmd(token), socket);
+  assert.equal(pauses, 1, 'ad end does not restore permission');
+  assert.equal(ctx.grant(request).ok, true);
+  const next = transcript.at(-1).token;
+  await ctx.command(cmd(token), socket);
+  await ctx.command(cmd(next), socket);
+  assert.equal(pauses, 2, 'only explicit new approval works');
+  events.get('yt-navigate-start')();
+  assert.equal(ctx.grant(request).ok, false, 'pending navigation can reuse the same URL');
+  assert.equal(transcript.at(-1).token, null);
+  await ctx.command(cmd(next), socket);
+  assert.equal(pauses, 2);
+});
