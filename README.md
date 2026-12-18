@@ -65,3 +65,24 @@ For compatible local apps, assign the active tab first, then click **この動�
 Protocol: open `ws://127.0.0.1:1844/video-control-v1` without an Origin header. The Agent sends `{"type":"video-controls-v1","instance":"…","sources":[...]}`; each entry has `playerId`, `generation`, `title`, and `token`. For apps also using `/video-watch-v1`, require the same top-level Agent instance, player and generation as the already selected capture. Pin the token at the operator's selection rather than replacing it automatically. The same socket accepts **one** `{"type":"video-control-v1","playerId":1,"generation":"…","token":"…","action":"pause"}`. Use `play`, `pause` or `seek`; only `seek` takes a `time` field, in seconds inside the video's current seekable range. The Agent returns `{"type":"video-control-result-v1","status":"…"}` and closes. `accepted` means the exact media accepted the operation, not that a seek or presentation has finished. `not-seekable`, `rejected`, `unavailable`, `selection-ended`, and `unconfirmed` are not confirmations. Do not retry automatically. A native app should require a new operator action after a failure.
 
 This is a loopback-only interface for trusted local apps, not an authentication boundary against other software on the computer. It does not change the older BrowserPort control protocol or the read-only video watch. Do not log the per-capture token.
+
+### Capture-scoped audio watch (v1)
+
+Native clients can use `ws://127.0.0.1:1844/audio-watch-v1` with no Origin
+header to listen to **one already assigned, playing** source. The extension
+must support `audioWatchV1`; a paused source, a source with no audio and an
+old extension may all produce an empty list. Normal BrowserPort assignment
+and browser permission still apply. The watch cannot start capture or change
+playback.
+
+The first reply is an `audio-sources-v1` list with `protocolVersion:1` and up
+to four `sources` containing `playerId`, `generation` and `title`. On the
+same socket the client sends `{"type":"audio-bind-v1","playerId":1,"generation":"…"}`
+and waits for an exact `audio-bound-v1` reply. The connection then carries
+canonical audio PCM packets and scoped `playback` clock reports with
+`currentTime`, `duration`, `playbackRate`, `paused`, `seeking` and
+`playerId`, without other tab metadata. The stream is bounded to 22 seconds
+per bind, ends if PCM is missing or the reader lags, and ends permanently
+on interruption, replacement or disconnect. Select afresh after an end;
+never reuse the previous capture. Audio timestamps are still estimates,
+not calibrated sample clocks. The legacy protocol is unchanged.

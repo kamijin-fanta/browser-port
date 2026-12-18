@@ -1,0 +1,437 @@
+//! Read-only, capture-scoped PCM on a native loopback WebSocket.
+use crate::{ConnId, PROTOCOL_VERSION};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+use tokio::{
+    net::TcpStream,
+    sync::{broadcast, RwLock},
+    time::{sleep_until, timeout, Duration, Instant},
+};
+use tokio_tungstenite::{
+    tungstenite::{Bytes, Message},
+    WebSocketStream,
+};
+
+pub(crate) const PATH: &str = "/audio-watch-v1";
+const CAPACITY: usize = 16;
+const CHOOSE: Duration = Duration::from_secs(30);
+const SEND: Duration = Duration::from_millis(250);
+const MAX_WATCH: Duration = Duration::from_secs(22);
+const PCM_GAP: Duration = Duration::from_millis(1500);
+
+#[derive(Default)]
+pub(crate) struct Registry {
+    players: [Option<Source>; 4],
+    generation: u64,
+}
+
+struct Source {
+    owner: ConnId,
+    generation: u64,
+    title: String,
+    stopped: Arc<AtomicBool>,
+    events: broadcast::Sender<Packet>,
+}
+
+#[derive(Clone)]
+enum Packet {
+    Playback(String),
+    Pcm(Bytes),
+}
+
+impl Drop for Source {
+    fn drop(&mut self) {
+        self.stopped.store(true, Ordering::Release);
+    }
+}
+
+struct Selected {
+    stopped: Arc<AtomicBool>,
+    events: broadcast::Receiver<Packet>,
+}
+
+impl Selected {
+    async fn next(&mut self) -> Option<Packet> {
+        if self.stopped.load(Ordering::Acquire) {
+            return None;
+        }
+        // Lag closes the scope: never hide packet loss by skipping forward.
+        let packet = self.events.recv().await.ok()?;
+        (!self.stopped.load(Ordering::Acquire)).then_some(packet)
+    }
+}
+
+fn index(player: u32) -> Option<usize> {
+    let n = player.checked_sub(1)? as usize;
+    (n < 4).then_some(n)
+}
+
+impl Registry {
+    pub(crate) fn start(&mut self, player: u32, owner: ConnId, title: &str) {
+        let Some(i) = index(player) else { return };
+        let Some(next) = self.generation.checked_add(1) else {
+            return;
+        };
+        self.generation = next;
+        let (events, _) = broadcast::channel(CAPACITY);
+        self.players[i] = Some(Source {
+            owner,
+            generation: next,
+            title: title.chars().filter(|c| !c.is_control()).take(96).collect(),
+            stopped: Arc::new(AtomicBool::new(false)),
+            events,
+        });
+    }
+
+    pub(crate) fn stop(&mut self, player: u32, owner: ConnId) {
+        if let Some(i) = index(player) {
+            if self.players[i].as_ref().is_some_and(|s| s.owner == owner) {
+                self.players[i] = None;
+            }
+        }
+    }
+
+    pub(crate) fn disconnect(&mut self, owner: ConnId) {
+        for slot in &mut self.players {
+            if slot.as_ref().is_some_and(|s| s.owner == owner) {
+                *slot = None;
+            }
+        }
+    }
+
+    pub(crate) fn playback(&mut self, player: u32, owner: ConnId, value: &Value) {
+        let Some(i) = index(player) else { return };
+        let Some(source) = self.players[i].as_ref().filter(|s| s.owner == owner) else {
+            return;
+        };
+        let pos = value["currentTime"]
+            .as_f64()
+            .filter(|p| (0.0..=604800.0).contains(p));
+        let rate = value["playbackRate"].as_f64();
+        let duration = value["duration"].as_f64();
+        let Some(position) = pos.filter(|position| {
+            duration.is_some_and(|d| (*position..=604800.0).contains(&d))
+                && value["paused"] == false
+                && value["seeking"] == false
+                && rate.is_some_and(|r| (r - 1.0).abs() <= 0.001)
+        }) else {
+            self.players[i] = None;
+            return;
+        };
+        if source.events.receiver_count() != 0 {
+            // Omit URL, title and all other extension-supplied metadata.
+            let body = json!({"type":"playback","playerId":player,"currentTime":position,
+                "playbackRate":1.0,"paused":false,"seeking":false,"duration":duration});
+            let _ = source.events.send(Packet::Playback(body.to_string()));
+        }
+    }
+
+    pub(crate) fn pcm(&mut self, player: u32, owner: ConnId, payload: &[u8]) {
+        let Some(i) = index(player) else { return };
+        let Some(source) = self.players[i].as_ref().filter(|s| s.owner == owner) else {
+            return;
+        };
+        if !valid_pcm(payload) {
+            self.players[i] = None;
+            return;
+        }
+        if source.events.receiver_count() != 0 {
+            let _ = source
+                .events
+                .send(Packet::Pcm(Bytes::copy_from_slice(payload)));
+        }
+    }
+
+    fn list(&self) -> Vec<Value> {
+        self.players.iter().enumerate().filter_map(|(i, slot)| {
+            let source = slot.as_ref()?;
+            Some(json!({"playerId":i+1,"generation":source.generation.to_string(),"title":source.title}))
+        }).collect()
+    }
+
+    fn select(&self, player: u32, generation: &str) -> Option<Selected> {
+        let source = self.players[index(player)?].as_ref()?;
+        if source.generation.to_string() != generation {
+            return None;
+        }
+        Some(Selected {
+            stopped: source.stopped.clone(),
+            events: source.events.subscribe(),
+        })
+    }
+}
+
+fn valid_pcm(bytes: &[u8]) -> bool {
+    if bytes.len() < 28 || bytes[..4] != [2, 1, 0, 0] {
+        return false;
+    }
+    let payload = u32::from_le_bytes(bytes[16..20].try_into().unwrap()) as usize;
+    let rate = u32::from_le_bytes(bytes[20..24].try_into().unwrap());
+    let channels = u16::from_le_bytes(bytes[24..26].try_into().unwrap()) as usize;
+    let frames = u16::from_le_bytes(bytes[26..28].try_into().unwrap()) as usize;
+    let timestamp = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+    timestamp <= 604_800_000_000
+        && (16_000..=96_000).contains(&rate)
+        && (1..=2).contains(&channels)
+        && (1..=8192).contains(&frames)
+        && payload == 8 + frames * channels * 4
+        && bytes.len() == 20 + payload
+}
+
+pub(crate) async fn serve(
+    mut ws: WebSocketStream<TcpStream>,
+    registry: Arc<RwLock<Registry>>,
+) -> anyhow::Result<()> {
+    let list = registry.read().await.list();
+    let hello =
+        json!({"type":"audio-sources-v1","protocolVersion":PROTOCOL_VERSION,"sources":list});
+    timeout(SEND, ws.send(Message::Text(hello.to_string().into()))).await??;
+    let choice = match timeout(CHOOSE, ws.next()).await {
+        Ok(Some(Ok(Message::Text(text)))) if text.len() <= 256 => {
+            serde_json::from_str::<Value>(&text).ok()
+        }
+        _ => None,
+    };
+    let request = choice.as_ref().and_then(|choice| {
+        if choice["type"] != "audio-bind-v1" {
+            return None;
+        }
+        let player = u32::try_from(choice["playerId"].as_u64()?).ok()?;
+        let generation = choice["generation"].as_str()?;
+        list.iter()
+            .any(|row| row["playerId"] == player && row["generation"] == generation)
+            .then_some((player, generation))
+    });
+    let selected = match request {
+        Some((player, generation)) => registry
+            .read()
+            .await
+            .select(player, generation)
+            .map(|selected| (selected, player, generation)),
+        None => None,
+    };
+    let Some((mut selected, player, generation)) = selected else {
+        let end = json!({"type":"audio-ended-v1","reason":"selection no longer available"});
+        let _ = timeout(SEND, ws.send(Message::Text(end.to_string().into()))).await;
+        let _ = timeout(SEND, ws.close(None)).await;
+        return Ok(());
+    };
+    let bound = json!({"type":"audio-bound-v1","playerId":player,"generation":generation});
+    timeout(SEND, ws.send(Message::Text(bound.to_string().into()))).await??;
+    let end = Instant::now() + MAX_WATCH;
+    let mut last_pcm = Instant::now();
+    loop {
+        let deadline = end.min(last_pcm + PCM_GAP);
+        let packet = tokio::select! {
+            biased;
+            _ = sleep_until(deadline) => break,
+            _ = ws.next() => break, // No further input, control or targets.
+            packet = selected.next() => packet,
+        };
+        let Some(packet) = packet else { break };
+        if selected.stopped.load(Ordering::Acquire) {
+            break;
+        }
+        let outgoing = match packet {
+            Packet::Playback(body) => Message::Text(body.into()),
+            Packet::Pcm(bytes) => {
+                last_pcm = Instant::now();
+                Message::Binary(bytes)
+            }
+        };
+        timeout(SEND, ws.send(outgoing)).await??;
+    }
+    let _ = timeout(SEND, ws.close(None)).await;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{handle_connection, OutputProcessManager, SharedState};
+    use std::sync::{atomic::AtomicU64, Mutex};
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::{
+        connect_async, tungstenite::client::IntoClientRequest, MaybeTlsStream,
+    };
+
+    type Client = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+    fn pcm(player: u32, tag: f32) -> Vec<u8> {
+        let mut bytes = vec![2, 1, 0, 0];
+        bytes.extend(player.to_le_bytes());
+        bytes.extend(8_000_000_u64.to_le_bytes());
+        bytes.extend(12_u32.to_le_bytes());
+        bytes.extend(48_000_u32.to_le_bytes());
+        bytes.extend(1_u16.to_le_bytes());
+        bytes.extend(1_u16.to_le_bytes());
+        bytes.extend(tag.to_le_bytes());
+        bytes
+    }
+
+    #[tokio::test]
+    async fn wrong_owner_cannot_write_clock_or_pcm_and_malformed_pcm_is_terminal() {
+        let mut r = Registry::default();
+        r.start(1, 10, "same title");
+        r.start(2, 20, "same title");
+        let mut a = r.select(1, "1").unwrap();
+        let mut b = r.select(2, "2").unwrap();
+        let play = json!({"currentTime":8.0,"duration":60.0,"paused":false,"seeking":false,"playbackRate":1.0,"url":"private"});
+        r.pcm(1, 20, &pcm(1, 1.0));
+        r.playback(1, 20, &play);
+        assert!(matches!(
+            a.events.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+        r.playback(1, 10, &play);
+        let Some(Packet::Playback(play)) = a.next().await else {
+            panic!("expected clock")
+        };
+        assert!(!play.contains("private"));
+        r.pcm(1, 10, &pcm(1, 0.25));
+        r.pcm(2, 20, &pcm(2, -0.25));
+        assert!(matches!(a.next().await, Some(Packet::Pcm(data)) if data.as_ref() == pcm(1, 0.25)));
+        r.pcm(1, 10, &pcm(1, 0.5)[..29]);
+        assert!(a.next().await.is_none());
+        assert!(r.select(1, "1").is_none());
+        assert!(
+            matches!(b.next().await, Some(Packet::Pcm(data)) if data.as_ref() == pcm(2, -0.25))
+        );
+        r.playback(
+            2,
+            20,
+            &json!({"currentTime":8.0,"paused":true,"seeking":false,"playbackRate":1.0}),
+        );
+        assert!(b.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn stalled_consumer_fails_instead_of_skipping() {
+        let mut r = Registry::default();
+        r.start(1, 10, "test");
+        let mut a = r.select(1, "1").unwrap();
+        for _ in 0..=CAPACITY {
+            r.pcm(1, 10, &pcm(1, 0.25));
+        }
+        assert!(a.next().await.is_none());
+    }
+
+    async fn receive(ws: &mut Client) -> Message {
+        timeout(Duration::from_secs(2), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+    }
+
+    async fn send(ws: &mut Client, value: Value) {
+        ws.send(Message::Text(value.to_string().into()))
+            .await
+            .unwrap();
+    }
+
+    async fn pong(ws: &mut Client) {
+        send(ws, json!({"type":"ping"})).await;
+        loop {
+            let text = receive(ws).await;
+            let msg: Value = serde_json::from_str(text.to_text().unwrap()).unwrap();
+            if msg["type"] == "pong" {
+                break;
+            }
+        }
+    }
+
+    async fn publisher(url: &str) -> Client {
+        let (mut ws, _) = connect_async(url).await.unwrap();
+        send(
+            &mut ws,
+            json!({"type":"hello","role":"browser-port-extension","protocolVersion":1}),
+        )
+        .await;
+        let response: Value =
+            serde_json::from_str(receive(&mut ws).await.to_text().unwrap()).unwrap();
+        assert_eq!(response["capabilities"]["audioWatchV1"], true);
+        ws
+    }
+
+    #[tokio::test]
+    async fn loopback_watch_never_follows_same_player_replacement() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let bind = address.to_string();
+            let state = Arc::new(RwLock::new(SharedState::default()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let next = Arc::new(AtomicU64::new(1));
+            let outputs = Arc::new(Mutex::new(OutputProcessManager::new(&bind)));
+            loop {
+                let (socket, _) = listener.accept().await.unwrap();
+                let (state, stop, next, outputs, bind) = (
+                    state.clone(),
+                    stop.clone(),
+                    next.clone(),
+                    outputs.clone(),
+                    bind.clone(),
+                );
+                tokio::spawn(async move {
+                    let _ = handle_connection(socket, state, next, &bind, stop, outputs).await;
+                });
+            }
+        });
+        let base = format!("ws://{address}/");
+        let endpoint = format!("ws://{address}{PATH}");
+        let mut req = endpoint.as_str().into_client_request().unwrap();
+        req.headers_mut()
+            .insert("origin", "https://example.invalid".parse().unwrap());
+        assert!(matches!(connect_async(req).await.unwrap_err(),
+            tokio_tungstenite::tungstenite::Error::Http(resp) if resp.status().as_u16() == 403));
+        let mut a = publisher(&base).await;
+        let mut b = publisher(&base).await;
+        let announce = |player| json!({"type":"audio-source-v1","state":"start","playerId":player,"title":"same"});
+        send(&mut a, announce(1)).await;
+        pong(&mut a).await;
+        send(&mut b, announce(2)).await;
+        pong(&mut b).await;
+        let (mut listen, _) = connect_async(&endpoint).await.unwrap();
+        let list: Value =
+            serde_json::from_str(receive(&mut listen).await.to_text().unwrap()).unwrap();
+        assert_eq!(list["type"], "audio-sources-v1");
+        assert_eq!(list["sources"].as_array().unwrap().len(), 2);
+        let choice = json!({"type":"audio-bind-v1","playerId":1,"generation":list["sources"][0]["generation"]});
+        send(&mut listen, choice.clone()).await;
+        let bound: Value =
+            serde_json::from_str(receive(&mut listen).await.to_text().unwrap()).unwrap();
+        assert_eq!(bound["type"], "audio-bound-v1");
+        b.send(Message::Binary(pcm(1, 1.0).into())).await.unwrap();
+        b.send(Message::Binary(pcm(2, 1.0).into())).await.unwrap();
+        pong(&mut b).await;
+        send(
+            &mut a,
+            json!({"type":"playback","playerId":1,"currentTime":8.0,"duration":60.0,
+            "paused":false,"seeking":false,"playbackRate":1.0,"title":"private"}),
+        )
+        .await;
+        a.send(Message::Binary(pcm(1, 0.25).into())).await.unwrap();
+        let clock = receive(&mut listen).await;
+        assert!(!clock.to_text().unwrap().contains("private"));
+        assert_eq!(
+            receive(&mut listen).await.into_data().as_ref(),
+            pcm(1, 0.25)
+        );
+        let (mut stale, _) = connect_async(&endpoint).await.unwrap();
+        let _ = receive(&mut stale).await;
+        send(&mut a, announce(1)).await;
+        pong(&mut a).await;
+        a.send(Message::Binary(pcm(1, -0.25).into())).await.unwrap();
+        assert!(receive(&mut listen).await.is_close());
+        send(&mut stale, choice).await;
+        let ended: Value =
+            serde_json::from_str(receive(&mut stale).await.to_text().unwrap()).unwrap();
+        assert_eq!(ended["type"], "audio-ended-v1");
+        server.abort();
+    }
+}

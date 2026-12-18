@@ -41,6 +41,7 @@ if (!window.__BrowserPort_listener) {
   const CHUNK_FLAG_KEYFRAME = 0x01;
   const AUDIO_META_SIZE = 8;
   const AUDIO_BUFFER_SIZE = 2048;
+  const SCOPED_AUDIO_SETTLE_MS = 200;
   const PENDING_SEARCH_KEY = 'browserPort.pendingSearch';
 
   let videoElement = null;
@@ -50,6 +51,10 @@ if (!window.__BrowserPort_listener) {
   let encoder = null;
   let webSocket = null;
   let videoWatchSupported = false;
+  let audioWatchSupported = false;
+  let audioScope = null;
+  let scopedAudioNotBefore = 0;
+  let scopedAudioCapturePage = null;
   let nativePlaybackSupported = false;
   let nativeGrant = null;
   let youtubeNavigationPending = false;
@@ -185,11 +190,13 @@ if (!window.__BrowserPort_listener) {
     if (!isYouTube()) return;
     youtubeNavigationPending = true;
     clearNativeGrant();
+    retireAudioSource();
   });
   document.addEventListener('yt-navigate-finish', () => {
     if (isYouTube()) {
       youtubeNavigationPending = false;
       clearNativeGrant();
+      retireAudioSource();
     }
     scheduleRecapture();
     consumePendingSearchRequest();
@@ -240,6 +247,7 @@ if (!window.__BrowserPort_listener) {
   }
   window.addEventListener('popstate', () => {
     clearNativeGrant();
+    retireAudioSource();
     scheduleRecapture();
     consumePendingSearchRequest();
   });
@@ -445,6 +453,15 @@ if (!window.__BrowserPort_listener) {
     sendJsonMessage({ type: 'video-control-grant-v1', playerId: currentPlayerId, token: null });
   }
 
+  function isNativeRelayUrl() {
+    try {
+      const url = new URL(CONFIG.WS_URL);
+      return url.protocol === 'ws:' && ['127.0.0.1', '[::1]'].includes(url.hostname);
+    } catch {
+      return false;
+    }
+  }
+
   function setNativeGrant({ captureId, mediaId, pageUrl, allow }) {
     if (!captureActive || captureId !== currentCaptureId || mediaId !== controlMediaId
       || !controlMediaId || pageUrl !== location.href) return { ok: false };
@@ -452,12 +469,7 @@ if (!window.__BrowserPort_listener) {
       clearNativeGrant();
       return { ok: true };
     }
-    let local = false;
-    try {
-      const url = new URL(CONFIG.WS_URL);
-      local = url.protocol === 'ws:' && ['127.0.0.1', '[::1]'].includes(url.hostname);
-    } catch {}
-    if (allow !== true || !local || !nativePlaybackSupported || !announcedVideoEncoder
+    if (allow !== true || !isNativeRelayUrl() || !nativePlaybackSupported || !announcedVideoEncoder
       || !webSocket || webSocket.readyState !== WebSocket.OPEN
       || !videoElement || findVideo() !== videoElement
       || getVideoSrc(videoElement) !== lastVideoSrc) return { ok: false };
@@ -522,12 +534,19 @@ if (!window.__BrowserPort_listener) {
       videoElement = video;
       captureStreamSupported = typeof video.captureStream === 'function';
       lastVideoSrc = getVideoSrc(video);
+      scopedAudioCapturePage = location.href;
       audioTrack = null;
       attachVideoListeners(videoElement);
       startPlaybackReporter();
       startStatusReporter();
       if (captureStreamSupported) {
         mediaStream = video.captureStream?.(ENCODE.targetFps) || video.captureStream();
+        const sourceStream = mediaStream;
+        const audioTrackChanged = event => {
+          if (sourceStream === mediaStream && event.track?.kind === 'audio') retireAudioSource();
+        };
+        sourceStream.addEventListener?.('addtrack', audioTrackChanged);
+        sourceStream.addEventListener?.('removetrack', audioTrackChanged);
         const tracks = mediaStream.getVideoTracks();
         const audioTracks = mediaStream.getAudioTracks();
         audioTrack = audioTracks && audioTracks.length ? audioTracks[0] : null;
@@ -599,6 +618,8 @@ if (!window.__BrowserPort_listener) {
     }
     suppressReconnect = false;
     videoWatchSupported = false;
+    retireAudioSource();
+    audioWatchSupported = false;
     nativePlaybackSupported = false;
     clearNativeGrant();
     announcedVideoEncoder = null;
@@ -645,6 +666,7 @@ if (!window.__BrowserPort_listener) {
       } else if (message.type === 'hello-ack') {
         console.log('[BrowserPort] BrowserPort hello acknowledged:', message);
         videoWatchSupported = message.capabilities?.videoWatchV1 === true;
+        audioWatchSupported = message.capabilities?.audioWatchV1 === true && isNativeRelayUrl();
         nativePlaybackSupported = message.capabilities?.videoControlV1 === true;
         announceVideoSource();
       } else if (message.type === 'video-control-command-v1') {
@@ -659,6 +681,8 @@ if (!window.__BrowserPort_listener) {
     webSocket.onclose = () => {
       if (socket !== webSocket) return;
       clearNativeGrant();
+      retireAudioSource();
+      audioWatchSupported = false;
       console.log('[BrowserPort] WebSocket closed');
       if (connectTimeoutTimer) {
         clearTimeout(connectTimeoutTimer);
@@ -1225,6 +1249,8 @@ if (!window.__BrowserPort_listener) {
       }
     } catch (err) {
       if (active()) console.error('[BrowserPort] Audio track read failed:', err);
+    } finally {
+      if (active()) retireAudioSource();
     }
   }
 
@@ -1362,6 +1388,66 @@ if (!window.__BrowserPort_listener) {
     sendAudioChunk(mono, input.sampleRate, currentTime);
   }
 
+  function scopedAudioMediaIsCurrent(scope) {
+    return scope && scope.socket === webSocket && scope.video === videoElement
+      && scope.video === findVideo() && scope.src === getVideoSrc(scope.video)
+      && scope.page === location.href && scope.player === currentPlayerId
+      && scope.capture === currentCaptureId && scope.media === controlMediaId
+      && scope.mode === audioCaptureMode && captureActive && !scope.video.paused
+      && !scope.video.seeking && !scope.video.ended && Math.abs(scope.video.playbackRate - 1) <= 0.001
+      && (!scope.youtubePlayer || (scope.youtubePlayer === youtubeControlPlayer(scope.video)
+        && !youtubeControlBlocked(scope.youtubePlayer)));
+  }
+
+  function retireAudioSource() {
+    if (audioWatchSupported) scopedAudioNotBefore = performance.now() + SCOPED_AUDIO_SETTLE_MS;
+    if (!audioScope) return;
+    const old = audioScope;
+    audioScope = null;
+    old.observer?.disconnect();
+    if (old.socket === webSocket) {
+      sendJsonMessage({ type: 'audio-source-v1', state: 'stop', playerId: old.player });
+    }
+  }
+
+  function prepareScopedAudio(sampleRate, frames, position) {
+    if (!audioWatchSupported) return;
+    const youtube = isYouTube();
+    const youtubePlayer = youtube ? youtubeControlPlayer(videoElement) : null;
+    const eligible = captureActive && currentCaptureId && controlMediaId && audioCaptureMode
+      && scopedAudioCapturePage === location.href
+      && videoElement && videoElement === findVideo() && !videoElement.paused
+      && !videoElement.seeking && !videoElement.ended && Math.abs(videoElement.playbackRate - 1) <= 0.001
+      && lastVideoSrc && getVideoSrc(videoElement) === lastVideoSrc
+      && (!youtube || !youtubeControlBlocked(youtubePlayer))
+      && Number.isFinite(videoElement.currentTime) && Number.isFinite(videoElement.duration)
+      && videoElement.duration <= 604800 && videoElement.currentTime <= videoElement.duration
+      && Number.isInteger(sampleRate) && sampleRate >= 16000 && sampleRate <= 96000
+      && frames <= 8192 && Number.isFinite(position) && position >= 0 && position <= 604800;
+    if (!eligible || (audioScope && (!scopedAudioMediaIsCurrent(audioScope) || audioScope.rate !== sampleRate))) {
+      // Stop precedes any unscoped legacy packet; no old native watcher can receive it.
+      retireAudioSource();
+      return;
+    }
+    if (audioScope || performance.now() < scopedAudioNotBefore) return;
+    const scope = { socket: webSocket, video: videoElement, src: lastVideoSrc, page: location.href,
+      player: currentPlayerId, capture: currentCaptureId, media: controlMediaId,
+      mode: audioCaptureMode, rate: sampleRate, youtubePlayer };
+    audioScope = scope;
+    if (youtubePlayer) {
+      scope.observer = new MutationObserver(records => {
+        if (audioScope === scope && (!scopedAudioMediaIsCurrent(scope)
+          || records.some(record => youtubeAdClass(record.oldValue)))) retireAudioSource();
+      });
+      scope.observer.observe(youtubePlayer, {
+        attributes: true, attributeFilter: ['class'], attributeOldValue: true,
+      });
+    }
+    sendJsonMessage({ type: 'audio-source-v1', state: 'start', playerId: scope.player,
+      title: typeof document.title === 'string' ? document.title.slice(0, 96) : '' });
+    reportPlayback(true);
+  }
+
   function sendAudioChunk(samples, sampleRate, currentTimeSec) {
     if (!webSocket || webSocket.readyState !== WebSocket.OPEN) return;
     if (!currentPlayerId || !samples || samples.length === 0) return;
@@ -1390,6 +1476,7 @@ if (!window.__BrowserPort_listener) {
 
     const payload = new Float32Array(message, fullHeaderSize, samples.length);
     payload.set(samples);
+    prepareScopedAudio(sampleRate, samples.length, currentTimeSec);
     webSocket.send(message);
   }
 
@@ -1634,6 +1721,9 @@ if (!window.__BrowserPort_listener) {
 
   function onPlaybackEvent(event) {
     if (event?.type === 'emptied') clearNativeGrant();
+    if (['pause', 'seeking', 'seeked', 'ratechange', 'ended', 'loadedmetadata', 'emptied'].includes(event?.type)) {
+      retireAudioSource();
+    }
     const force = event?.type && event.type !== 'timeupdate';
     if (event?.type === 'play' || event?.type === 'playing') {
       ensureCaptureForPlayback(event.type);
@@ -1654,6 +1744,7 @@ if (!window.__BrowserPort_listener) {
 
   function reportPlayback(force) {
     if (nativeGrant && !isNativeGrantCurrent(nativeGrant)) clearNativeGrant();
+    if (audioScope && !scopedAudioMediaIsCurrent(audioScope)) retireAudioSource();
     if (!videoElement || !webSocket || webSocket.readyState !== WebSocket.OPEN) return;
     if (!currentPlayerId) return;
 
@@ -1693,6 +1784,7 @@ if (!window.__BrowserPort_listener) {
   }
 
   function stopAudioCapture() {
+    retireAudioSource();
     stopAudioTrackProcessor();
     if (audioFallbackTimer) {
       clearTimeout(audioFallbackTimer);
@@ -1729,6 +1821,7 @@ if (!window.__BrowserPort_listener) {
   }
 
   function stopAudioTrackProcessor() {
+    retireAudioSource();
     audioTrackProcessorRunning = false;
     if (audioTrackReader) {
       audioTrackReader.cancel().catch(() => { });
@@ -1790,6 +1883,7 @@ if (!window.__BrowserPort_listener) {
     mediaStream = null;
     videoElement = null;
     controlMediaId = null;
+    scopedAudioCapturePage = null;
     captureStreamSupported = false;
     lastVideoSrc = null;
     resetMetricsWindow();

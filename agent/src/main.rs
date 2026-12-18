@@ -19,6 +19,7 @@ use tokio::sync::{mpsc, RwLock};
 use tokio::time::{timeout, Duration};
 use tokio_tungstenite::tungstenite::Message;
 
+mod audio_watch;
 mod output_helper;
 mod video_watch;
 
@@ -140,6 +141,7 @@ struct SharedState {
     player_streams: HashMap<u32, PlayerStreamState>,
     player_configs: HashMap<u32, Value>,
     video_sources: Arc<RwLock<video_watch::Registry>>,
+    audio_sources: Arc<RwLock<audio_watch::Registry>>,
     syphon_client_count: usize,
     outputs: OutputFlags,
     output_availability: OutputAvailability,
@@ -159,6 +161,7 @@ impl Default for SharedState {
             player_streams: HashMap::new(),
             player_configs: HashMap::new(),
             video_sources: Arc::new(RwLock::new(video_watch::Registry::default())),
+            audio_sources: Arc::new(RwLock::new(audio_watch::Registry::default())),
             syphon_client_count: 0,
             outputs,
             output_availability,
@@ -995,13 +998,15 @@ async fn handle_connection(
 ) -> anyhow::Result<()> {
     let local = stream.local_addr()?.ip().is_loopback() && stream.peer_addr()?.ip().is_loopback();
     let mut scoped = false;
+    let mut audio = false;
     let mut control = false;
     let ws_stream = tokio_tungstenite::accept_hdr_async(
         stream,
         |req: &tokio_tungstenite::tungstenite::handshake::server::Request, reply| {
             scoped = req.uri().path() == video_watch::PATH;
             control = req.uri().path() == video_watch::CONTROL_PATH;
-            if (scoped || control) && (!local || req.headers().contains_key("origin")) {
+            audio = req.uri().path() == audio_watch::PATH;
+            if (scoped || control || audio) && (!local || req.headers().contains_key("origin")) {
                 return Err(tokio_tungstenite::tungstenite::http::Response::builder()
                     .status(403)
                     .body(Some(
@@ -1014,7 +1019,13 @@ async fn handle_connection(
     )
     .await
     .context("ws handshake failed")?;
-    let video_sources = Arc::clone(&state.read().await.video_sources);
+    let (video_sources, audio_sources) = {
+        let state = state.read().await;
+        (state.video_sources.clone(), state.audio_sources.clone())
+    };
+    if audio {
+        return audio_watch::serve(ws_stream, audio_sources).await;
+    }
     if control {
         return video_watch::serve_control(ws_stream, video_sources).await;
     }
@@ -1065,7 +1076,7 @@ async fn handle_connection(
             "role": role_name(role),
             "connectionId": conn_id,
             "server": "browser-port",
-            "capabilities": { "videoWatchV1": true, "videoControlV1": local && role == Role::BrowserPortExtension },
+            "capabilities": { "videoWatchV1": true, "audioWatchV1": local && role == Role::BrowserPortExtension, "videoControlV1": local && role == Role::BrowserPortExtension },
         }),
     );
     if role == Role::BrowserPortExtension {
@@ -1132,6 +1143,7 @@ async fn handle_connection(
     }
 
     video_sources.write().await.disconnect(conn_id);
+    audio_sources.write().await.disconnect(conn_id);
     let disconnected_players = {
         let mut lock = state.write().await;
         lock.remove_connection(conn_id)
@@ -1302,6 +1314,27 @@ async fn handle_text_message(
                 }
                 return;
             }
+            if msg_type == "audio-source-v1" {
+                if local {
+                    if let Some(player) = value["playerId"]
+                        .as_u64()
+                        .and_then(|id| u32::try_from(id).ok())
+                    {
+                        let sources = state.read().await.audio_sources.clone();
+                        let mut sources = sources.write().await;
+                        match value["state"].as_str() {
+                            Some("start") => sources.start(
+                                player,
+                                conn_id,
+                                value["title"].as_str().unwrap_or(""),
+                            ),
+                            Some("stop") => sources.stop(player, conn_id),
+                            _ => {}
+                        }
+                    }
+                }
+                return;
+            }
             if msg_type == "video-source-v1" {
                 let Some(player) = value["playerId"]
                     .as_u64()
@@ -1357,6 +1390,10 @@ async fn handle_text_message(
                 return;
             }
             if let Some(player_id) = player_id {
+                if local && msg_type == "playback" {
+                    let sources = state.read().await.audio_sources.clone();
+                    sources.write().await.playback(player_id, conn_id, &value);
+                }
                 let mut lock = state.write().await;
                 lock.route_player(player_id, conn_id);
                 if msg_type == "config" {
@@ -1709,6 +1746,13 @@ async fn handle_binary_message(
             .read()
             .await
             .send(binary_info.player_id, conn_id, payload);
+    }
+    if binary_info.msg_type == MSG_TYPE_AUDIO {
+        let sources = state.read().await.audio_sources.clone();
+        sources
+            .write()
+            .await
+            .pcm(binary_info.player_id, conn_id, payload);
     }
     broadcast_to_clients(state, Message::Binary(payload.to_vec().into())).await;
 }

@@ -98,3 +98,103 @@ test('a replaced track closes its late audio without sending it', async () => {
   assert.deepEqual(accepted, ['old closed', 'new closed']);
   assert.deepEqual(f.packets, [2]);
 });
+
+function scopedFixture(youtube = false) {
+  let now = 1000;
+  let classes = 'html5-video-player';
+  const player = { getAttribute: () => classes };
+  const tab = { currentSrc: 'blob:media', currentTime: 8, duration: 120, paused: false,
+    seeking: false, playbackRate: 1, closest: () => player };
+  const count = [];
+  const observers = [];
+  const handlers = new Map();
+  const location = { href: youtube ? 'https://www.youtube.com/watch?v=fixture' : 'http://127.0.0.1/test' };
+  const socket = {
+    readyState: 1,
+    send: message => count.push(typeof message === 'string' ? JSON.parse(message) : {
+      type: 'pcm', playerId: new DataView(message).getUint32(4, true),
+    }),
+  };
+  const ctx = {
+    window: { addEventListener() {} },
+    document: { body: {}, title: 'same', querySelector: () => tab, addEventListener: (key, fn) => handlers.set(key, fn) },
+    MutationObserver: class {
+      constructor(callback) { this.callback = callback; observers.push(this); }
+      observe() {}
+      disconnect() { this.disconnected = true; }
+    },
+    chrome: { runtime: { onMessage: { addListener() {} } } },
+    performance: { now: () => now },
+    WebSocket: { OPEN: 1 },
+    socket, tab, URL, location,
+  };
+  runInNewContext(source.slice(0, -entry.length - 1) + `
+    videoElement = tab;
+    captureActive = true;
+    currentPlayerId = 1;
+    currentCaptureId = 'cap';
+    controlMediaId = 'media';
+    audioCaptureMode = 'webaudio';
+    lastVideoSrc = tab.currentSrc;
+    scopedAudioCapturePage = location.href;
+    webSocket = socket;
+    globalThis.sound = {
+      packet: (rate = 48000) => sendAudioChunk(new Float32Array(2048), rate, tab.currentTime),
+      enable: () => audioWatchSupported = true,
+      event: type => onPlaybackEvent({type}),
+      remoteLocation: url => location.href = url,
+    };
+  }`, ctx);
+  return { ...ctx.sound, count, tab, observers, handlers,
+    tick: ms => { now += ms; }, classes: value => { classes = value; } };
+}
+
+const states = list => list.map(m => m.type === 'audio-source-v1' ? m.state : m.type);
+
+test('scoped PCM starts only after negotiation and retires before old-source packets', () => {
+  const f = scopedFixture();
+  f.packet();
+  assert.deepEqual(states(f.count), ['pcm'], 'legacy capture remains untouched before opt-in by Agent');
+  f.enable();
+  f.packet();
+  assert.deepEqual(states(f.count).slice(-3), ['start', 'playback', 'pcm']);
+  f.tab.seeking = true;
+  f.event('seeking');
+  f.packet();
+  assert.deepEqual(states(f.count).slice(-3), ['stop', 'playback', 'pcm']);
+  f.tab.seeking = false;
+  f.event('seeked');
+  f.packet();
+  assert.notEqual(states(f.count).at(-3), 'start', 'do not announce stale graph samples immediately after seek');
+  f.tick(201);
+  f.packet();
+  assert.deepEqual(states(f.count).slice(-3), ['start', 'playback', 'pcm']);
+  f.packet(44100);
+  assert.deepEqual(states(f.count).slice(-2), ['stop', 'pcm'], 'sample rate switches retire first');
+  f.tick(201);
+  f.packet(44100);
+  assert.deepEqual(states(f.count).slice(-3), ['start', 'playback', 'pcm']);
+  f.remoteLocation('http://127.0.0.1/replaced');
+  f.packet(44100);
+  assert.deepEqual(states(f.count).slice(-2), ['stop', 'pcm'], 'same object and src on another URL is not this capture');
+  f.tick(201);
+  f.packet(44100);
+  assert.deepEqual(states(f.count).slice(-2), ['pcm', 'pcm'], 'requires recapture, not automatic reuse on the new page');
+});
+
+test('a transient YouTube ad closes scoped PCM but does not change legacy playback', () => {
+  const f = scopedFixture(true);
+  f.enable();
+  f.packet();
+  const obs = f.observers.at(-1);
+  assert.deepEqual(states(f.count).slice(-3), ['start', 'playback', 'pcm']);
+  obs.callback([{ oldValue: 'html5-video-player ad-showing' }]);
+  assert.equal(obs.disconnected, true);
+  assert.equal(states(f.count).at(-1), 'stop');
+  f.packet();
+  assert.equal(states(f.count).at(-1), 'pcm');
+  f.tick(201);
+  f.classes('html5-video-player ad-interrupting');
+  f.packet();
+  assert.deepEqual(states(f.count).slice(-2), ['pcm', 'pcm']);
+});
