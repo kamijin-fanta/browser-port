@@ -41,6 +41,47 @@ $env:BROWSER_PORT_AGENT_BIND = "127.0.0.1:1844"
 cargo run --bin browser-port
 ```
 
+## Check the extension
+
+From the repository root, with Node.js 24 (the version used by CI):
+
+```bash
+node --check extention/background.js
+node --check extention/content.js
+node --check extention/popup.js
+node --test tests/*.test.mjs
+```
+
+These tests use mock Chrome APIs. They are not evidence of capture, permissions,
+or playback working in a real browser.
+
+### Independent A/B smoke check in Chrome
+
+Use a dedicated test profile without sync, load this checkout's `extention/`
+directory as an unpacked extension, and point it to a test Agent on loopback.
+Use only media you intend to capture. Leave the usual browser profile and any
+existing Agent alone.
+
+1. Open two different short videos in separate tabs and assign each tab to a
+   different player through the extension popup. Confirm both have their own
+   picture and playhead in the receiver.
+2. Pause and seek one tab from the popup. Verify only that tab changes, and the
+   seek does not resume playback. If checking native playback, use the popup's
+   explicit opt-in for just that video and verify revoking it stops native
+   control without pausing either tab.
+3. Keep A paused and reconnect to the test Agent. Confirm its current playhead
+   is reported again without resuming the tab; native control requires a fresh
+   grant. Never silently accept a denied browser or site permission.
+4. If checking YouTube, navigate within A while B stays open. The old video
+   watch must end at the transition, and a compatible receiver must not reuse
+   its prior selection or permission for the new media. Close A and confirm B
+   is still live.
+
+Record the checkout commit, OS, Chrome and Agent versions, and outcomes for A
+and B separately. Mark any route you did not test (e.g. video output, PCM, real
+YouTube) as unverified. Remove the unpacked extension from the test profile when
+the check is over.
+
 ## Build Artifacts Locally
 
 Resolve versions from git state first:
@@ -134,13 +175,16 @@ Release operation:
 ## CI Workflow
 
 `build-artifacts.yml` runs on `push`, `pull_request`, and manual dispatch.
-`v*` tag push additionally triggers GitHub Release publishing.
+Routine pushes to `yt-deck-browserport-integration` run the Linux extension
+test job only. They do not package installers or publish a release. Other refs
+and events retain their existing behavior; a `v*` tag push additionally
+triggers GitHub Release publishing.
 
 Matrix targets:
 
 - `windows-latest` (`x86_64-pc-windows-msvc`)
 - `ubuntu-latest` (`x86_64-unknown-linux-gnu`)
-- `macos-14` (`aarch64-apple-darwin`)
+- `macos-15` (`aarch64-apple-darwin`)
 
 Per job outputs uploaded as an artifact:
 
