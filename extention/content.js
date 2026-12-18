@@ -692,16 +692,26 @@ if (!window.__BrowserPort_listener) {
       throw new Error('このブラウザはWebCodecsに対応していません');
     }
 
-    encoder = new VideoEncoder({
-      output: handleEncodedChunk,
+    const video = videoElement;
+    const player = currentPlayerId;
+    const capture = currentCaptureId;
+    const current = () => encoder === instance && videoElement === video
+      && player === currentPlayerId && capture === currentCaptureId;
+    const instance = new VideoEncoder({
+      output: (chunk, metadata) => {
+        if (current() && instance.state !== 'closed') handleEncodedChunk(chunk, metadata);
+      },
       error: (err) => {
+        if (!current()) return;
         console.error('[BrowserPort] Encoder error:', err);
         reportStatus('error', 'エンコーダーでエラーが発生しました');
       },
     });
+    encoder = instance;
 
-    const config = await selectEncoderConfig(videoElement);
-    encoder.configure(config);
+    const config = await selectEncoderConfig(video, current);
+    if (!current() || !config || instance.state === 'closed') return;
+    instance.configure(config);
     activeEncoderConfig = config;
     currentCodec = typeof config.codec === 'string' ? config.codec : null;
     currentResolution = Number.isFinite(config.width) && Number.isFinite(config.height)
@@ -752,7 +762,7 @@ if (!window.__BrowserPort_listener) {
     return { width, height };
   }
 
-  async function selectEncoderConfig(video) {
+  async function selectEncoderConfig(video, current) {
     const { width, height } = clampVideoSize(
       video.videoWidth || 0,
       video.videoHeight || 0,
@@ -830,6 +840,7 @@ if (!window.__BrowserPort_listener) {
       for (const group of candidateGroups) {
         for (const codec of group.codecs) {
           for (const variant of group.variants) {
+            if (!current()) return null;
             const candidate = { ...baseConfig, codec, ...variant };
             try {
               const support = await VideoEncoder.isConfigSupported(candidate);
@@ -856,6 +867,7 @@ if (!window.__BrowserPort_listener) {
       }
     }
 
+    if (!current()) return null;
     console.error('[BrowserPort] H.264 encoder not available. Details:', failures);
     const detail = JSON.stringify(failures);
     throw new Error(`H.264エンコーダーが利用できません: ${detail}`);
@@ -1261,27 +1273,26 @@ if (!window.__BrowserPort_listener) {
     }
     stopTrackProcessor();
     trackProcessor = new MediaStreamTrackProcessor({ track: videoTrack });
-    trackReader = trackProcessor.readable.getReader();
+    const reader = trackProcessor.readable.getReader();
+    trackReader = reader;
     processorRunning = true;
-    processTrackFrames().catch((err) => {
-      console.error('[BrowserPort] Track processor error:', err);
-      scheduleVideoFrame();
-    });
+    void processTrackFrames(reader, encoder);
   }
 
-  async function processTrackFrames() {
+  async function processTrackFrames(reader, instance) {
+    const current = () => processorRunning && trackReader === reader && encoder === instance;
     try {
-      while (processorRunning && trackReader) {
-        const result = await trackReader.read();
-        if (!processorRunning || result.done) break;
-        const frame = result.value;
-        if (frame) {
-          encodeVideoFrame(frame);
-          frame.close();
+      while (current()) {
+        const { value: frame, done } = await reader.read();
+        try {
+          if (!current() || done) break;
+          if (frame) encodeVideoFrame(frame);
+        } finally {
+          frame?.close();
         }
       }
     } catch (err) {
-      console.error('[BrowserPort] Track processor read failed:', err);
+      if (current()) console.error('[BrowserPort] Track processor read failed:', err);
     }
   }
 
@@ -1587,9 +1598,9 @@ if (!window.__BrowserPort_listener) {
     }
 
     if (encoder) {
-      encoder.flush().catch(() => { });
-      encoder.close();
+      const oldEncoder = encoder;
       encoder = null;
+      if (oldEncoder.state !== 'closed') oldEncoder.close();
     }
 
     if (webSocket && !keepWebSocket) {

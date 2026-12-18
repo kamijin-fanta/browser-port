@@ -18,7 +18,7 @@ function fixture() {
     window: { addEventListener() {} },
     document: { body: {}, addEventListener() {} },
     MutationObserver: class { observe() {} },
-    chrome: { runtime: { onMessage: { addListener() {} } } },
+    chrome: { runtime: { onMessage: { addListener() {} }, sendMessage: () => Promise.resolve() } },
     VideoFrame: Frame,
     WebSocket: { OPEN: 1 },
     performance: { now: () => 1 },
@@ -86,4 +86,122 @@ test('track timestamp pacing is not reset by callback-only seek state', () => {
   a.track(10_001_000);
   a.track(10_040_000);
   assert.deepEqual(a.accepted, [[10_000_000, true], [10_040_000, false]]);
+});
+
+function encoderFixture() {
+  const checks = [];
+  const configured = [];
+  const encoders = [];
+  const sent = [];
+  const ctx = {
+    console,
+    document: { body: {}, addEventListener() {} },
+    MutationObserver: class { observe() {} },
+    chrome: { runtime: { onMessage: { addListener() {} }, sendMessage: () => Promise.resolve() } },
+    performance: { now: () => 1 },
+    setTimeout: () => 1,
+    clearTimeout() {},
+    WebSocket: { OPEN: 1 },
+    VideoEncoder: class {
+      state = 'unconfigured';
+      constructor({ output }) { this.output = output; encoders.push(this); }
+      configure(config) { configured.push([encoders.indexOf(this), config.width]); this.state = 'configured'; }
+      close() { this.state = 'closed'; }
+    },
+    check: video => new Promise(resolve => checks.push(() => resolve({
+      codec: 'avc1.42002A', width: video.videoWidth, height: 180,
+    }))),
+    socket: { readyState: 1, send: packet => sent.push(packet) },
+  };
+  ctx.window = { addEventListener() {}, VideoEncoder: ctx.VideoEncoder };
+  const inject = `
+  selectEncoderConfig = check;
+  webSocket = socket;
+  captureActive = true;
+  globalThis.videoEncoding = {
+    begin: (player, width) => {
+      videoElement = { videoWidth: width, requestVideoFrameCallback: () => 1 };
+      currentPlayerId = player;
+      return startEncoding();
+    },
+    retire: () => { encoder.close(); },
+  };
+}`;
+  runInNewContext(source.slice(0, -entry.length) + inject, ctx);
+  return { ...ctx.videoEncoding, checks, configured, encoders, sent };
+}
+
+test('slow support detection cannot configure the replacement encoder', async () => {
+  const f = encoderFixture();
+  const old = f.begin(1, 320);
+  f.retire();
+  const replacement = f.begin(2, 640);
+  f.checks[1]();
+  await replacement;
+  f.checks[0]();
+  await old;
+  assert.deepEqual(f.configured, [[1, 640]]);
+});
+
+test('a late video chunk from a retired encoder cannot be labeled as the replacement player', async () => {
+  const f = encoderFixture();
+  const old = f.begin(1, 320);
+  f.checks[0]();
+  await old;
+  f.retire();
+  const replacement = f.begin(2, 640);
+  f.checks[1]();
+  await replacement;
+  const chunk = { byteLength: 1, copyTo: dest => dest.set([1]), type: 'key', timestamp: 42 };
+  f.encoders[0].output(chunk);
+  f.encoders[1].output(chunk);
+  const binary = f.sent.filter(packet => typeof packet !== 'string');
+  assert.equal(binary.length, 1);
+  assert.equal(new DataView(binary[0].buffer).getUint32(4, true), 2);
+});
+
+test('a late track frame is closed but never fed to a replacement encoder', async () => {
+  const readers = [];
+  const encoded = [];
+  const closed = [];
+  class MediaStreamTrackProcessor {
+    constructor() {
+      let deliver;
+      const reader = {
+        read: () => new Promise(resolve => { deliver = resolve; }),
+        cancel: () => Promise.resolve(),
+        releaseLock() {},
+        emit: (timestamp) => deliver({
+          done: false, value: { timestamp, close: () => closed.push(timestamp) },
+        }),
+      };
+      readers.push(reader);
+      this.readable = { getReader: () => reader };
+    }
+  }
+  const ctx = {
+    console, MediaStreamTrackProcessor,
+    window: { MediaStreamTrackProcessor, addEventListener() {} },
+    document: { body: {}, addEventListener() {} },
+    MutationObserver: class { observe() {} },
+    chrome: { runtime: { onMessage: { addListener() {} } } },
+    encoded: (label, timestamp) => encoded.push([label, timestamp]),
+  };
+  const inject = `
+  globalThis.startTrack = label => {
+    videoTrack = {};
+    encoder = { state: 'configured', encodeQueueSize: 0,
+      encode: frame => encoded(label, frame.timestamp) };
+    startTrackProcessor();
+  };
+}`;
+  runInNewContext(source.slice(0, -entry.length) + inject, ctx);
+  ctx.startTrack('old');
+  ctx.startTrack('new');
+  readers[0].emit(10_000_000);
+  await new Promise(setImmediate);
+  readers[1].emit(20_000_000);
+  await new Promise(setImmediate);
+  assert.deepEqual(encoded, [['new', 20_000_000]]);
+  assert.deepEqual(closed, [10_000_000, 20_000_000]);
 });
