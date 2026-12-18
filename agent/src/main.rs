@@ -20,6 +20,7 @@ use tokio::time::{timeout, Duration};
 use tokio_tungstenite::tungstenite::Message;
 
 mod output_helper;
+mod video_watch;
 
 #[cfg(target_os = "macos")]
 mod macos_login_item;
@@ -138,6 +139,7 @@ struct SharedState {
     player_routes: HashMap<u32, ConnId>,
     player_streams: HashMap<u32, PlayerStreamState>,
     player_configs: HashMap<u32, Value>,
+    video_sources: Arc<RwLock<video_watch::Registry>>,
     syphon_client_count: usize,
     outputs: OutputFlags,
     output_availability: OutputAvailability,
@@ -156,6 +158,7 @@ impl Default for SharedState {
             player_routes: HashMap::new(),
             player_streams: HashMap::new(),
             player_configs: HashMap::new(),
+            video_sources: Arc::new(RwLock::new(video_watch::Registry::default())),
             syphon_client_count: 0,
             outputs,
             output_availability,
@@ -990,9 +993,29 @@ async fn handle_connection(
     stop: Arc<AtomicBool>,
     output_manager: Arc<Mutex<OutputProcessManager>>,
 ) -> anyhow::Result<()> {
-    let ws_stream = tokio_tungstenite::accept_async(stream)
-        .await
-        .context("ws handshake failed")?;
+    let local = stream.local_addr()?.ip().is_loopback() && stream.peer_addr()?.ip().is_loopback();
+    let mut scoped = false;
+    let ws_stream = tokio_tungstenite::accept_hdr_async(
+        stream,
+        |req: &tokio_tungstenite::tungstenite::handshake::server::Request, reply| {
+            scoped = req.uri().path() == video_watch::PATH;
+            if scoped && (!local || req.headers().contains_key("origin")) {
+                return Err(tokio_tungstenite::tungstenite::http::Response::builder()
+                    .status(403)
+                    .body(Some(
+                        "Video watch requires a native loopback connection".into(),
+                    ))
+                    .expect("fixed response"));
+            }
+            Ok(reply)
+        },
+    )
+    .await
+    .context("ws handshake failed")?;
+    let video_sources = Arc::clone(&state.read().await.video_sources);
+    if scoped {
+        return video_watch::serve(ws_stream, video_sources).await;
+    }
     let conn_id = next_id.fetch_add(1, Ordering::SeqCst);
     let (mut ws_tx, mut ws_rx) = ws_stream.split();
     let (outgoing_tx, mut outgoing_rx) = mpsc::unbounded_channel::<Message>();
@@ -1037,6 +1060,7 @@ async fn handle_connection(
             "role": role_name(role),
             "connectionId": conn_id,
             "server": "browser-port",
+            "capabilities": { "videoWatchV1": true },
         }),
     );
     if role == Role::BrowserPortExtension {
@@ -1099,6 +1123,7 @@ async fn handle_connection(
         }
     }
 
+    video_sources.write().await.disconnect(conn_id);
     let disconnected_players = {
         let mut lock = state.write().await;
         lock.remove_connection(conn_id)
@@ -1239,6 +1264,24 @@ async fn handle_text_message(
 
     match role {
         Role::BrowserPortExtension => {
+            if msg_type == "video-source-v1" {
+                let Some(player) = value["playerId"]
+                    .as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                else {
+                    return;
+                };
+                let sources = Arc::clone(&state.read().await.video_sources);
+                let mut registry = sources.write().await;
+                match value["state"].as_str() {
+                    Some("start") => {
+                        registry.start(player, conn_id, value["title"].as_str().unwrap_or(""))
+                    }
+                    Some("stop") => registry.stop(player, conn_id),
+                    _ => {}
+                }
+                return;
+            }
             if !matches!(
                 msg_type,
                 "register"
@@ -1616,6 +1659,18 @@ async fn handle_binary_message(
             binary_info.timestamp_us,
             binary_info.payload_len,
         );
+    }
+    if binary_info.msg_type == MSG_TYPE_VIDEO
+        && payload
+            .get(1..4)
+            .is_some_and(|hdr| hdr[0] == 1 && hdr[1] <= 1 && hdr[2] == 0)
+        && payload.len() == 20 + binary_info.payload_len
+    {
+        let sources = Arc::clone(&state.read().await.video_sources);
+        sources
+            .read()
+            .await
+            .send(binary_info.player_id, conn_id, payload);
     }
     broadcast_to_clients(state, Message::Binary(payload.to_vec().into())).await;
 }

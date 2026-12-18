@@ -49,6 +49,8 @@ if (!window.__BrowserPort_listener) {
   let audioTrack = null;
   let encoder = null;
   let webSocket = null;
+  let videoWatchSupported = false;
+  let announcedVideoEncoder = null;
   let currentPlayerId = null;
   let currentCaptureId = null;
   let controlMediaId = null;
@@ -438,6 +440,30 @@ if (!window.__BrowserPort_listener) {
     }
   }
 
+  function announceVideoSource() {
+    if (!currentPlayerId || !captureActive || !videoWatchSupported
+      || !webSocket || webSocket.readyState !== WebSocket.OPEN
+      || !encoder || encoder.state !== 'configured' || announcedVideoEncoder === encoder) return;
+    webSocket.send(JSON.stringify({
+      type: 'video-source-v1', playerId: currentPlayerId, state: 'start',
+      title: typeof document.title === 'string' ? document.title.slice(0, 96) : '',
+    }));
+    announcedVideoEncoder = encoder;
+    // The announcement can follow the first encode if the Agent handshake was
+    // still in flight. Give newly scoped viewers an independently decodable AU.
+    forceNextKeyframe = true;
+  }
+
+  function retireVideoSource() {
+    if (!announcedVideoEncoder) return;
+    announcedVideoEncoder = null;
+    if (webSocket?.readyState === WebSocket.OPEN && currentPlayerId) {
+      webSocket.send(JSON.stringify({
+        type: 'video-source-v1', playerId: currentPlayerId, state: 'stop',
+      }));
+    }
+  }
+
   function connectWebSocket() {
     if (!shouldReconnect()) {
       return;
@@ -447,6 +473,8 @@ if (!window.__BrowserPort_listener) {
       return;
     }
     suppressReconnect = false;
+    videoWatchSupported = false;
+    announcedVideoEncoder = null;
     webSocket = new WebSocket(CONFIG.WS_URL);
     webSocket.binaryType = 'arraybuffer';
 
@@ -487,6 +515,8 @@ if (!window.__BrowserPort_listener) {
         console.log('[BrowserPort] BrowserPort info:', message);
       } else if (message.type === 'hello-ack') {
         console.log('[BrowserPort] BrowserPort hello acknowledged:', message);
+        videoWatchSupported = message.capabilities?.videoWatchV1 === true;
+        announceVideoSource();
       } else if (message.type === 'search') {
         handleSearch(message);
       } else if (message.type === 'control') {
@@ -731,6 +761,7 @@ if (!window.__BrowserPort_listener) {
       description: null,
     };
     sendDecoderConfig();
+    announceVideoSource();
 
     reportStatus('capturing');
     if (videoTrack && 'MediaStreamTrackProcessor' in window) {
@@ -1597,6 +1628,7 @@ if (!window.__BrowserPort_listener) {
       frameCallbackHandle = null;
     }
 
+    retireVideoSource();
     if (encoder) {
       const oldEncoder = encoder;
       encoder = null;

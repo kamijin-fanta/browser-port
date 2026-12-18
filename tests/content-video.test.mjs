@@ -124,7 +124,8 @@ function encoderFixture() {
       currentPlayerId = player;
       return startEncoding();
     },
-    retire: () => { encoder.close(); },
+    retire: () => { retireVideoSource(); encoder.close(); },
+    optIn: () => { videoWatchSupported = true; announceVideoSource(); },
   };
 }`;
   runInNewContext(source.slice(0, -entry.length) + inject, ctx);
@@ -204,4 +205,23 @@ test('a late track frame is closed but never fed to a replacement encoder', asyn
   await new Promise(setImmediate);
   assert.deepEqual(encoded, [['new', 20_000_000]]);
   assert.deepEqual(closed, [10_000_000, 20_000_000]);
+});
+
+test('scoped announcements begin only after Agent opt-in and end before retiring the encoder', async () => {
+  const f = encoderFixture();
+  const capture = f.begin(1, 320);
+  f.checks[0]();
+  await capture;
+  const notices = () => f.sent.filter(entry => typeof entry === 'string')
+    .map(entry => JSON.parse(entry)).filter(entry => entry.type === 'video-source-v1');
+  assert.equal(notices().length, 0);
+  f.optIn();
+  f.optIn();
+  assert.deepEqual(notices().map(entry => [entry.playerId, entry.state]), [[1, 'start']]);
+  f.retire();
+  const second = f.begin(2, 640);
+  f.checks[1]();
+  await second;
+  assert.deepEqual(notices().map(entry => [entry.playerId, entry.state]),
+    [[1, 'start'], [1, 'stop'], [2, 'start']]);
 });

@@ -102,3 +102,24 @@ Unified entrypoint:
 - macOS DMG script: `installer/macos/build-dmg.sh`
 
 These scripts are unsigned defaults for local/internal distribution.
+
+### Read-only local video watch (v1)
+
+A native client on loopback can open `/video-watch-v1` on the existing Agent
+WebSocket port. Connections with an HTTP Origin are not allowed on this path.
+The Agent sends `video-sources-v1` with `protocolVersion: 1` and a list of
+`{playerId, generation, title}` for video started in a compatible BrowserPort
+extension. The opaque decimal generation is connection-list scoped: choose a
+listed row on this **same socket** within 30 seconds with
+`{type:"video-bind-v1",playerId,generation}`. A successful
+`video-bound-v1` echoes both fields; a rejected selection ends the watch.
+Only that capture's v1 video messages follow, not audio or transport controls.
+The viewer should wait for an independently decodable key frame and enforce
+its own freshness limit.
+
+Stopping or replacing the capture, losing the source connection, or falling
+behind the bounded relay queue ends this watch. The receiver must discard
+cached frames on close and request a new explicit selection to follow a
+replacement. The endpoint does not change the existing legacy relay or switch
+outputs. A replacement gets a new generation even when the extension reused
+its WebSocket or the player has the same title.

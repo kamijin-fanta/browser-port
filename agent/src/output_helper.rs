@@ -5000,11 +5000,13 @@ fn extract_annexb_parameter_sets(payload: &[u8]) -> Option<(Vec<Vec<u8>>, usize)
 #[cfg(test)]
 mod tests {
     use super::{
-        annexb_contains_idr, annexb_contains_sps_or_pps, annexb_to_avcc, avcc_to_annexb,
+        annexb_contains_idr, annexb_contains_sps_or_pps, avcc_to_annexb,
         h264_nal_types, is_annexb, parse_avcc_record, parse_decode_backend_preference,
         parse_output_helper_cli_args, preferred_backend_order, select_backend_with,
-        vt_prepare_sample_payload, DecodeBackendKind, DecodeBackendPreference, H264Context,
+        DecodeBackendKind, DecodeBackendPreference, H264Context,
     };
+    #[cfg(target_os = "macos")]
+    use super::{annexb_to_avcc, vt_prepare_sample_payload};
 
     fn sample_avcc() -> Vec<u8> {
         let sps = [0x67, 0x42, 0x00, 0x1F];
@@ -5067,6 +5069,7 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
+    #[cfg(target_os = "macos")]
     #[test]
     fn annexb_payload_converts_to_avcc() {
         let annexb = vec![0, 0, 0, 1, 0x65, 0x88, 0, 0, 1, 0x41, 0x99];
@@ -5126,6 +5129,7 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
+    #[cfg(target_os = "macos")]
     #[test]
     fn vt_prepare_accepts_annexb() {
         let annexb = vec![0, 0, 0, 1, 0x65, 0x88];
@@ -5133,6 +5137,7 @@ mod tests {
         assert_eq!(avcc, vec![0, 0, 0, 2, 0x65, 0x88]);
     }
 
+    #[cfg(target_os = "macos")]
     #[cfg(target_os = "macos")]
     #[test]
     fn vt_prepare_normalizes_two_byte_avcc_to_four_byte() {
