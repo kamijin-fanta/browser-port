@@ -83,7 +83,7 @@ if (!window.__BrowserPort_listener) {
   let connectTimeoutTimer = null;
   let captureActive = false;
   let documentActive = true;
-  let preparedCaptureId = null;
+  let preparedCapture = null;
   let forceNextKeyframe = false;
   let suppressReconnect = false;
   let audioContext = null;
@@ -115,18 +115,28 @@ if (!window.__BrowserPort_listener) {
   // Listen for messages from background
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     switch (message.type) {
-      case 'PREPARE_CAPTURE':
-        preparedCaptureId = typeof message.captureId === 'string' && captureReady()
-          ? message.captureId : null;
-        sendResponse({ ok: preparedCaptureId !== null });
+      case 'PREPARE_CAPTURE': {
+        const video = findVideo();
+        preparedCapture = typeof message.captureId === 'string' && captureReady(video)
+          ? { id: message.captureId, video, src: getVideoSrc(video), stream: video.srcObject, page: location.href }
+          : null;
+        sendResponse({ ok: preparedCapture !== null });
         return false;
-      case 'START_CAPTURE':
-        if (!documentActive || typeof message.captureId !== 'string'
-            || preparedCaptureId !== message.captureId || !captureReady()) {
+      }
+      case 'START_CAPTURE': {
+        const review = preparedCapture;
+        if (!review || review.id !== message.captureId) {
           sendResponse({ ok: false });
           return false;
         }
-        preparedCaptureId = null;
+        // Consume one review even if the selected media has already changed.
+        preparedCapture = null;
+        const video = findVideo();
+        if (!captureReady(video) || video !== review.video || getVideoSrc(video) !== review.src
+            || video.srcObject !== review.stream || location.href !== review.page) {
+          sendResponse({ ok: false });
+          return false;
+        }
         captureActive = true;
         applyRuntimeSettings(message.settings);
         cleanup();
@@ -142,6 +152,7 @@ if (!window.__BrowserPort_listener) {
         }
         sendResponse({ ok: started, mediaId: started ? controlMediaId : null });
         return false;
+      }
       case 'GRANT_NATIVE_PLAYBACK':
         sendResponse(setNativeGrant(message));
         return false;
@@ -172,7 +183,7 @@ if (!window.__BrowserPort_listener) {
   // other deck. But a page leaving (including BFCache) ends its selection.
   window.addEventListener('pagehide', () => {
     documentActive = false;
-    preparedCaptureId = null;
+    preparedCapture = null;
     if (!captureActive || currentPlayerId === null || !currentCaptureId) return;
     const playerId = currentPlayerId;
     const captureId = currentCaptureId;
@@ -226,6 +237,7 @@ if (!window.__BrowserPort_listener) {
   document.addEventListener('yt-navigate-start', () => {
     if (!isYouTube()) return;
     youtubeNavigationPending = true;
+    preparedCapture = null;
     clearNativeGrant();
     retireAudioSource();
   });
@@ -283,6 +295,7 @@ if (!window.__BrowserPort_listener) {
     return settings;
   }
   window.addEventListener('popstate', () => {
+    preparedCapture = null;
     clearNativeGrant();
     retireAudioSource();
     scheduleRecapture();
@@ -545,9 +558,9 @@ if (!window.__BrowserPort_listener) {
       status: result.ok ? 'accepted' : result.notSeekable ? 'not-seekable' : 'rejected' });
   }
 
-  function captureReady() {
-    const video = findVideo();
-    return Boolean(documentActive && video && video.readyState >= 2 && !video.error);
+  function captureReady(video) {
+    return Boolean(documentActive && !youtubeNavigationPending
+      && video && video.readyState >= 2 && !video.error);
   }
 
   function startCapture() {

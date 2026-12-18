@@ -28,6 +28,7 @@ function fixture() {
     readyState: 4, currentSrc: 'a.mp4',
     addEventListener(type, handler) { if (type === 'loadeddata') delayed.push(handler); },
   };
+  let selectedVideo = video;
   const socket = {
     readyState: 1,
     close() { closes++; this.readyState = 3; },
@@ -44,7 +45,7 @@ function fixture() {
     location: { href: 'https://example.test/video' },
     started() { starts++; },
     window: { addEventListener(name, handler) { events.set(name, handler); } },
-    document: { body: {}, querySelector: () => video, addEventListener() {} },
+    document: { body: {}, querySelector: () => selectedVideo, addEventListener() {} },
     MutationObserver: class { observe() {} },
     chrome: { runtime: {
       onMessage: { addListener(fn) { listener = fn; } },
@@ -87,6 +88,7 @@ function fixture() {
     return response;
   };
   return { ctx, events, messages, frames, delayed, video, request, sockets, timers,
+    select: value => { selectedVideo = value; },
     starts: () => starts, closes: () => closes, tracksStopped: () => tracksStopped };
 }
 
@@ -158,4 +160,33 @@ test('a retired socket cannot register, report an error or cancel the new handsh
   current.onerror(new Error('current relay unavailable'));
   assert.equal(f.messages.at(-1).captureId, 'new');
   assert.equal(f.messages.at(-1).status, 'error');
+});
+
+
+test('preparing a tab never authorizes replacement media on the same page', () => {
+  const f = fixture();
+  f.ctx.attachCapture('old');
+  f.ctx.instrumentStart();
+  const prepare = id => f.request({ type: 'PREPARE_CAPTURE', captureId: id }).ok;
+  const start = id => f.request({ type: 'START_CAPTURE', playerId: 1, captureId: id }).ok;
+  assert.equal(prepare('first'), true);
+  f.select({ ...f.video });
+  assert.equal(start('first'), false, 'same URL, different video element');
+  f.select(f.video);
+  assert.equal(start('first'), false, 'a rejected review cannot be replayed');
+  assert.equal(prepare('second'), true);
+  f.video.currentSrc = 'b.mp4';
+  assert.equal(start('second'), false, 'same video element, different URL');
+  assert.equal(prepare('third'), true);
+  f.video.srcObject = {};
+  assert.equal(start('third'), false, 'same element and URL, different media stream');
+  assert.equal(prepare('fourth'), true);
+  f.ctx.location.href += '#different';
+  assert.equal(start('fourth'), false, 'a same-document route replacement needs review');
+  assert.equal(f.starts(), 0);
+  assert.deepEqual(f.frames, [], 'no revoke or change to the already running capture');
+  assert.equal(f.closes(), 0);
+  assert.equal(prepare('fresh'), true);
+  assert.equal(start('fresh'), true);
+  assert.equal(f.starts(), 1);
 });
