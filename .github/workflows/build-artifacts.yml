@@ -27,6 +27,9 @@ jobs:
           node --test tests/*.test.mjs
 
   build:
+    # Routine pushes to the integration branch only exercise the extension.
+    # Other refs, pull requests and explicit runs retain their existing path.
+    if: github.event_name != 'push' || github.ref != 'refs/heads/yt-deck-browserport-integration'
     needs: extension-tests
     name: Build (${{ matrix.os_name }})
     runs-on: ${{ matrix.runner }}
