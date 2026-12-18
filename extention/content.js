@@ -613,14 +613,17 @@ if (!window.__BrowserPort_listener) {
         if (!tracks.length) {
           throw new Error('キャプチャしたストリームに映像トラックがありません');
         }
-        videoTrack = tracks[0];
-        videoTrack.onended = () => {
+        const sourceTrack = tracks[0];
+        videoTrack = sourceTrack;
+        sourceTrack.onended = () => {
+          // A queued event can arrive after a recapture of the same player.
+          if (!isCurrentCapture(captureId) || mediaStream !== sourceStream || videoTrack !== sourceTrack) return;
           console.log('[BrowserPort] Video track ended');
           reportStatus('ended');
           scheduleRecapture();
         };
-        if (videoTrack.applyConstraints) {
-          videoTrack.applyConstraints({ frameRate: ENCODE.targetFps }).catch(() => { });
+        if (sourceTrack.applyConstraints) {
+          sourceTrack.applyConstraints({ frameRate: ENCODE.targetFps }).catch(() => { });
         }
       } else {
         console.warn('[BrowserPort] captureStream is not supported; falling back to DOM frames');
@@ -1950,8 +1953,10 @@ if (!window.__BrowserPort_listener) {
     }
 
     if (videoTrack) {
-      videoTrack.stop();
+      const retiredTrack = videoTrack;
       videoTrack = null;
+      retiredTrack.onended = null;
+      retiredTrack.stop();
     }
     if (audioTrack) {
       audioTrack.stop();

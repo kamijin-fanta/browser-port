@@ -12,6 +12,7 @@ function fixture() {
   const frames = [];
   const delayed = [];
   const sockets = [];
+  const videoTracks = [];
   const timers = new Map();
   class RelaySocket {
     static OPEN = 1;
@@ -27,6 +28,12 @@ function fixture() {
   const video = {
     readyState: 4, currentSrc: 'a.mp4',
     addEventListener(type, handler) { if (type === 'loadeddata') delayed.push(handler); },
+    removeEventListener() {},
+    captureStream() {
+      const track = { stop() { tracksStopped++; } };
+      videoTracks.push(track);
+      return { getVideoTracks: () => [track], getAudioTracks: () => [] };
+    },
   };
   let selectedVideo = video;
   const socket = {
@@ -78,6 +85,10 @@ function fixture() {
       video.readyState = 1;
       return startCapture();
     };
+    globalThis.recapture = () => {
+      cleanup(true, true);
+      return startCapture();
+    };
     globalThis.instrumentStart = () => {
       startCapture = () => { started(); return true; };
     };
@@ -87,7 +98,7 @@ function fixture() {
     listener(message, {}, x => { response = x; });
     return response;
   };
-  return { ctx, events, messages, frames, delayed, video, request, sockets, timers,
+  return { ctx, events, messages, frames, delayed, video, request, sockets, timers, videoTracks,
     select: value => { selectedVideo = value; },
     starts: () => starts, closes: () => closes, tracksStopped: () => tracksStopped };
 }
@@ -189,4 +200,32 @@ test('preparing a tab never authorizes replacement media on the same page', () =
   assert.equal(prepare('fresh'), true);
   assert.equal(start('fresh'), true);
   assert.equal(f.starts(), 1);
+});
+
+test('a delayed end from the old track cannot restart a recaptured deck', () => {
+  const f = fixture();
+  const id = 'same-player-assignment';
+  assert.equal(f.request({ type: 'PREPARE_CAPTURE', captureId: id }).ok, true);
+  assert.equal(f.request({ type: 'START_CAPTURE', playerId: 1, captureId: id }).ok, true);
+  const firstTrack = f.videoTracks[0];
+  const oldEnded = firstTrack.onended;
+  // A same-player, same-element recapture retains its assignment and socket.
+  assert.equal(f.ctx.recapture(), true);
+  assert.equal(f.videoTracks.length, 2);
+  const currentTrack = f.videoTracks[1];
+  const originalTimers = [...f.timers.keys()];
+  const originalStatus = f.messages.length;
+  oldEnded(); // callback already queued before cleanup
+  assert.equal(f.messages.length, originalStatus, 'no ended status for the replacement');
+  assert.deepEqual([...f.timers.keys()], originalTimers, 'no stale recapture scheduled');
+
+  currentTrack.onended();
+  assert.equal(f.messages.at(-1).captureId, id);
+  assert.equal(f.messages.at(-1).status, 'ended');
+  assert.equal(f.timers.size, originalTimers.length + 1);
+  f.events.get('pagehide')({ persisted: true });
+  const afterLeaving = f.messages.length;
+  oldEnded();
+  assert.equal(f.messages.length, afterLeaving, 'a stopped capture cannot report old track state');
+  assert.equal(f.timers.size, 0);
 });
