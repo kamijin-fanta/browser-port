@@ -58,6 +58,8 @@ if (!window.__BrowserPort_listener) {
   let trackReader = null;
   let processorRunning = false;
   let lastEncodedTimestampUs = null;
+  let callbackClockIsMedia = null;
+  let callbackSeekCompleted = false;
   let frameCounter = 0;
   let lastDecoderConfigSig = null;
   let pendingDecoderConfig = null;
@@ -708,6 +710,8 @@ if (!window.__BrowserPort_listener) {
     resetMetricsWindow();
 
     lastEncodedTimestampUs = null;
+    callbackClockIsMedia = null;
+    callbackSeekCompleted = false;
     frameCounter = 0;
     lastDecoderConfigSig = null;
     pendingDecoderConfig = {
@@ -1284,10 +1288,24 @@ if (!window.__BrowserPort_listener) {
   function onVideoFrame(now, metadata) {
     if (!videoElement || !encoder || encoder.state === 'closed') return;
 
-    const mediaTime = Number.isFinite(metadata.mediaTime)
-      ? metadata.mediaTime
-      : (now / 1000);
-    const timestampUs = Math.round(mediaTime * 1_000_000);
+    if (videoElement.seeking) {
+      scheduleVideoFrame();
+      return;
+    }
+
+    const usesMediaTime = Number.isFinite(metadata.mediaTime);
+    const timestampUs = Math.round(usesMediaTime ? metadata.mediaTime * 1_000_000 : now * 1000);
+    const changedClock = callbackClockIsMedia !== null && callbackClockIsMedia !== usesMediaTime;
+    const wrapped = usesMediaTime && lastEncodedTimestampUs !== null
+      && (lastEncodedTimestampUs - timestampUs) >= (1_000_000 / ENCODE.targetFps);
+    if (callbackSeekCompleted || changedClock || wrapped) {
+      // Unlike track timestamps, mediaTime can jump backwards. Otherwise
+      // the old frame-rate throttle discards video until it catches up.
+      lastEncodedTimestampUs = null;
+      forceNextKeyframe = true;
+    }
+    callbackSeekCompleted = false;
+    callbackClockIsMedia = usesMediaTime;
 
     const frame = new VideoFrame(videoElement, { timestamp: timestampUs });
     encodeVideoFrame(frame, timestampUs);
@@ -1442,6 +1460,8 @@ if (!window.__BrowserPort_listener) {
     const force = event?.type && event.type !== 'timeupdate';
     if (event?.type === 'play' || event?.type === 'playing') {
       ensureCaptureForPlayback(event.type);
+    } else if (event?.type === 'seeked') {
+      callbackSeekCompleted = true;
     } else if (event?.type === 'ended') {
       reportStatus('ended');
       scheduleRecapture();
@@ -1600,6 +1620,8 @@ if (!window.__BrowserPort_listener) {
     lastDecoderConfigSig = null;
     pendingDecoderConfig = null;
     lastEncodedTimestampUs = null;
+    callbackClockIsMedia = null;
+    callbackSeekCompleted = false;
     frameCounter = 0;
     forceNextKeyframe = false;
 
