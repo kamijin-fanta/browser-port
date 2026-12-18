@@ -4,6 +4,7 @@
 const SETTINGS_STORAGE_KEY = 'browserPortSettings';
 let pendingAssignment = null;
 let assignmentRevision = 0;
+const controlsInFlight = new WeakSet();
 
 const DEFAULT_SETTINGS = {
   wsUrl: 'ws://127.0.0.1:1844',
@@ -279,6 +280,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         .catch(err => sendResponse({ success: false, error: err.message }));
       return true;
 
+    case 'CONTROL_PLAYER':
+      if (sender.url !== chrome.runtime.getURL('popup.html')) return false;
+      controlPlayer(message).then(sendResponse, () => sendResponse({
+        success: false, error: '選択したタブを操作できませんでした。',
+      }));
+      return true;
+
     case 'SAVE_SETTINGS':
       settingsReady
         .then(() => handleSaveSettings(message.settings))
@@ -347,6 +355,7 @@ async function handleAssignPlayer(tabId, playerId, pageUrl) {
       return { success: false, error: isCurrent() ? TAB_UNAVAILABLE : TAB_CHANGED };
     }
 
+    candidate.mediaId = typeof started.mediaId === 'string' ? started.mediaId : null;
     const displaced = [];
     for (const [id, assignment] of Object.entries(state.assignments)) {
       if (assignment.tabId === null || (Number(id) !== playerId && assignment.tabId !== tabId)) continue;
@@ -365,6 +374,37 @@ async function handleAssignPlayer(tabId, playerId, pageUrl) {
     return { success: false, error: isCurrent() ? TAB_UNAVAILABLE : TAB_CHANGED };
   } finally {
     pendingAssignment = null;
+  }
+}
+
+async function controlPlayer({ playerId, tabId, pageUrl, captureId, mediaId, action, time }) {
+  const invalid = { success: false, error: 'プレイヤーまたは動画が変わりました。対象タブで開き直してください。' };
+  if (!knownPlayer(playerId) || !['play', 'pause', 'seek'].includes(action)) return invalid;
+  if (action === 'seek' && (!Number.isFinite(time) || time < 0 || time > 604800)) {
+    return { success: false, error: '有効な再生位置を入力してください。' };
+  }
+  const assignment = state.assignments[playerId];
+  const current = () => !pendingAssignment && state.assignments[playerId] === assignment
+    && assignment.tabId === tabId && assignment.documentId && assignment.status === 'capturing'
+    && captureId === assignment.captureId && mediaId && mediaId === assignment.mediaId;
+  if (!current() || controlsInFlight.has(assignment)) return invalid;
+
+  controlsInFlight.add(assignment);
+  try {
+    const [active] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (active?.id !== tabId || active.url !== pageUrl || active.status !== 'complete' || !current()) {
+      return invalid;
+    }
+    const result = await chrome.tabs.sendMessage(tabId, {
+      type: 'CONTROL_CAPTURE', captureId, mediaId, pageUrl, action, time,
+    }, { documentId: assignment.documentId });
+    if (!current()) return invalid;
+    return result?.ok ? { success: true } : {
+      success: false,
+      error: result?.notSeekable ? 'その位置には移動できません。' : invalid.error,
+    };
+  } finally {
+    controlsInFlight.delete(assignment);
   }
 }
 
@@ -420,12 +460,13 @@ async function handleSaveSettings(rawSettings) {
 }
 
 function handleStreamStatus(message, sender) {
-  const { playerId, status, error, stats, captureId } = message;
+  const { playerId, status, error, stats, captureId, mediaId } = message;
   if (!knownPlayer(playerId)) return;
   const assignment = state.assignments[playerId];
   if (assignment.tabId !== sender.tab?.id || !assignment.documentId
       || assignment.documentId !== sender.documentId || assignment.captureId !== captureId) return;
 
+  assignment.mediaId = typeof mediaId === 'string' ? mediaId : null;
   if (stats) {
     assignment.stats = normalizeStats(stats);
   }

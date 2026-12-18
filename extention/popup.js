@@ -35,6 +35,17 @@ const settingsStatusEl = document.getElementById('settings-status');
 const presetDefaultEl = document.getElementById('preset-default');
 const presetButtons = Array.from(document.querySelectorAll('[data-preset]'));
 
+const playbackControls = document.getElementById('playback-controls');
+const playbackTarget = document.getElementById('playback-target');
+const playbackForm = document.getElementById('playback-form');
+const playTab = document.getElementById('play-tab');
+const pauseTab = document.getElementById('pause-tab');
+const seekTab = document.getElementById('seek-tab');
+const seekPosition = document.getElementById('seek-position');
+const playbackResult = document.getElementById('playback-result');
+let playbackBusy = false;
+let playbackKey = '';
+
 let currentTab = null;
 let assignments = {};
 let browserPortConnected = false;
@@ -47,6 +58,18 @@ const deckCards = new Map();
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   currentTab = tab;
   updateExtensionVersion();
+
+  playTab.addEventListener('click', () => void controlCurrentTab('play'));
+  pauseTab.addEventListener('click', () => void controlCurrentTab('pause'));
+  playbackForm.addEventListener('submit', event => {
+    event.preventDefault();
+    if (!event.isComposing) void controlCurrentTab('seek');
+  });
+  seekPosition.addEventListener('keydown', event => {
+    if (event.key === 'Enter' && (event.isComposing || event.repeat || event.keyCode === 229)) {
+      event.preventDefault();
+    }
+  });
 
   settingsFormEl.addEventListener('submit', onSettingsSubmit);
   settingsFormEl.addEventListener('input', () => {
@@ -220,6 +243,61 @@ function updateDeckCard(playerId, assignment) {
   deck.title.textContent = stats.tabTitle || 'N/A';
 }
 
+function currentPlaybackTarget() {
+  if (currentTab?.id == null || !currentTab.url) return null;
+  const row = Object.entries(assignments).find(([, a]) =>
+    a.tabId === currentTab.id && a.status === 'capturing' && a.captureId && a.mediaId);
+  return row && { playerId: Number(row[0]), captureId: row[1].captureId, mediaId: row[1].mediaId };
+}
+
+function renderPlaybackControls() {
+  const target = currentPlaybackTarget();
+  const key = target ? `${target.playerId}:${target.captureId}:${target.mediaId}` : '';
+  if (key !== playbackKey) {
+    seekPosition.value = '';
+    playbackResult.textContent = '';
+    playbackKey = key;
+  }
+  playbackControls.hidden = !target;
+  if (target) playbackTarget.textContent = `プレイヤー ${target.playerId} · このタブの再生操作`;
+  for (const button of [playTab, pauseTab, seekTab]) button.disabled = !target || playbackBusy;
+}
+
+function parseSeekPosition(raw) {
+  const input = raw.trim();
+  if (!/^\d{1,6}(?::\d{2}){0,2}(?:\.\d{1,3})?$/.test(input)) return null;
+  const parts = input.split(':').map(Number);
+  if (parts.some((n, i) => i > 0 && n >= 60)) return null;
+  const seconds = parts.reduce((total, n) => total * 60 + n, 0);
+  return seconds <= 604800 ? seconds : null;
+}
+
+async function controlCurrentTab(action) {
+  const target = currentPlaybackTarget();
+  if (!target || playbackBusy) return;
+  const time = action === 'seek' ? parseSeekPosition(seekPosition.value) : undefined;
+  if (time === null) {
+    playbackResult.textContent = '秒、分:秒、または時:分:秒を入力してください。';
+    return;
+  }
+  const key = playbackKey;
+  playbackBusy = true;
+  renderPlaybackControls();
+  try {
+    const r = await chrome.runtime.sendMessage({
+      type: 'CONTROL_PLAYER', ...target, tabId: currentTab.id, pageUrl: currentTab.url, action, time,
+    });
+    if (key === playbackKey) playbackResult.textContent = r?.success
+      ? { play: '再生しました。', pause: '一時停止しました。', seek: '移動を要求しました。' }[action]
+      : r?.error || '選択したタブを操作できませんでした。';
+  } catch {
+    if (key === playbackKey) playbackResult.textContent = '選択したタブを操作できませんでした。';
+  } finally {
+    playbackBusy = false;
+    renderPlaybackControls();
+  }
+}
+
 function renderPlayers() {
   for (let pid = 1; pid <= 4; pid += 1) {
     const assignment = assignments[pid] || {
@@ -229,6 +307,7 @@ function renderPlayers() {
     };
     updateDeckCard(pid, assignment);
   }
+  renderPlaybackControls();
 }
 
 function getPlayerStatusLabel(status, isActive, isCurrentTab) {

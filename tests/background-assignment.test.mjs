@@ -40,7 +40,7 @@ function fixture() {
         onUpdated: { addListener(fn) { update = fn; } },
         async sendMessage(tabId, message, target) {
           calls.push([message.type, tabId, target?.documentId, message.captureId]);
-          return hook.message?.(tabId, message, target) ?? { ok: true };
+          return hook.message?.(tabId, message, target) ?? { ok: true, mediaId: 'media-' + tabId };
         },
       },
       scripting: {
@@ -162,4 +162,23 @@ test('stopping an attempt while it waits cannot resurrect that player', async ()
   const state = await f.assignments();
   assert.equal(state[1].tabId, null);
   assert.equal(state[2].tabId, 12);
+});
+
+test('toolbar controls are restricted to the reviewed tab, document and media', async () => {
+  const f = await seeded();
+  f.select(11);
+  const rows = await f.assignments();
+  const first = rows[1];
+  const command = { type: 'CONTROL_PLAYER', playerId: 1, tabId: 11, pageUrl: page(11),
+    captureId: first.captureId, mediaId: first.mediaId, action: 'seek', time: 62.5 };
+  assert.equal((await f.request(command)).success, true);
+  assert.deepEqual(f.calls[0], ['CONTROL_CAPTURE', 11, 'doc-11', first.captureId]);
+  for (const wrong of [
+    { mediaId: 'stale-media' }, { captureId: rows[2].captureId },
+    { playerId: 2 }, { time: Infinity }, { action: 'toggle' },
+  ]) assert.equal((await f.request({ ...command, ...wrong })).success, false);
+  f.select(12);
+  assert.equal((await f.request(command)).success, false);
+  assert.equal(f.calls.length, 1);
+  assert.equal(await f.request(command, { url: page(11), tab: { id: 11 } }), undefined);
 });

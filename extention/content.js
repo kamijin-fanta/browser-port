@@ -51,6 +51,8 @@ if (!window.__BrowserPort_listener) {
   let webSocket = null;
   let currentPlayerId = null;
   let currentCaptureId = null;
+  let controlMediaId = null;
+  let controlMediaRevision = 0;
   let frameCallbackHandle = null;
   let trackProcessor = null;
   let trackReader = null;
@@ -119,8 +121,11 @@ if (!window.__BrowserPort_listener) {
           cleanup();
           currentCaptureId = null;
         }
-        sendResponse({ ok: started });
+        sendResponse({ ok: started, mediaId: started ? controlMediaId : null });
         return false;
+      case 'CONTROL_CAPTURE':
+        toolbarPlayback(message).then(sendResponse, () => sendResponse({ ok: false }));
+        return true;
       case 'UPDATE_SETTINGS':
         if (message.captureId !== currentCaptureId) return false;
         applyRuntimeSettings(message.settings);
@@ -332,6 +337,37 @@ if (!window.__BrowserPort_listener) {
     }
   }
 
+  async function toolbarPlayback({ action, time, captureId, mediaId, pageUrl }) {
+    const video = videoElement;
+    const current = () => video && captureActive && videoElement === video && findVideo() === video
+      && pageUrl === location.href && getVideoSrc(video) === lastVideoSrc
+      && captureId === currentCaptureId && mediaId && mediaId === controlMediaId;
+    if (!current()) return { ok: false };
+    if (action === 'play') {
+      await video.play();
+    } else if (action === 'pause') {
+      video.pause();
+    } else if (action === 'seek') {
+      if (!Number.isFinite(time) || time < 0 || time > 604800 || !Number.isFinite(video.duration)
+          || time > video.duration) return { ok: false, notSeekable: true };
+      const ranges = video.seekable;
+      let seekable = false;
+      for (let i = 0; i < ranges.length; i++) {
+        if (time >= ranges.start(i) && time <= ranges.end(i)) {
+          seekable = true;
+          break;
+        }
+      }
+      if (!seekable) return { ok: false, notSeekable: true };
+      video.currentTime = time;
+    } else {
+      return { ok: false };
+    }
+    if (!current()) return { ok: false };
+    reportPlayback(true);
+    return { ok: true };
+  }
+
   function captureReady() {
     const video = findVideo();
     return Boolean(video && video.readyState >= 2 && !video.error);
@@ -391,6 +427,7 @@ if (!window.__BrowserPort_listener) {
 
       connectWebSocket();
       maybeStartEncoding();
+      controlMediaId = String(++controlMediaRevision);
       return true;
     } catch (err) {
       console.error('[BrowserPort] Failed to capture:', err);
@@ -1553,6 +1590,7 @@ if (!window.__BrowserPort_listener) {
     }
     mediaStream = null;
     videoElement = null;
+    controlMediaId = null;
     captureStreamSupported = false;
     lastVideoSrc = null;
     resetMetricsWindow();
@@ -1602,6 +1640,7 @@ if (!window.__BrowserPort_listener) {
       type: 'STREAM_STATUS',
       playerId: currentPlayerId,
       captureId: currentCaptureId,
+      mediaId: controlMediaId,
       status,
       error,
       stats,
