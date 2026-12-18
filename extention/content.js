@@ -736,6 +736,9 @@ if (!window.__BrowserPort_listener) {
         playerId: currentPlayerId,
       }));
       stopReconnectTimer();
+      // This relay connection has not seen the old one's playhead. In
+      // particular a paused tab may never pass the normal change filter.
+      reportPlayback(true);
       forceNextKeyframe = true;
       maybeStartEncoding();
     };

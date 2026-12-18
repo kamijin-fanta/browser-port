@@ -92,6 +92,8 @@ function fixture() {
     globalThis.instrumentStart = () => {
       startCapture = () => { started(); return true; };
     };
+    globalThis.pollPlayback = () => reportPlayback(false);
+    globalThis.reconnect = () => connectWebSocket();
   }`, ctx);
   const request = (message) => {
     let response;
@@ -228,4 +230,39 @@ test('a delayed end from the old track cannot restart a recaptured deck', () => 
   oldEnded();
   assert.equal(f.messages.length, afterLeaving, 'a stopped capture cannot report old track state');
   assert.equal(f.timers.size, 0);
+});
+
+test('a reconnect publishes a paused playhead after registering on the new socket', () => {
+  const start = (f, playerId) => {
+    Object.assign(f.video, { currentTime: 21.25 + playerId, duration: 90, paused: true, playbackRate: 1 });
+    const captureId = `paused-${playerId}`;
+    assert.equal(f.request({ type: 'PREPARE_CAPTURE', captureId }).ok, true);
+    assert.equal(f.request({ type: 'START_CAPTURE', playerId, captureId }).ok, true);
+    const socket = f.sockets[0];
+    socket.readyState = 1;
+    socket.onopen();
+    f.ctx.pollPlayback();
+    return socket;
+  };
+  const a = fixture(), b = fixture();
+  const old = start(a, 1);
+  const other = start(b, 2);
+  assert.equal(old.sent.find(m => m.type === 'playback').currentTime, 22.25);
+  const untouched = other.sent.slice();
+
+  old.close();
+  old.onclose();
+  a.ctx.reconnect();
+  const current = a.sockets[1];
+  current.readyState = 1;
+  current.onopen();
+  assert.deepEqual(current.sent.map(m => m.type), ['hello', 'register', 'playback']);
+  assert.deepEqual(current.sent[2], {
+    type: 'playback', playerId: 1, currentTime: 22.25, duration: 90,
+    paused: true, playbackRate: 1, seeking: false,
+  });
+  a.ctx.pollPlayback();
+  b.ctx.pollPlayback();
+  assert.equal(current.sent.length, 3, 'unchanged ticks are still deduplicated on the new connection');
+  assert.deepEqual(other.sent, untouched, 'the other deck does not republish or change');
 });
