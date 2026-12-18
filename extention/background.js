@@ -342,18 +342,18 @@ async function handleAssignPlayer(tabId, playerId, pageUrl) {
     }
     const documentId = injection.documentId;
     const options = { documentId };
-    const ready = await chrome.tabs.sendMessage(tabId, { type: 'PREPARE_CAPTURE' }, options);
+    const captureId = crypto.randomUUID();
+    const ready = await chrome.tabs.sendMessage(tabId, { type: 'PREPARE_CAPTURE', captureId }, options);
     if (!ready?.ok) return { success: false, error: TAB_UNAVAILABLE };
     if (!await isSelected()) return { success: false, error: TAB_CHANGED };
 
-    const captureId = crypto.randomUUID();
     candidate = { tabId, documentId, captureId, status: 'capturing', stats: null };
+    attempt.candidate = { playerId, tabId, documentId, captureId };
     const started = await chrome.tabs.sendMessage(tabId, {
       type: 'START_CAPTURE',
       playerId,
       settings: state.settings,
       captureId,
-      requireReady: true,
     }, options);
     if (!started?.ok || !isCurrent()) {
       await stopAssignment(candidate);
@@ -471,8 +471,15 @@ function handleStreamStatus(message, sender) {
   const { playerId, status, error, stats, captureId, mediaId } = message;
   if (!knownPlayer(playerId)) return;
   const assignment = state.assignments[playerId];
-  if (assignment.tabId !== sender.tab?.id || !assignment.documentId
-      || assignment.documentId !== sender.documentId || assignment.captureId !== captureId) return;
+  const fromCapture = row => row?.tabId === sender.tab?.id && row?.documentId
+    && row.documentId === sender.documentId && row.captureId === captureId;
+  if (status === 'document-hidden') {
+    const candidate = pendingAssignment?.candidate;
+    if (candidate?.playerId === playerId && fromCapture(candidate)) assignmentRevision++;
+    if (fromCapture(assignment)) state.assignments[playerId] = createIdleAssignment();
+    return;
+  }
+  if (!fromCapture(assignment)) return;
 
   assignment.mediaId = typeof mediaId === 'string' ? mediaId : null;
   if (stats) {

@@ -82,6 +82,8 @@ if (!window.__BrowserPort_listener) {
   let reconnectTimer = null;
   let connectTimeoutTimer = null;
   let captureActive = false;
+  let documentActive = true;
+  let preparedCaptureId = null;
   let forceNextKeyframe = false;
   let suppressReconnect = false;
   let audioContext = null;
@@ -114,13 +116,17 @@ if (!window.__BrowserPort_listener) {
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     switch (message.type) {
       case 'PREPARE_CAPTURE':
-        sendResponse({ ok: captureReady() });
+        preparedCaptureId = typeof message.captureId === 'string' && captureReady()
+          ? message.captureId : null;
+        sendResponse({ ok: preparedCaptureId !== null });
         return false;
       case 'START_CAPTURE':
-        if (typeof message.captureId !== 'string' || (message.requireReady && !captureReady())) {
+        if (!documentActive || typeof message.captureId !== 'string'
+            || preparedCaptureId !== message.captureId || !captureReady()) {
           sendResponse({ ok: false });
           return false;
         }
+        preparedCaptureId = null;
         captureActive = true;
         applyRuntimeSettings(message.settings);
         cleanup();
@@ -162,12 +168,43 @@ if (!window.__BrowserPort_listener) {
     }
   });
 
+  // Page visibility alone does not revoke: another tab may be playing the
+  // other deck. But a page leaving (including BFCache) ends its selection.
+  window.addEventListener('pagehide', () => {
+    documentActive = false;
+    preparedCaptureId = null;
+    if (!captureActive || currentPlayerId === null || !currentCaptureId) return;
+    const playerId = currentPlayerId;
+    const captureId = currentCaptureId;
+    captureActive = false;
+    currentCaptureId = null;
+    cleanup();
+    try {
+      void Promise.resolve(chrome.runtime.sendMessage({
+        type: 'STREAM_STATUS', playerId, captureId, status: 'document-hidden',
+      })).catch(() => {});
+    } catch {
+      // The extension may already be detached; the local capture is closed.
+    }
+  });
+  window.addEventListener('pageshow', () => {
+    // Restoring the document does not restore capture or native consent.
+    documentActive = true;
+  });
+
+  function isCurrentCapture(captureId) {
+    return documentActive && captureActive && currentPlayerId !== null
+      && typeof captureId === 'string' && captureId === currentCaptureId;
+  }
+
   // --- Auto-recapture: MutationObserver ---
   let recaptureTimer = null;
   function scheduleRecapture() {
-    if (!currentPlayerId) return;
+    const captureId = currentCaptureId;
+    if (!isCurrentCapture(captureId)) return;
     if (recaptureTimer) clearTimeout(recaptureTimer);
     recaptureTimer = setTimeout(() => {
+      if (!isCurrentCapture(captureId)) return;
       console.log('[BrowserPort] Recapturing after video change');
       cleanup(true, true); // keepPlayerId = true, keepWebSocket = true
       startCapture();
@@ -510,10 +547,12 @@ if (!window.__BrowserPort_listener) {
 
   function captureReady() {
     const video = findVideo();
-    return Boolean(video && video.readyState >= 2 && !video.error);
+    return Boolean(documentActive && video && video.readyState >= 2 && !video.error);
   }
 
   function startCapture() {
+    const captureId = currentCaptureId;
+    if (!isCurrentCapture(captureId)) return false;
     try {
       const video = findVideo();
       if (!video) {
@@ -523,7 +562,9 @@ if (!window.__BrowserPort_listener) {
       }
       if (video.readyState < 2) {
         // Wait for video to be ready
-        video.addEventListener('loadeddata', () => startCapture(), { once: true });
+        video.addEventListener('loadeddata', () => {
+          if (isCurrentCapture(captureId) && findVideo() === video && videoElement !== video) startCapture();
+        }, { once: true });
         return false;
       }
 

@@ -58,6 +58,8 @@ Use matching versions for the Chrome Extension and Agent. Do not mix different v
 - On macOS, use Syphon instead of Spout.
 - On hosts without NDI Runtime, NDI output remains unavailable while BrowserPort itself still runs.
 
+Leaving the page stops that tab’s capture. Returning with the browser’s Back button does not restart it: assign the tab again to continue. Merely switching tabs does not stop playback or capture.
+
 ### Local, capture-scoped playback control (v1)
 
 For compatible local apps, assign the active tab first, then click **この動画のローカル再生操作を許可** in the BrowserPort popup. This grants play, pause and seek for the **current video only** to native apps on the same computer. Click **許可を取り消す** to revoke it. Navigation, capture replacement, and reconnect do not carry the permission forward. Permission does not start playback or send the video to any app's output.

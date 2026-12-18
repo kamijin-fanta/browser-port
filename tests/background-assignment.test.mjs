@@ -198,3 +198,49 @@ test('native playback permission only comes from popup for the current exact ass
   assert.equal((await f.request(permit)).success, true);
   assert.deepEqual(grants()[0], ['GRANT_NATIVE_PLAYBACK', 11, 'doc-11', row.captureId]);
 });
+
+test('only the matching pagehide retires a live assignment, leaving the other deck untouched', async () => {
+  const f = await seeded();
+  const a = (await f.assignments())[1];
+  const b = (await f.assignments())[2];
+  const report = { type: 'STREAM_STATUS', playerId: 1, captureId: a.captureId, status: 'document-hidden' };
+  for (const sender of [{ tab: { id: 12 }, documentId: 'doc-11' }, { tab: { id: 11 }, documentId: 'old-doc' }]) {
+    await f.request(report, sender);
+    assert.equal((await f.assignments())[1].captureId, a.captureId);
+  }
+  await f.request(report, { tab: { id: 11 }, documentId: 'doc-11' });
+  assert.equal((await f.assignments())[1].tabId, null);
+  assert.equal((await f.assignments())[2].captureId, b.captureId);
+  assert.deepEqual(f.calls, [], 'no stop is sent to a restored or unrelated document');
+
+  f.select(11);
+  assert.equal((await f.assign(11, 1)).success, true);
+  const successor = (await f.assignments())[1];
+  await f.request(report, { tab: { id: 11 }, documentId: 'doc-11' });
+  assert.equal((await f.assignments())[1].captureId, successor.captureId);
+  assert.equal((await f.assignments())[2].captureId, b.captureId);
+});
+
+test('a pagehide before the startup reply prevents a handoff to a retired document', async () => {
+  const f = await seeded();
+  let release;
+  let captureId;
+  f.hook.message = (_tab, m) => {
+    if (m.type === 'START_CAPTURE') {
+      captureId = m.captureId;
+      return new Promise(resolve => { release = resolve; });
+    }
+  };
+  const pending = f.assign(13, 1);
+  await tick();
+  assert.ok(captureId && release);
+  await f.request({ type: 'STREAM_STATUS', playerId: 1, captureId, status: 'document-hidden' },
+    { tab: { id: 13 }, documentId: 'doc-13' });
+  release({ ok: true });
+  assert.equal((await pending).success, false);
+  assert.deepEqual(f.calls.filter(e => e[0] === 'STOP_CAPTURE'), [
+    ['STOP_CAPTURE', 13, 'doc-13', captureId],
+  ]);
+  assert.equal((await f.assignments())[1].tabId, 11);
+  assert.equal((await f.assignments())[2].tabId, 12);
+});
