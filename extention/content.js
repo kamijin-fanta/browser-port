@@ -712,7 +712,12 @@ if (!window.__BrowserPort_listener) {
       if (!current()) return;
       connectTimeoutTimer = null;
       if (socket.readyState === WebSocket.CONNECTING) {
-        console.warn('[BrowserPort] WebSocket connection still pending');
+        // Retire before closing so late events from this attempt cannot
+        // register a player or interfere with the next socket.
+        webSocket = null;
+        socket.close();
+        reportStatus('error', 'レシーバーへの接続がタイムアウトしました。再接続を試みます。');
+        scheduleReconnect();
       }
     }, CONNECT_TIMEOUT_MS);
 
@@ -783,7 +788,7 @@ if (!window.__BrowserPort_listener) {
     socket.onerror = (err) => {
       if (!current()) return;
       console.error('[BrowserPort] WebSocket error:', err);
-      if (connectTimeoutTimer) {
+      if (connectTimeoutTimer && socket.readyState !== WebSocket.CONNECTING) {
         clearTimeout(connectTimeoutTimer);
         connectTimeoutTimer = null;
       }
@@ -1929,7 +1934,7 @@ if (!window.__BrowserPort_listener) {
   function cleanup(keepPlayerId = false, keepWebSocket = false) {
     cancelScheduledRecapture();
     stopReconnectTimer();
-    if (connectTimeoutTimer) {
+    if (connectTimeoutTimer && !keepWebSocket) {
       clearTimeout(connectTimeoutTimer);
       connectTimeoutTimer = null;
     }
@@ -2007,8 +2012,10 @@ if (!window.__BrowserPort_listener) {
   function scheduleReconnect() {
     if (!shouldReconnect()) return;
     if (reconnectTimer) return;
-    reconnectTimer = setInterval(() => {
-      if (!shouldReconnect()) {
+    const captureId = currentCaptureId;
+    const timer = setInterval(() => {
+      if (reconnectTimer !== timer) return;
+      if (!isCurrentCapture(captureId)) {
         stopReconnectTimer();
         return;
       }
@@ -2016,6 +2023,7 @@ if (!window.__BrowserPort_listener) {
         connectWebSocket();
       }
     }, RECONNECT_INTERVAL_MS);
+    reconnectTimer = timer;
   }
 
   function stopReconnectTimer() {

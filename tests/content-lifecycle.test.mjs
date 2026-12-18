@@ -14,6 +14,7 @@ function fixture() {
   const sockets = [];
   const videoTracks = [];
   const timers = new Map();
+  const intervals = new Map();
   class RelaySocket {
     static OPEN = 1;
     static CONNECTING = 0;
@@ -47,8 +48,8 @@ function fixture() {
     console: { log() {}, warn() {}, error() {} },
     setTimeout(fn) { const id = Symbol(); timers.set(id, fn); return id; },
     clearTimeout(id) { timers.delete(id); },
-    setInterval() { return Symbol(); },
-    clearInterval() {},
+    setInterval(fn) { const id = Symbol(); intervals.set(id, fn); return id; },
+    clearInterval(id) { intervals.delete(id); },
     location: { href: 'https://example.test/video' },
     started() { starts++; },
     window: { addEventListener(name, handler) { events.set(name, handler); } },
@@ -100,7 +101,7 @@ function fixture() {
     listener(message, {}, x => { response = x; });
     return response;
   };
-  return { ctx, events, messages, frames, delayed, video, request, sockets, timers, videoTracks,
+  return { ctx, events, messages, frames, delayed, video, request, sockets, timers, intervals, videoTracks,
     select: value => { selectedVideo = value; },
     starts: () => starts, closes: () => closes, tracksStopped: () => tracksStopped };
 }
@@ -265,4 +266,55 @@ test('a reconnect publishes a paused playhead after registering on the new socke
   b.ctx.pollPlayback();
   assert.equal(current.sent.length, 3, 'unchanged ticks are still deduplicated on the new connection');
   assert.deepEqual(other.sent, untouched, 'the other deck does not republish or change');
+});
+
+test('a stalled relay handshake is retired and retried without touching the other deck', () => {
+  const a = fixture(), b = fixture();
+  a.ctx.openRelay('deck-a', 1);
+  b.ctx.openRelay('deck-b', 2);
+  const old = a.sockets[0];
+  const oldOpen = old.onopen;
+  const oldClose = old.onclose;
+  const other = b.sockets[0];
+  other.readyState = 1;
+  other.onopen();
+  const otherMessages = other.sent.slice();
+  const [id] = a.timers.keys();
+  const timeout = a.timers.get(id);
+  a.timers.delete(id);
+  timeout();
+  assert.equal(old.readyState, 3, 'stalled socket must be closed');
+  assert.equal(a.messages.at(-1).captureId, 'deck-a');
+  assert.equal(a.messages.at(-1).status, 'error');
+  assert.equal(a.sockets.length, 1, 'do not open a second socket in the timeout callback');
+  assert.equal(a.intervals.size, 1, 'schedule one bounded retry');
+  const [retry] = a.intervals.values();
+  retry();
+  assert.equal(a.sockets.length, 2);
+  retry();
+  assert.equal(a.sockets.length, 2, 'one connecting socket at a time');
+  oldOpen();
+  oldClose();
+  assert.deepEqual(a.sockets[1].sent, [], 'late events cannot register through the retry');
+  assert.equal(a.timers.size, 1, 'late events cannot clear the new deadline');
+
+  a.events.get('pagehide')({ persisted: true });
+  retry(); // queued before cleanup
+  assert.equal(a.sockets.length, 2, 'no retry after leaving the page');
+  assert.equal(a.intervals.size, 0);
+  assert.equal(a.timers.size, 0);
+  assert.deepEqual(other.sent, otherMessages);
+  assert.equal(other.readyState, 1);
+});
+
+test('recapturing the same media while connecting keeps the original handshake deadline', () => {
+  const a = fixture();
+  a.ctx.openRelay('deck-a', 1);
+  const [timer] = a.timers.keys();
+  assert.equal(a.ctx.recapture(), true);
+  assert.equal(a.sockets.length, 1);
+  assert.deepEqual([...a.timers.keys()], [timer], 'retaining the socket must retain its deadline');
+  a.sockets[0].readyState = 1;
+  a.sockets[0].onopen();
+  assert.equal(a.timers.size, 0, 'successful open clears that deadline');
 });
