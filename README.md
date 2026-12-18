@@ -57,3 +57,11 @@ Use matching versions for the Chrome Extension and Agent. Do not mix different v
 
 - On macOS, use Syphon instead of Spout.
 - On hosts without NDI Runtime, NDI output remains unavailable while BrowserPort itself still runs.
+
+### Local, capture-scoped playback control (v1)
+
+For compatible local apps, assign the active tab first, then click **この動画のローカル再生操作を許可** in the BrowserPort popup. This grants play, pause and seek for the **current video only** to native apps on the same computer. Click **許可を取り消す** to revoke it. Navigation, capture replacement, and reconnect do not carry the permission forward. Permission does not start playback or send the video to any app's output.
+
+Protocol: open `ws://127.0.0.1:1844/video-control-v1` without an Origin header. The Agent sends `{"type":"video-controls-v1","instance":"…","sources":[...]}`; each entry has `playerId`, `generation`, `title`, and `token`. For apps also using `/video-watch-v1`, require the same top-level Agent instance, player and generation as the already selected capture. Pin the token at the operator's selection rather than replacing it automatically. The same socket accepts **one** `{"type":"video-control-v1","playerId":1,"generation":"…","token":"…","action":"pause"}`. Use `play`, `pause` or `seek`; only `seek` takes a `time` field, in seconds inside the video's current seekable range. The Agent returns `{"type":"video-control-result-v1","status":"…"}` and closes. `accepted` means the exact media accepted the operation, not that a seek or presentation has finished. `not-seekable`, `rejected`, `unavailable`, `selection-ended`, and `unconfirmed` are not confirmations. Do not retry automatically. A native app should require a new operator action after a failure.
+
+This is a loopback-only interface for trusted local apps, not an authentication boundary against other software on the computer. It does not change the older BrowserPort control protocol or the read-only video watch. Do not log the per-capture token.

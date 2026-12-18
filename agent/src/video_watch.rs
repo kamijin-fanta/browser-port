@@ -2,12 +2,13 @@ use crate::{ConnId, PROTOCOL_VERSION};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc,
 };
+use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::{
     net::TcpStream,
-    sync::{broadcast, RwLock},
+    sync::{broadcast, mpsc, oneshot, RwLock},
     time::{timeout, Duration},
 };
 use tokio_tungstenite::{
@@ -16,24 +17,100 @@ use tokio_tungstenite::{
 };
 
 pub(crate) const PATH: &str = "/video-watch-v1";
+pub(crate) const CONTROL_PATH: &str = "/video-control-v1";
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
 const PLAYER_COUNT: usize = 4;
 const CAPACITY: usize = 4;
 const MAX_FRAME: usize = 4 * 1024 * 1024 + 20;
 const RESPONSE: Duration = Duration::from_secs(30);
 const SEND: Duration = Duration::from_millis(250);
 
-#[derive(Default)]
 pub(crate) struct Registry {
+    instance: String,
     players: [Option<Source>; PLAYER_COUNT],
     generation: u64,
+    request_id: u64,
+}
+
+impl Default for Registry {
+    fn default() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let boot = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        Self {
+            instance: format!(
+                "{}-{}-{}",
+                std::process::id(),
+                boot.as_nanos(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ),
+            players: Default::default(),
+            generation: 0,
+            request_id: 0,
+        }
+    }
 }
 
 struct Source {
     owner: ConnId,
     generation: u64,
     title: String,
+    controls: Option<Controls>,
     stopped: Arc<AtomicBool>,
     frames: broadcast::Sender<Bytes>,
+}
+
+struct Controls {
+    token: String,
+    sender: mpsc::UnboundedSender<Message>,
+    pending: Option<(String, oneshot::Sender<&'static str>)>,
+}
+
+struct Command {
+    kind: String,
+    player_id: u32,
+    generation: String,
+    token: String,
+    action: String,
+    time: Option<f64>,
+}
+
+impl Command {
+    fn parse(text: &str) -> Option<Self> {
+        let json: Value = serde_json::from_str(text).ok()?;
+        let fields = json.as_object()?;
+        if fields.keys().any(|key| {
+            !matches!(
+                key.as_str(),
+                "type" | "playerId" | "generation" | "token" | "action" | "time"
+            )
+        }) {
+            return None;
+        }
+        Some(Self {
+            kind: json["type"].as_str()?.into(),
+            player_id: u32::try_from(json["playerId"].as_u64()?).ok()?,
+            generation: json["generation"].as_str()?.into(),
+            token: json["token"].as_str()?.into(),
+            action: json["action"].as_str()?.into(),
+            time: match fields.get("time") {
+                Some(value) => Some(value.as_f64()?),
+                None => None,
+            },
+        })
+    }
+}
+
+fn valid_token(token: &str) -> bool {
+    token.len() == 36
+        && token.bytes().enumerate().all(|(i, c)| {
+            if [8, 13, 18, 23].contains(&i) {
+                c == b'-'
+            } else {
+                c.is_ascii_hexdigit()
+            }
+        })
 }
 
 impl Drop for Source {
@@ -75,6 +152,7 @@ impl Registry {
             owner,
             generation,
             title: title.chars().take(96).filter(|c| !c.is_control()).collect(),
+            controls: None,
             stopped: Arc::new(AtomicBool::new(false)),
             frames,
         });
@@ -124,6 +202,118 @@ impl Registry {
             .collect()
     }
 
+    pub(crate) fn grant(
+        &mut self,
+        player: u32,
+        owner: ConnId,
+        token: Option<&str>,
+        sender: &mpsc::UnboundedSender<Message>,
+    ) {
+        let Some(source) = index(player).and_then(|i| self.players[i].as_mut()) else {
+            return;
+        };
+        if source.owner != owner {
+            return;
+        }
+        source.controls = token
+            .filter(|token| valid_token(token))
+            .map(|token| Controls {
+                token: token.into(),
+                sender: sender.clone(),
+                pending: None,
+            });
+    }
+
+    pub(crate) fn resolve(&mut self, player: u32, owner: ConnId, value: &Value) {
+        let Some(source) = index(player).and_then(|i| self.players[i].as_mut()) else {
+            return;
+        };
+        if source.owner != owner {
+            return;
+        }
+        let Some(grant) = source.controls.as_mut() else {
+            return;
+        };
+        if value["token"] != grant.token
+            || !grant
+                .pending
+                .as_ref()
+                .is_some_and(|(id, _)| value["requestId"] == *id)
+        {
+            return;
+        }
+        let status = match value["status"].as_str() {
+            Some("accepted") => "accepted",
+            Some("not-seekable") => "not-seekable",
+            Some("rejected") => "rejected",
+            _ => return,
+        };
+        if let Some((_, response)) = grant.pending.take() {
+            let _ = response.send(status);
+        }
+    }
+
+    fn list_controls(&self) -> Vec<Value> {
+        self.players
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| {
+                let source = s.as_ref()?;
+                let grant = source.controls.as_ref()?;
+                Some(json!({
+                    "playerId": i + 1, "generation": source.generation.to_string(),
+                    "title": source.title, "token": grant.token
+                }))
+            })
+            .collect()
+    }
+
+    fn dispatch(&mut self, cmd: Command) -> Option<oneshot::Receiver<&'static str>> {
+        if cmd.kind != "video-control-v1" || !valid_token(&cmd.token) {
+            return None;
+        }
+        match (cmd.action.as_str(), cmd.time) {
+            ("play" | "pause", None) => {}
+            ("seek", Some(time)) if (0.0..=604_800.0).contains(&time) => {}
+            _ => return None,
+        }
+        let source = self.players[index(cmd.player_id)?].as_mut()?;
+        if cmd.generation != source.generation.to_string() {
+            return None;
+        }
+        let grant = source.controls.as_mut()?;
+        if cmd.token != grant.token
+            || grant
+                .pending
+                .as_ref()
+                .is_some_and(|(_, tx)| !tx.is_closed())
+        {
+            return None;
+        }
+        // Route via the capture owner's connection, never the mutable player route.
+        // Expiry is also checked by the extension immediately before touching media.
+        let expiry = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()?
+            .checked_add(COMMAND_TIMEOUT)?;
+        self.request_id = self.request_id.checked_add(1)?;
+        let id = self.request_id.to_string();
+        let (response, receiver) = oneshot::channel();
+        let mut payload = json!({
+            "type":"video-control-command-v1", "playerId":cmd.player_id, "token":grant.token,
+            "requestId": id, "action": cmd.action, "expiresMs": u64::try_from(expiry.as_millis()).ok()?,
+        });
+        if let Some(time) = cmd.time {
+            payload["time"] = json!(time);
+        }
+        grant
+            .sender
+            .send(Message::Text(payload.to_string().into()))
+            .ok()?;
+        grant.pending = Some((id, response));
+        Some(receiver)
+    }
+
     fn select(&self, player: u32, generation: &str) -> Option<Selected> {
         let source = self.players[index(player)?].as_ref()?;
         if generation != source.generation.to_string() {
@@ -140,9 +330,12 @@ pub(crate) async fn serve(
     mut ws: WebSocketStream<TcpStream>,
     registry: Arc<RwLock<Registry>>,
 ) -> anyhow::Result<()> {
-    let list = registry.read().await.list();
+    let (list, instance) = {
+        let r = registry.read().await;
+        (r.list(), r.instance.clone())
+    };
     let hello = json!({"type":"video-sources-v1", "protocolVersion":PROTOCOL_VERSION,
-        "sources": list});
+        "instance":instance, "sources": list});
     timeout(SEND, ws.send(Message::Text(hello.to_string().into()))).await??;
     let choice = match timeout(RESPONSE, ws.next()).await {
         Ok(Some(Ok(Message::Text(text)))) if text.len() <= 256 => {
@@ -193,6 +386,47 @@ pub(crate) async fn serve(
     Ok(())
 }
 
+// This companion endpoint never subscribes to media or mutates a watch.
+pub(crate) async fn serve_control(
+    mut ws: WebSocketStream<TcpStream>,
+    registry: Arc<RwLock<Registry>>,
+) -> anyhow::Result<()> {
+    let (choices, instance) = {
+        let r = registry.read().await;
+        (r.list_controls(), r.instance.clone())
+    };
+    let hello = json!({"type":"video-controls-v1","instance":instance,"sources":choices});
+    timeout(SEND, ws.send(Message::Text(hello.to_string().into()))).await??;
+    let request = match timeout(RESPONSE, ws.next()).await {
+        Ok(Some(Ok(Message::Text(text)))) if text.len() <= 384 => Command::parse(&text),
+        _ => None,
+    };
+    let response = match request {
+        Some(cmd)
+            if choices.iter().any(|source| {
+                source["playerId"] == cmd.player_id
+                    && source["generation"] == cmd.generation
+                    && source["token"] == cmd.token
+            }) =>
+        {
+            registry.write().await.dispatch(cmd)
+        }
+        _ => None,
+    };
+    let status = match response {
+        Some(response) => match timeout(COMMAND_TIMEOUT, response).await {
+            Ok(Ok(status)) => status,
+            Ok(Err(_)) => "selection-ended",
+            Err(_) => "unconfirmed",
+        },
+        None => "unavailable",
+    };
+    let result = json!({"type":"video-control-result-v1","status":status});
+    let _ = timeout(SEND, ws.send(Message::Text(result.to_string().into()))).await;
+    let _ = timeout(SEND, ws.close(None)).await;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -232,6 +466,54 @@ mod tests {
         }
         assert!(a.next().await.is_none());
     }
+    #[tokio::test]
+    async fn control_permission_is_exact_and_independent() {
+        const A: &str = "10000000-0000-4000-8000-000000000001";
+        const B: &str = "10000000-0000-4000-8000-000000000002";
+        let (sender_a, mut a) = mpsc::unbounded_channel();
+        let (sender_b, mut b) = mpsc::unbounded_channel();
+        let mut registry = Registry::default();
+        registry.start(1, 10, "same title");
+        registry.start(2, 20, "same title");
+        let cmd = |player: u32, token: &str, action: &str, time: Option<f64>| Command {
+            kind: "video-control-v1".into(),
+            player_id: player,
+            generation: player.to_string(),
+            token: token.into(),
+            action: action.into(),
+            time,
+        };
+        assert!(registry.list_controls().is_empty());
+        registry.grant(1, 20, Some(A), &sender_b);
+        assert!(registry.list_controls().is_empty());
+        registry.grant(1, 10, Some(A), &sender_a);
+        registry.grant(2, 20, Some(B), &sender_b);
+        assert!(registry.dispatch(cmd(1, B, "play", None)).is_none());
+        assert!(registry.dispatch(cmd(1, A, "search", None)).is_none());
+        assert!(registry.dispatch(cmd(1, A, "seek", Some(-1.0))).is_none());
+        assert!(registry.dispatch(cmd(1, A, "pause", Some(3.0))).is_none());
+        let mut result = registry.dispatch(cmd(1, A, "seek", Some(62.5))).unwrap();
+        assert!(registry.dispatch(cmd(1, A, "play", None)).is_none());
+        let msg = a.try_recv().unwrap();
+        let message: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+        assert_eq!(message["time"], 62.5);
+        assert!(b.try_recv().is_err());
+        let ack = json!({"token":A,"requestId":message["requestId"],"status":"accepted"});
+        registry.resolve(1, 20, &ack);
+        assert!(matches!(
+            result.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        registry.resolve(1, 10, &ack);
+        assert_eq!(result.await.unwrap(), "accepted");
+        let pending = registry.dispatch(cmd(1, A, "pause", None)).unwrap();
+        registry.start(1, 10, "same title");
+        assert!(pending.await.is_err());
+        assert!(registry.dispatch(cmd(1, A, "seek", Some(1.0))).is_none());
+        assert!(registry.dispatch(cmd(2, B, "play", None)).is_some());
+        assert!(b.try_recv().is_ok());
+    }
+
     #[tokio::test]
     async fn real_local_socket_binds_one_capture_and_disconnects_on_replacement() {
         use crate::{handle_connection, OutputProcessManager, SharedState};
@@ -315,10 +597,71 @@ mod tests {
         }
         ack(&mut publisher).await;
 
+        let control = format!("ws://{address}{CONTROL_PATH}");
+        {
+            use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+            let mut browser = control.as_str().into_client_request().unwrap();
+            browser
+                .headers_mut()
+                .insert("origin", "https://example.com".parse().unwrap());
+            let err = connect_async(browser).await.unwrap_err();
+            assert!(
+                matches!(err, tokio_tungstenite::tungstenite::Error::Http(reply) if reply.status().as_u16() == 403)
+            );
+        }
+        let (mut native, _) = connect_async(&control).await.unwrap();
+        let list: Value =
+            serde_json::from_str(&read(&mut native).await.into_text().unwrap()).unwrap();
+        assert_eq!(list["sources"], json!([]));
+        let token = "10000000-0000-4000-8000-000000000001";
+        send(
+            &mut publisher,
+            json!({"type":"video-control-grant-v1","playerId":1,"token":token}),
+        )
+        .await;
+        ack(&mut publisher).await;
+        send(&mut native, json!({"type":"video-control-v1","playerId":1,"generation":"1","token":token,"action":"pause"})).await;
+        let refusal: Value =
+            serde_json::from_str(&read(&mut native).await.into_text().unwrap()).unwrap();
+        assert_eq!(
+            refusal["status"], "unavailable",
+            "no implicit adoption after list"
+        );
+        let (mut native, _) = connect_async(&control).await.unwrap();
+        let list: Value =
+            serde_json::from_str(&read(&mut native).await.into_text().unwrap()).unwrap();
+        assert_eq!(list["sources"].as_array().unwrap().len(), 1);
+        let source = &list["sources"][0];
+        assert_eq!(source["token"], token);
+        send(
+            &mut native,
+            json!({"type":"video-control-v1","playerId":1,
+            "generation":source["generation"],"token":token,"action":"seek","time":62.5}),
+        )
+        .await;
+        let dispatched: Value =
+            serde_json::from_str(&read(&mut publisher).await.into_text().unwrap()).unwrap();
+        assert_eq!(dispatched["type"], "video-control-command-v1");
+        assert_eq!(dispatched["time"], 62.5);
+        send(
+            &mut publisher,
+            json!({"type":"video-control-result-v1","playerId":1,
+            "token":token,"requestId":dispatched["requestId"],"status":"accepted"}),
+        )
+        .await;
+        let result: Value =
+            serde_json::from_str(&read(&mut native).await.into_text().unwrap()).unwrap();
+        assert_eq!(result["status"], "accepted");
+
         let (mut receiver, _) = connect_async(&watch).await.unwrap();
         let offered: Value =
             serde_json::from_str(&read(&mut receiver).await.into_text().unwrap()).unwrap();
         assert_eq!(offered["sources"].as_array().unwrap().len(), 2);
+        assert_eq!(offered["instance"], list["instance"]);
+        assert_ne!(
+            Registry::default().instance,
+            offered["instance"].as_str().unwrap()
+        );
         let generation = &offered["sources"][0]["generation"];
         send(
             &mut receiver,

@@ -280,6 +280,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         .catch(err => sendResponse({ success: false, error: err.message }));
       return true;
 
+    case 'GRANT_NATIVE_PLAYER':
+      if (sender.url !== chrome.runtime.getURL('popup.html')) return false;
+      controlPlayer(message).then(sendResponse, () => sendResponse({ success: false }));
+      return true;
+
     case 'CONTROL_PLAYER':
       if (sender.url !== chrome.runtime.getURL('popup.html')) return false;
       controlPlayer(message).then(sendResponse, () => sendResponse({
@@ -377,9 +382,11 @@ async function handleAssignPlayer(tabId, playerId, pageUrl) {
   }
 }
 
-async function controlPlayer({ playerId, tabId, pageUrl, captureId, mediaId, action, time }) {
+async function controlPlayer({ playerId, tabId, pageUrl, captureId, mediaId, action, time, type, allow }) {
   const invalid = { success: false, error: 'プレイヤーまたは動画が変わりました。対象タブで開き直してください。' };
-  if (!knownPlayer(playerId) || !['play', 'pause', 'seek'].includes(action)) return invalid;
+  const grant = type === 'GRANT_NATIVE_PLAYER';
+  if (!knownPlayer(playerId) || (grant ? typeof allow !== 'boolean'
+    : !['play', 'pause', 'seek'].includes(action))) return invalid;
   if (action === 'seek' && (!Number.isFinite(time) || time < 0 || time > 604800)) {
     return { success: false, error: '有効な再生位置を入力してください。' };
   }
@@ -396,12 +403,13 @@ async function controlPlayer({ playerId, tabId, pageUrl, captureId, mediaId, act
       return invalid;
     }
     const result = await chrome.tabs.sendMessage(tabId, {
-      type: 'CONTROL_CAPTURE', captureId, mediaId, pageUrl, action, time,
+      type: grant ? 'GRANT_NATIVE_PLAYBACK' : 'CONTROL_CAPTURE', captureId, mediaId, pageUrl, action, time, allow,
     }, { documentId: assignment.documentId });
     if (!current()) return invalid;
     return result?.ok ? { success: true } : {
       success: false,
-      error: result?.notSeekable ? 'その位置には移動できません。' : invalid.error,
+      error: grant ? 'この動画で許可を変更できません。対応するローカルAgentと配信状態を確認してください。'
+        : result?.notSeekable ? 'その位置には移動できません。' : invalid.error,
     };
   } finally {
     controlsInFlight.delete(assignment);

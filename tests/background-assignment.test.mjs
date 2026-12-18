@@ -182,3 +182,19 @@ test('toolbar controls are restricted to the reviewed tab, document and media', 
   assert.equal(f.calls.length, 1);
   assert.equal(await f.request(command, { url: page(11), tab: { id: 11 } }), undefined);
 });
+
+test('native playback permission only comes from popup for the current exact assignment', async () => {
+  const f = await seeded();
+  const row = (await f.assignments())[1];
+  const permit = { type: 'GRANT_NATIVE_PLAYER', allow: true, tabId: 11, pageUrl: page(11),
+    playerId: 1, captureId: row.captureId, mediaId: row.mediaId };
+  const grants = () => f.calls.filter(call => call[0] === 'GRANT_NATIVE_PLAYBACK');
+  assert.equal(await f.request(permit, { url: page(11) }), undefined);
+  assert.equal((await f.request(permit)).success, false, 'active tab is 13');
+  f.select(11);
+  assert.equal((await f.request({ ...permit, mediaId: 'retired' })).success, false);
+  assert.equal((await f.request({ ...permit, allow: 'true' })).success, false);
+  assert.equal(grants().length, 0);
+  assert.equal((await f.request(permit)).success, true);
+  assert.deepEqual(grants()[0], ['GRANT_NATIVE_PLAYBACK', 11, 'doc-11', row.captureId]);
+});

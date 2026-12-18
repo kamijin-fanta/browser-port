@@ -995,11 +995,13 @@ async fn handle_connection(
 ) -> anyhow::Result<()> {
     let local = stream.local_addr()?.ip().is_loopback() && stream.peer_addr()?.ip().is_loopback();
     let mut scoped = false;
+    let mut control = false;
     let ws_stream = tokio_tungstenite::accept_hdr_async(
         stream,
         |req: &tokio_tungstenite::tungstenite::handshake::server::Request, reply| {
             scoped = req.uri().path() == video_watch::PATH;
-            if scoped && (!local || req.headers().contains_key("origin")) {
+            control = req.uri().path() == video_watch::CONTROL_PATH;
+            if (scoped || control) && (!local || req.headers().contains_key("origin")) {
                 return Err(tokio_tungstenite::tungstenite::http::Response::builder()
                     .status(403)
                     .body(Some(
@@ -1013,6 +1015,9 @@ async fn handle_connection(
     .await
     .context("ws handshake failed")?;
     let video_sources = Arc::clone(&state.read().await.video_sources);
+    if control {
+        return video_watch::serve_control(ws_stream, video_sources).await;
+    }
     if scoped {
         return video_watch::serve(ws_stream, video_sources).await;
     }
@@ -1060,7 +1065,7 @@ async fn handle_connection(
             "role": role_name(role),
             "connectionId": conn_id,
             "server": "browser-port",
-            "capabilities": { "videoWatchV1": true },
+            "capabilities": { "videoWatchV1": true, "videoControlV1": local && role == Role::BrowserPortExtension },
         }),
     );
     if role == Role::BrowserPortExtension {
@@ -1107,8 +1112,11 @@ async fn handle_connection(
                     &text,
                     &state,
                     &outgoing_tx,
-                    bind_addr,
-                    &output_manager,
+                    TextRoute {
+                        bind_addr,
+                        output_manager: &output_manager,
+                        local,
+                    },
                 )
                 .await;
             }
@@ -1237,15 +1245,25 @@ fn parse_hello(
     }
 }
 
+struct TextRoute<'a> {
+    bind_addr: &'a str,
+    output_manager: &'a Arc<Mutex<OutputProcessManager>>,
+    local: bool,
+}
+
 async fn handle_text_message(
     conn_id: ConnId,
     role: Role,
     text: &str,
     state: &Arc<RwLock<SharedState>>,
     conn_tx: &mpsc::UnboundedSender<Message>,
-    bind_addr: &str,
-    output_manager: &Arc<Mutex<OutputProcessManager>>,
+    route: TextRoute<'_>,
 ) {
+    let TextRoute {
+        bind_addr,
+        output_manager,
+        local,
+    } = route;
     let value: Value = match serde_json::from_str(text) {
         Ok(value) => value,
         Err(_) => {
@@ -1264,6 +1282,26 @@ async fn handle_text_message(
 
     match role {
         Role::BrowserPortExtension => {
+            if matches!(
+                msg_type,
+                "video-control-grant-v1" | "video-control-result-v1"
+            ) {
+                if local {
+                    if let Some(player) = value["playerId"]
+                        .as_u64()
+                        .and_then(|n| u32::try_from(n).ok())
+                    {
+                        let sources = Arc::clone(&state.read().await.video_sources);
+                        let mut sources = sources.write().await;
+                        if msg_type == "video-control-grant-v1" {
+                            sources.grant(player, conn_id, value["token"].as_str(), conn_tx);
+                        } else {
+                            sources.resolve(player, conn_id, &value);
+                        }
+                    }
+                }
+                return;
+            }
             if msg_type == "video-source-v1" {
                 let Some(player) = value["playerId"]
                     .as_u64()

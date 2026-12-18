@@ -50,6 +50,9 @@ if (!window.__BrowserPort_listener) {
   let encoder = null;
   let webSocket = null;
   let videoWatchSupported = false;
+  let nativePlaybackSupported = false;
+  let nativeGrant = null;
+  let nativePlaybackPending = null;
   let announcedVideoEncoder = null;
   let currentPlayerId = null;
   let currentCaptureId = null;
@@ -126,6 +129,9 @@ if (!window.__BrowserPort_listener) {
           currentCaptureId = null;
         }
         sendResponse({ ok: started, mediaId: started ? controlMediaId : null });
+        return false;
+      case 'GRANT_NATIVE_PLAYBACK':
+        sendResponse(setNativeGrant(message));
         return false;
       case 'CONTROL_CAPTURE':
         toolbarPlayback(message).then(sendResponse, () => sendResponse({ ok: false }));
@@ -341,9 +347,9 @@ if (!window.__BrowserPort_listener) {
     }
   }
 
-  async function toolbarPlayback({ action, time, captureId, mediaId, pageUrl }) {
+  async function toolbarPlayback({ action, time, captureId, mediaId, pageUrl }, valid = () => true) {
     const video = videoElement;
-    const current = () => video && captureActive && videoElement === video && findVideo() === video
+    const current = () => valid() && video && captureActive && videoElement === video && findVideo() === video
       && pageUrl === location.href && getVideoSrc(video) === lastVideoSrc
       && captureId === currentCaptureId && mediaId && mediaId === controlMediaId;
     if (!current()) return { ok: false };
@@ -370,6 +376,67 @@ if (!window.__BrowserPort_listener) {
     if (!current()) return { ok: false };
     reportPlayback(true);
     return { ok: true };
+  }
+
+  function isNativeGrantCurrent(grant) {
+    return grant && grant === nativeGrant && nativePlaybackSupported
+      && grant.socket === webSocket && webSocket?.readyState === WebSocket.OPEN
+      && announcedVideoEncoder && captureActive && grant.video === videoElement
+      && grant.video === findVideo() && grant.src === getVideoSrc(grant.video)
+      && grant.pageUrl === location.href && grant.captureId === currentCaptureId
+      && grant.mediaId === controlMediaId;
+  }
+
+  function clearNativeGrant() {
+    if (!nativeGrant) return;
+    nativeGrant = null;
+    sendJsonMessage({ type: 'video-control-grant-v1', playerId: currentPlayerId, token: null });
+  }
+
+  function setNativeGrant({ captureId, mediaId, pageUrl, allow }) {
+    if (!captureActive || captureId !== currentCaptureId || mediaId !== controlMediaId
+      || !controlMediaId || pageUrl !== location.href) return { ok: false };
+    if (allow === false) {
+      clearNativeGrant();
+      return { ok: true };
+    }
+    let local = false;
+    try {
+      const url = new URL(CONFIG.WS_URL);
+      local = url.protocol === 'ws:' && ['127.0.0.1', '[::1]'].includes(url.hostname);
+    } catch {}
+    if (allow !== true || !local || !nativePlaybackSupported || !announcedVideoEncoder
+      || !webSocket || webSocket.readyState !== WebSocket.OPEN
+      || !videoElement || findVideo() !== videoElement
+      || getVideoSrc(videoElement) !== lastVideoSrc) return { ok: false };
+    nativeGrant = { token: crypto.randomUUID(), socket: webSocket, video: videoElement,
+      src: lastVideoSrc, captureId, mediaId, pageUrl };
+    sendJsonMessage({ type: 'video-control-grant-v1', playerId: currentPlayerId, token: nativeGrant.token });
+    return { ok: true };
+  }
+
+  async function receiveNativePlayback(message, socket) {
+    const grant = nativeGrant;
+    const current = () => isNativeGrantCurrent(grant) && socket === grant.socket
+      && message.playerId === currentPlayerId && message.token === grant.token;
+    if (socket !== webSocket || !/^\d{1,20}$/.test(message.requestId ?? '')
+      || !Number.isSafeInteger(message.expiresMs) || message.expiresMs <= Date.now()
+      || message.expiresMs > Date.now() + 2500 || !current() || nativePlaybackPending === grant
+      || !['play', 'pause', 'seek'].includes(message.action)) return;
+    nativePlaybackPending = grant;
+    let result;
+    try {
+      result = await toolbarPlayback({ ...grant, action: message.action, time: message.time },
+        () => current() && message.expiresMs > Date.now());
+    } catch {
+      result = { ok: false };
+    } finally {
+      if (nativePlaybackPending === grant) nativePlaybackPending = null;
+    }
+    if (!current() || message.expiresMs <= Date.now()) return;
+    sendJsonMessage({ type: 'video-control-result-v1', playerId: currentPlayerId,
+      token: grant.token, requestId: message.requestId,
+      status: result.ok ? 'accepted' : result.notSeekable ? 'not-seekable' : 'rejected' });
   }
 
   function captureReady() {
@@ -455,6 +522,7 @@ if (!window.__BrowserPort_listener) {
   }
 
   function retireVideoSource() {
+    clearNativeGrant();
     if (!announcedVideoEncoder) return;
     announcedVideoEncoder = null;
     if (webSocket?.readyState === WebSocket.OPEN && currentPlayerId) {
@@ -474,6 +542,8 @@ if (!window.__BrowserPort_listener) {
     }
     suppressReconnect = false;
     videoWatchSupported = false;
+    nativePlaybackSupported = false;
+    nativeGrant = null;
     announcedVideoEncoder = null;
     webSocket = new WebSocket(CONFIG.WS_URL);
     webSocket.binaryType = 'arraybuffer';
@@ -508,7 +578,9 @@ if (!window.__BrowserPort_listener) {
       maybeStartEncoding();
     };
 
+    const socket = webSocket;
     webSocket.onmessage = (event) => {
+      if (socket !== webSocket) return;
       const message = safeJsonParse(event.data);
       if (!message) return;
       if (message.type === 'tier-info') {
@@ -516,7 +588,10 @@ if (!window.__BrowserPort_listener) {
       } else if (message.type === 'hello-ack') {
         console.log('[BrowserPort] BrowserPort hello acknowledged:', message);
         videoWatchSupported = message.capabilities?.videoWatchV1 === true;
+        nativePlaybackSupported = message.capabilities?.videoControlV1 === true;
         announceVideoSource();
+      } else if (message.type === 'video-control-command-v1') {
+        void receiveNativePlayback(message, socket);
       } else if (message.type === 'search') {
         handleSearch(message);
       } else if (message.type === 'control') {
@@ -525,6 +600,8 @@ if (!window.__BrowserPort_listener) {
     };
 
     webSocket.onclose = () => {
+      if (socket !== webSocket) return;
+      nativeGrant = null;
       console.log('[BrowserPort] WebSocket closed');
       if (connectTimeoutTimer) {
         clearTimeout(connectTimeoutTimer);
@@ -1499,6 +1576,7 @@ if (!window.__BrowserPort_listener) {
   }
 
   function onPlaybackEvent(event) {
+    if (event?.type === 'emptied') clearNativeGrant();
     const force = event?.type && event.type !== 'timeupdate';
     if (event?.type === 'play' || event?.type === 'playing') {
       ensureCaptureForPlayback(event.type);
@@ -1518,6 +1596,7 @@ if (!window.__BrowserPort_listener) {
   }
 
   function reportPlayback(force) {
+    if (nativeGrant && !isNativeGrantCurrent(nativeGrant)) clearNativeGrant();
     if (!videoElement || !webSocket || webSocket.readyState !== WebSocket.OPEN) return;
     if (!currentPlayerId) return;
 

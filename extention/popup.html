@@ -467,6 +467,10 @@
         <input id="seek-position" type="text" maxlength="16" inputmode="text" placeholder="1:02.50" aria-label="移動先（秒または分:秒）">
         <button id="seek-tab" class="bp-button" type="submit">移動</button>
       </form>
+      <div class="bp-playback-actions">
+        <button id="allow-native-playback" type="button">この動画のローカル再生操作を許可</button>
+        <button id="revoke-native-playback" type="button">許可を取り消す</button>
+      </div>
       <div id="playback-result" role="status" aria-live="polite"></div>
     </section>
 

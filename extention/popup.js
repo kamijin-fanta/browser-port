@@ -42,6 +42,8 @@ const playTab = document.getElementById('play-tab');
 const pauseTab = document.getElementById('pause-tab');
 const seekTab = document.getElementById('seek-tab');
 const seekPosition = document.getElementById('seek-position');
+const allowNativePlayback = document.getElementById('allow-native-playback');
+const revokeNativePlayback = document.getElementById('revoke-native-playback');
 const playbackResult = document.getElementById('playback-result');
 let playbackBusy = false;
 let playbackKey = '';
@@ -65,6 +67,8 @@ const deckCards = new Map();
     event.preventDefault();
     if (!event.isComposing) void controlCurrentTab('seek');
   });
+  allowNativePlayback.addEventListener('click', () => void controlCurrentTab('allow-native'));
+  revokeNativePlayback.addEventListener('click', () => void controlCurrentTab('revoke-native'));
   seekPosition.addEventListener('keydown', event => {
     if (event.key === 'Enter' && (event.isComposing || event.repeat || event.keyCode === 229)) {
       event.preventDefault();
@@ -260,7 +264,7 @@ function renderPlaybackControls() {
   }
   playbackControls.hidden = !target;
   if (target) playbackTarget.textContent = `プレイヤー ${target.playerId} · このタブの再生操作`;
-  for (const button of [playTab, pauseTab, seekTab]) button.disabled = !target || playbackBusy;
+  for (const button of [playTab, pauseTab, seekTab, allowNativePlayback, revokeNativePlayback]) button.disabled = !target || playbackBusy;
 }
 
 function parseSeekPosition(raw) {
@@ -284,11 +288,15 @@ async function controlCurrentTab(action) {
   playbackBusy = true;
   renderPlaybackControls();
   try {
+    const grant = action === 'allow-native' || action === 'revoke-native';
     const r = await chrome.runtime.sendMessage({
-      type: 'CONTROL_PLAYER', ...target, tabId: currentTab.id, pageUrl: currentTab.url, action, time,
+      type: grant ? 'GRANT_NATIVE_PLAYER' : 'CONTROL_PLAYER', ...target,
+      tabId: currentTab.id, pageUrl: currentTab.url, action, time, allow: action === 'allow-native',
     });
     if (key === playbackKey) playbackResult.textContent = r?.success
-      ? { play: '再生しました。', pause: '一時停止しました。', seek: '移動を要求しました。' }[action]
+      ? { play: '再生しました。', pause: '一時停止しました。', seek: '移動を要求しました。',
+          'allow-native': 'この動画の操作を、同じパソコンのアプリに許可しました。',
+          'revoke-native': 'ローカル再生操作の許可を取り消しました。' }[action]
       : r?.error || '選択したタブを操作できませんでした。';
   } catch {
     if (key === playbackKey) playbackResult.textContent = '選択したタブを操作できませんでした。';
