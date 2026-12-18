@@ -664,23 +664,29 @@ if (!window.__BrowserPort_listener) {
     nativePlaybackSupported = false;
     clearNativeGrant();
     announcedVideoEncoder = null;
-    webSocket = new WebSocket(CONFIG.WS_URL);
-    webSocket.binaryType = 'arraybuffer';
+    const captureId = currentCaptureId;
+    const socket = new WebSocket(CONFIG.WS_URL);
+    webSocket = socket;
+    socket.binaryType = 'arraybuffer';
+    const current = () => socket === webSocket && isCurrentCapture(captureId);
 
     if (connectTimeoutTimer) clearTimeout(connectTimeoutTimer);
     connectTimeoutTimer = setTimeout(() => {
-      if (webSocket && webSocket.readyState === WebSocket.CONNECTING) {
+      if (!current()) return;
+      connectTimeoutTimer = null;
+      if (socket.readyState === WebSocket.CONNECTING) {
         console.warn('[BrowserPort] WebSocket connection still pending');
       }
     }, CONNECT_TIMEOUT_MS);
 
-    webSocket.onopen = () => {
+    socket.onopen = () => {
+      if (!current()) return;
       if (connectTimeoutTimer) {
         clearTimeout(connectTimeoutTimer);
         connectTimeoutTimer = null;
       }
       console.log('[BrowserPort] WebSocket connected, registering player', currentPlayerId);
-      webSocket.send(JSON.stringify({
+      socket.send(JSON.stringify({
         type: 'hello',
         role: 'browser-port-extension',
         protocolVersion: 1,
@@ -688,7 +694,7 @@ if (!window.__BrowserPort_listener) {
           source: 'browser-port-extension',
         },
       }));
-      webSocket.send(JSON.stringify({
+      socket.send(JSON.stringify({
         type: 'register',
         playerId: currentPlayerId,
       }));
@@ -697,9 +703,8 @@ if (!window.__BrowserPort_listener) {
       maybeStartEncoding();
     };
 
-    const socket = webSocket;
-    webSocket.onmessage = (event) => {
-      if (socket !== webSocket) return;
+    socket.onmessage = (event) => {
+      if (!current()) return;
       const message = safeJsonParse(event.data);
       if (!message) return;
       if (message.type === 'tier-info') {
@@ -719,8 +724,8 @@ if (!window.__BrowserPort_listener) {
       }
     };
 
-    webSocket.onclose = () => {
-      if (socket !== webSocket) return;
+    socket.onclose = () => {
+      if (!current()) return;
       clearNativeGrant();
       retireAudioSource();
       audioWatchSupported = false;
@@ -735,11 +740,8 @@ if (!window.__BrowserPort_listener) {
       }
     };
 
-    webSocket.onerror = (event) => {
-      console.warn('[BrowserPort] WebSocket error', event);
-    };
-
-    webSocket.onerror = (err) => {
+    socket.onerror = (err) => {
+      if (!current()) return;
       console.error('[BrowserPort] WebSocket error:', err);
       if (connectTimeoutTimer) {
         clearTimeout(connectTimeoutTimer);
@@ -1907,6 +1909,8 @@ if (!window.__BrowserPort_listener) {
 
     if (webSocket && !keepWebSocket) {
       suppressReconnect = true;
+      webSocket.onopen = null;
+      webSocket.onmessage = null;
       webSocket.onclose = null;
       webSocket.onerror = null;
       webSocket.close();

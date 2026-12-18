@@ -11,6 +11,18 @@ function fixture() {
   const messages = [];
   const frames = [];
   const delayed = [];
+  const sockets = [];
+  const timers = new Map();
+  class RelaySocket {
+    static OPEN = 1;
+    static CONNECTING = 0;
+    static CLOSED = 3;
+    readyState = RelaySocket.CONNECTING;
+    sent = [];
+    constructor() { sockets.push(this); }
+    send(data) { this.sent.push(JSON.parse(data)); }
+    close() { this.readyState = RelaySocket.CLOSED; }
+  }
   let listener, starts = 0, closes = 0, tracksStopped = 0;
   const video = {
     readyState: 4, currentSrc: 'a.mp4',
@@ -23,7 +35,12 @@ function fixture() {
   };
   const track = { stop() { tracksStopped++; } };
   const ctx = {
-    video, socket, track, URL, performance, WebSocket: { OPEN: 1, CLOSED: 3 },
+    video, socket, track, URL, performance, WebSocket: RelaySocket,
+    console: { log() {}, warn() {}, error() {} },
+    setTimeout(fn) { const id = Symbol(); timers.set(id, fn); return id; },
+    clearTimeout(id) { timers.delete(id); },
+    setInterval() { return Symbol(); },
+    clearInterval() {},
     location: { href: 'https://example.test/video' },
     started() { starts++; },
     window: { addEventListener(name, handler) { events.set(name, handler); } },
@@ -49,6 +66,12 @@ function fixture() {
       announcedVideoEncoder = {};
       nativeGrant = { token: 'grant-a' };
     };
+    globalThis.openRelay = (id, player) => {
+      captureActive = true;
+      currentPlayerId = player;
+      currentCaptureId = id;
+      connectWebSocket();
+    };
     globalThis.waitForData = () => {
       videoElement = null;
       video.readyState = 1;
@@ -63,7 +86,7 @@ function fixture() {
     listener(message, {}, x => { response = x; });
     return response;
   };
-  return { ctx, events, messages, frames, delayed, video, request,
+  return { ctx, events, messages, frames, delayed, video, request, sockets, timers,
     starts: () => starts, closes: () => closes, tracksStopped: () => tracksStopped };
 }
 
@@ -104,4 +127,35 @@ test('restoring a document invalidates its old prepare token and its delayed loa
   f.delayed[0]();
   assert.equal(f.starts(), 1, 'the previous capture cannot restart the new one');
   assert.equal(start('manual'), false, 'the prepare token is single-use');
+});
+
+
+test('a retired socket cannot register, report an error or cancel the new handshake timer', () => {
+  const f = fixture();
+  f.ctx.openRelay('old', 1);
+  const old = f.sockets[0];
+  const delayedOpen = old.onopen;
+  const delayedError = old.onerror;
+  const delayedClose = old.onclose;
+  f.events.get('pagehide')({ persisted: true });
+  f.events.get('pageshow')({ persisted: true });
+  f.ctx.openRelay('new', 2);
+  const current = f.sockets[1];
+  const [timer] = f.timers.keys();
+  delayedOpen();
+  delayedError(new Error('late old socket'));
+  delayedClose();
+  assert.ok(f.timers.has(timer), 'the new handshake is still pending');
+  assert.deepEqual(current.sent, []);
+  assert.equal(f.messages.length, 1);
+  assert.equal(f.messages[0].status, 'document-hidden');
+
+  current.readyState = 1;
+  current.onopen();
+  assert.deepEqual(current.sent.map(m => m.type), ['hello', 'register']);
+  assert.equal(current.sent[1].playerId, 2);
+  assert.equal(f.timers.size, 0);
+  current.onerror(new Error('current relay unavailable'));
+  assert.equal(f.messages.at(-1).captureId, 'new');
+  assert.equal(f.messages.at(-1).status, 'error');
 });
