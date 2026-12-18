@@ -889,7 +889,9 @@ if (!window.__BrowserPort_listener) {
   }
 
   function startAudioCapture() {
-    if (!videoElement) return;
+    // Setup is called on both media discovery and WebSocket readiness.
+    // A late track must not run alongside an already active Web Audio graph.
+    if (!videoElement || audioCaptureMode === 'webaudio' || audioTrackProcessorRunning) return;
     if (audioTrack && 'MediaStreamTrackProcessor' in window) {
       if (startAudioTrackProcessor()) {
         scheduleAudioFallbackCheck();
@@ -953,7 +955,7 @@ if (!window.__BrowserPort_listener) {
       audioTrackReader = audioTrackProcessor.readable.getReader();
       audioTrackProcessorRunning = true;
       audioCaptureMode = 'track';
-      processAudioFrames().catch((err) => {
+      processAudioFrames(audioTrackReader).catch((err) => {
         console.error('[BrowserPort] Audio track processor error:', err);
       });
       return true;
@@ -964,19 +966,22 @@ if (!window.__BrowserPort_listener) {
     }
   }
 
-  async function processAudioFrames() {
+  async function processAudioFrames(reader) {
+    const active = () => audioTrackProcessorRunning && audioCaptureMode === 'track'
+      && audioTrackReader === reader;
     try {
-      while (audioTrackProcessorRunning && audioTrackReader) {
-        const result = await audioTrackReader.read();
-        if (!audioTrackProcessorRunning || result.done) break;
+      while (active()) {
+        const result = await reader.read();
         const audioData = result.value;
-        if (audioData) {
-          handleAudioData(audioData);
-          audioData.close();
+        try {
+          if (!active() || result.done) break;
+          if (audioData) handleAudioData(audioData);
+        } finally {
+          audioData?.close();
         }
       }
     } catch (err) {
-      console.error('[BrowserPort] Audio track read failed:', err);
+      if (active()) console.error('[BrowserPort] Audio track read failed:', err);
     }
   }
 
@@ -1080,6 +1085,7 @@ if (!window.__BrowserPort_listener) {
   }
 
   function onAudioProcess(event) {
+    if (audioCaptureMode !== 'webaudio' || event.currentTarget !== audioProcessorNode) return;
     if (!webSocket || webSocket.readyState !== WebSocket.OPEN) return;
     if (!videoElement || !currentPlayerId) return;
     if (videoElement.paused) return;
