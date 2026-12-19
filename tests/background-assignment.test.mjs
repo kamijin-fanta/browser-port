@@ -278,3 +278,35 @@ test('a pending handoff blocks only its destination player and source tab', asyn
     assert.equal(state[2].tabId, sourceTab === 13 ? 12 : null);
   }
 });
+
+test('unassign cancels only a handoff involving the released player or source', async () => {
+  for (const { source, unassign, completes } of [
+    { source: 13, unassign: 2, completes: true },
+    { source: 13, unassign: 1, completes: false },
+    { source: 12, unassign: 2, completes: false },
+  ]) {
+    const f = await seeded();
+    f.select(source);
+    let release;
+    f.hook.message = (_tab, m) => {
+      if (m.type === 'START_CAPTURE') return new Promise(resolve => { release = resolve; });
+    };
+    const pending = f.assign(source, 1);
+    await tick();
+    assert.ok(release);
+    const [, , , candidateId] = f.calls.find(([type]) => type === 'START_CAPTURE');
+    let stopped;
+    try {
+      stopped = await f.request({ type: 'UNASSIGN_PLAYER', playerId: unassign });
+    } finally {
+      release({ ok: true, mediaId: 'media-' + source });
+    }
+    assert.equal(stopped.success, true);
+    assert.equal((await pending).success, completes);
+    const state = await f.assignments();
+    assert.equal(state[1].tabId, completes ? source : unassign === 1 ? null : 11);
+    assert.equal(state[2].tabId, unassign === 2 ? null : 12);
+    const stops = f.calls.filter(([type]) => type === 'STOP_CAPTURE');
+    assert.equal(stops.some(([, , , id]) => id === candidateId), !completes);
+  }
+});

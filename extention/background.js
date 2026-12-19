@@ -382,6 +382,13 @@ async function handleAssignPlayer(tabId, playerId, pageUrl) {
   }
 }
 
+// A pending handoff can replace the destination player or take over
+// its source tab. Other assigned tabs keep their own lifecycle.
+function handoffTouches(playerId, tabId) {
+  return pendingAssignment
+    && (pendingAssignment.playerId === playerId || pendingAssignment.tabId === tabId);
+}
+
 async function controlPlayer({ playerId, tabId, pageUrl, captureId, mediaId, action, time, type, allow }) {
   const invalid = { success: false, error: 'プレイヤーまたは動画が変わりました。対象タブで開き直してください。' };
   const grant = type === 'GRANT_NATIVE_PLAYER';
@@ -391,11 +398,7 @@ async function controlPlayer({ playerId, tabId, pageUrl, captureId, mediaId, act
     return { success: false, error: '有効な再生位置を入力してください。' };
   }
   const assignment = state.assignments[playerId];
-  // A handoff can replace the destination player or take over its source
-  // tab. Other assigned tabs retain their existing document/media grant.
-  const handoffTouchesControl = () => pendingAssignment
-    && (pendingAssignment.playerId === playerId || pendingAssignment.tabId === tabId);
-  const current = () => !handoffTouchesControl() && state.assignments[playerId] === assignment
+  const current = () => !handoffTouches(playerId, tabId) && state.assignments[playerId] === assignment
     && assignment.tabId === tabId && assignment.documentId && assignment.status === 'capturing'
     && captureId === assignment.captureId && mediaId && mediaId === assignment.mediaId;
   if (!current() || controlsInFlight.has(assignment)) return invalid;
@@ -434,7 +437,7 @@ async function stopAssignment(assignment) {
 async function handleUnassignPlayer(playerId) {
   if (!knownPlayer(playerId)) return { success: false };
   const assignment = state.assignments[playerId];
-  assignmentRevision++;
+  if (handoffTouches(playerId, assignment.tabId)) assignmentRevision++;
   state.assignments[playerId] = createIdleAssignment();
   if (assignment.tabId !== null) await stopAssignment(assignment);
   return { success: true };
