@@ -244,3 +244,37 @@ test('a pagehide before the startup reply prevents a handoff to a retired docume
   assert.equal((await f.assignments())[1].tabId, 11);
   assert.equal((await f.assignments())[2].tabId, 12);
 });
+
+test('a pending handoff blocks only its destination player and source tab', async () => {
+  for (const sourceTab of [13, 12]) {
+    const f = await seeded();
+    const old = await f.assignments();
+    let release;
+    f.hook.message = (_tab, msg) => {
+      if (msg.type === 'START_CAPTURE') return new Promise(resolve => { release = resolve; });
+    };
+    f.select(sourceTab);
+    const pending = f.assign(sourceTab, 1);
+    await tick();
+    assert.ok(release);
+    const control = async (id, tab) => {
+      f.select(tab);
+      return f.request({
+        type: 'CONTROL_PLAYER', playerId: id, tabId: tab, pageUrl: page(tab),
+        captureId: old[id].captureId, mediaId: old[id].mediaId, action: 'pause',
+      });
+    };
+    try {
+      assert.equal((await control(1, 11)).success, false, 'destination is pending');
+      assert.equal((await control(2, 12)).success, sourceTab !== 12);
+      assert.deepEqual(f.calls.filter(([type]) => type === 'CONTROL_CAPTURE').map(call => call.slice(0, 3)),
+        sourceTab === 13 ? [['CONTROL_CAPTURE', 12, 'doc-12']] : []);
+    } finally {
+      release({ ok: true, mediaId: 'media-' + sourceTab });
+      assert.equal((await pending).success, true);
+    }
+    const state = await f.assignments();
+    assert.equal(state[1].tabId, sourceTab);
+    assert.equal(state[2].tabId, sourceTab === 13 ? 12 : null);
+  }
+});

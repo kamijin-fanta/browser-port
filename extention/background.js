@@ -321,7 +321,7 @@ async function handleAssignPlayer(tabId, playerId, pageUrl) {
   }
   if (pendingAssignment) return { success: false, error: 'Another assignment is being prepared.' };
 
-  const attempt = { tabId, revision: assignmentRevision };
+  const attempt = { tabId, playerId, revision: assignmentRevision };
   pendingAssignment = attempt;
   let candidate;
   const isCurrent = () => attempt.revision === assignmentRevision;
@@ -391,7 +391,11 @@ async function controlPlayer({ playerId, tabId, pageUrl, captureId, mediaId, act
     return { success: false, error: '有効な再生位置を入力してください。' };
   }
   const assignment = state.assignments[playerId];
-  const current = () => !pendingAssignment && state.assignments[playerId] === assignment
+  // A handoff can replace the destination player or take over its source
+  // tab. Other assigned tabs retain their existing document/media grant.
+  const handoffTouchesControl = () => pendingAssignment
+    && (pendingAssignment.playerId === playerId || pendingAssignment.tabId === tabId);
+  const current = () => !handoffTouchesControl() && state.assignments[playerId] === assignment
     && assignment.tabId === tabId && assignment.documentId && assignment.status === 'capturing'
     && captureId === assignment.captureId && mediaId && mediaId === assignment.mediaId;
   if (!current() || controlsInFlight.has(assignment)) return invalid;
