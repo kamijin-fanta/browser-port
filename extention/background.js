@@ -604,7 +604,10 @@ function relayPacket(message, playerId) {
   try {
     const binary = atob(message.data);
     if (binary.length < 20) return null;
-    const bytes = Uint8Array.from(binary, c => c.charCodeAt(0));
+    // Avoid the iterator and per-byte mapping callback on every compressed
+    // frame. The decoded byte string is already available from atob.
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
     const view = new DataView(bytes.buffer);
     if (![1, 2].includes(view.getUint8(0)) || view.getUint8(1) !== 1
       || view.getUint32(4, true) !== playerId

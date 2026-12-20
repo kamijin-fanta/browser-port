@@ -540,6 +540,19 @@ function publisher(f, row, player, address) {
     globalThis.closed = () => webSocket.readyState === WebSocket.CLOSED;
     globalThis.text = value => webSocket.send(JSON.stringify(value));
     globalThis.binary = values => webSocket.send(Uint8Array.from(values));
+    let testFrame, testHeader;
+    globalThis.makeFrame = bytes => {
+      testFrame = new Uint8Array(bytes + 20);
+      testHeader = new DataView(testFrame.buffer);
+      testHeader.setUint8(0, 1); testHeader.setUint8(1, 1);
+      testHeader.setUint32(4, player, true); testHeader.setUint32(16, bytes, true);
+      for (let i = 0; i < bytes; i++) testFrame[20+i] = (i*17 + player*31) & 255;
+    };
+    globalThis.sendFrame = sequence => {
+      testHeader.setUint8(2, sequence % 120 === 0 ? 1 : 0);
+      testHeader.setBigUint64(8, BigInt(sequence), true);
+      webSocket.send(testFrame);
+    };
     globalThis.attachTab = () => {
       videoElement = tab;
       lastVideoSrc = tab.currentSrc;
@@ -566,12 +579,13 @@ function realSocket(address) {
   const ws = new WebSocket(address);
   ws.binaryType = 'arraybuffer';
   const inbox = [];
-  let closed = false;
-  ws.onmessage = event => inbox.push(event.data);
+  let closed = false, consumer;
+  ws.onmessage = event => { if (consumer) consumer(event.data); else inbox.push(event.data); };
   ws.onclose = () => { closed = true; };
   ws.onerror = () => { closed = true; };
   return {
     ws, closed: () => closed,
+    consume(fn) { consumer = fn; for (const data of inbox.splice(0)) fn(data); },
     next: () => until(() => inbox.length ? { data: inbox.shift() } : closed ? { closed: true } : null, address),
   };
 }
@@ -607,9 +621,7 @@ function pcm(player, sample) {
   return bytes;
 }
 
-test('extension-owned transport relays independent PCM, video and control through actual loopback Agent', {
-  skip: !process.env.BROWSER_PORT_RELAY_AGENT, timeout: 20000,
-}, async t => {
+async function startRealAgent(t) {
   const reserve = createServer();
   reserve.listen(0, '127.0.0.1');
   await once(reserve, 'listening');
@@ -626,11 +638,16 @@ test('extension-owned transport relays independent PCM, video and control throug
   child.stderr.on('data', data => { log += data; });
   const exited = once(child, 'exit');
   t.after(async () => {
+    if (process.env.BROWSER_PORT_RELAY_BENCH === '1') t.diagnostic(log.slice(-3500));
     if (child.exitCode === null) child.kill('SIGTERM');
     const force = setTimeout(() => child.kill('SIGKILL'), 2000);
     try { await exited; } finally { clearTimeout(force); }
   });
   await until(() => log.includes('BrowserPort listening on ' + address), 'Agent start');
+  return address;
+}
+
+async function realPublishers(t, address) {
   const f = fixture({ nativeAddress: address });
   t.after(() => { for (const socket of f.sockets) socket.close(); });
   assert.equal((await f.assign(11, 1)).success, true);
@@ -645,6 +662,14 @@ test('extension-owned transport relays independent PCM, video and control throug
     ctx.text({ type: 'video-source-v1', state: 'start', playerId: player, title: 'Synthetic ' + player });
     ctx.attachTab();
   }
+  return { f, a, b };
+}
+
+test('extension-owned transport relays independent PCM, video and control through actual loopback Agent', {
+  skip: !process.env.BROWSER_PORT_RELAY_AGENT, timeout: 20000,
+}, async t => {
+  const address = await startRealAgent(t);
+  const { f, a, b } = await realPublishers(t, address);
   // Before an explicit grant, neither source is controllable.
   let c = realSocket(address + '/video-control-v1');
   assert.equal(JSON.parse((await c.next()).data).sources.length, 0);
@@ -703,4 +728,85 @@ test('extension-owned transport relays independent PCM, video and control throug
   assert.deepEqual(Buffer.from((await bw.next()).data), later);
   b.binary(Array.from(bvPacket));
   assert.deepEqual(Buffer.from((await bv.next()).data), bvPacket);
+});
+
+
+// Opt-in paced synthetic transport benchmark: no WebCodecs, no rendering,
+// no native browser CPU claim. The two source packets are created once,
+// just as an encoder supplies a typed buffer; only timestamps and flags vary.
+test('extension relay two-deck sustained packet benchmark', {
+  skip: !process.env.BROWSER_PORT_RELAY_AGENT || process.env.BROWSER_PORT_RELAY_BENCH !== '1',
+  timeout: 30000,
+}, async t => {
+  const address = await startRealAgent(t);
+  const { a, b } = await realPublishers(t, address);
+  const watchers = [
+    await nativeWatch(address + '/video-watch-v1', 'video', 1),
+    await nativeWatch(address + '/video-watch-v1', 'video', 2),
+  ];
+  t.after(() => { for (const watcher of watchers) watcher.ws.close(); });
+  const fps = 60, bitrate = 30_000_000, seconds = 5;
+  const frameCount = fps * seconds;
+  const bytes = bitrate / (8 * fps);
+  const sources = [a, b];
+  const sentAt = [[], []], latency = [[], []], received = [0, 0];
+  const expected = [1, 2].map(player => Buffer.from(
+    Uint8Array.from({ length: bytes }, (_, i) => (i*17 + player*31) & 255)));
+  let failure = null;
+  for (let i = 0; i < 2; i++) {
+    sources[i].makeFrame(bytes);
+    watchers[i].consume(data => {
+      try {
+        assert.equal(typeof data, 'object');
+        const chunk = Buffer.from(data), seq = Number(chunk.readBigUInt64LE(8));
+        assert.equal(chunk[0], 1);
+        assert.equal(chunk[1], 1);
+        assert.equal(chunk[2], seq % 120 === 0 ? 1 : 0);
+        assert.equal(chunk[3], 0);
+        assert.equal(chunk.readUInt32LE(4), i + 1);
+        assert.equal(chunk.readUInt32LE(16), bytes);
+        assert.equal(chunk.length, 20 + bytes);
+        assert.equal(seq, received[i], 'sequence gap or duplicate');
+        assert.ok(chunk.subarray(20).equals(expected[i]), 'packet bytes changed');
+        latency[i].push(performance.now() - sentAt[i][seq]);
+        received[i]++;
+      } catch (error) { failure = error; }
+    });
+  }
+  const cpu = process.cpuUsage();
+  const start = performance.now(), sendCost = [];
+  for (let seq = 0; seq < frameCount; seq++) {
+    const wait = start + seq * 1000 / fps - performance.now();
+    if (wait > 0) await new Promise(resolve => setTimeout(resolve, wait));
+    if (failure) throw failure;
+    for (let i = 0; i < 2; i++) {
+      assert.equal(sources[i].closed(), false, 'relay closed while sending');
+      sentAt[i][seq] = performance.now();
+      sources[i].sendFrame(seq);
+      sendCost.push(performance.now() - sentAt[i][seq]);
+    }
+  }
+  try {
+    await until(() => failure || received.every(n => n === frameCount), 'all frames delivered', 5000);
+  } catch (error) {
+    throw Error('received=' + received.join('/') + ' sourcesClosed=' + sources.map(x => x.closed())
+      + ' watchesClosed=' + watchers.map(x => x.closed()) + ': ' + error.message);
+  }
+  if (failure) throw failure;
+  assert.deepEqual(received, [frameCount, frameCount]);
+  assert.ok(sources.every(source => !source.closed()));
+  const elapsed = performance.now() - start;
+  const used = process.cpuUsage(cpu);
+  const p = values => {
+    const ordered = [...values].sort((a,b) => a-b);
+    const get = frac => Number(ordered[Math.ceil(frac*ordered.length)-1].toFixed(3));
+    return { p50: get(.50), p95: get(.95), max: get(1) };
+  };
+  console.log('RELAY_BENCH ' + JSON.stringify({
+    targetFps: fps, bitratePerDeck: bitrate, frames: received, bytesPerFrame: bytes,
+    elapsedMs: Number(elapsed.toFixed(1)),
+    deliveredFpsPerDeck: Number((1000*frameCount/elapsed).toFixed(2)),
+    nodeCpuMs: Number(((used.user + used.system)/1000).toFixed(1)),
+    sendMs: p(sendCost), latencyMs: latency.map(p),
+  }));
 });

@@ -95,6 +95,37 @@ BROWSER_PORT_RELAY_AGENT="$PWD/agent/target/debug/browser-port" \
 
 Ensure the built Agent can locate its bundled runtime library. The test
 checks synthetic packets (not video decoding or built-in browser capture).
+For a paced two-deck synthetic load comparison (real Agent, simulated Chrome
+Port; no encoder or decoder), opt in separately:
+
+```bash
+BROWSER_PORT_RELAY_AGENT="$PWD/agent/target/debug/browser-port" \
+  BROWSER_PORT_RELAY_BENCH=1 \
+  node --test --test-name-pattern="two-deck sustained packet benchmark" \
+  tests/background-assignment.test.mjs
+```
+
+It sends 300 frames per deck at a target 60 frames/s, 62,500 payload bytes
+per frame (30 Mbps per deck), verifies every packet's complete payload,
+sequence, flags, and player number, and reports queued-to-received
+latency plus Node CPU time (not Agent CPU or browser CPU). No timing
+threshold is enforced. On a Linux test host with Node 24, alternating
+three earlier and three optimized byte-decoding trials:
+
+| Result | Iterator + mapping callback | Preallocated byte loop |
+| --- | --- | --- |
+| Frames per deck | 300 in each measured run | 300 in each measured run |
+| Delivered packet rate per deck | 55.58–59.65/s | 59.86–59.91/s |
+| Node CPU time, three-run median | 5385.7 ms | 2481.1 ms |
+| Worse-deck p95 latency, three-run median | 376.37 ms | 56.93 ms |
+
+One additional early baseline run timed out. A separate baseline run
+delivered 53.95 packets/s with high queue latency. The optimized
+implementation delivered every packet in all four completed candidate
+runs; the worst-deck p95 varied 43.78–148.48 ms, so this is not a low-latency
+guarantee. The test specifically removes the per-byte iterator callback;
+limits, identities, and packet framing are unchanged.
+
 Actual Chrome/YouTube local-device permission behavior, MV3 worker lifetime,
 capture performance and 60 FPS are **not** established by that test.
 Use the dedicated profile below; explicitly enable the experiment, decline
