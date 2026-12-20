@@ -6,6 +6,7 @@ if (!window.__BrowserPort_listener) {
 
   const DEFAULT_SETTINGS = {
     wsUrl: 'ws://127.0.0.1:1844',
+    extensionRelay: false,
     bitrate: 30_000_000,
     targetFps: 60,
     maxWidth: 1920,
@@ -17,6 +18,7 @@ if (!window.__BrowserPort_listener) {
 
   const CONFIG = {
     WS_URL: DEFAULT_SETTINGS.wsUrl,
+    EXTENSION_RELAY: false,
   };
 
   const ENCODE = {
@@ -278,6 +280,7 @@ if (!window.__BrowserPort_listener) {
 
     return {
       wsUrl: wsUrl || DEFAULT_SETTINGS.wsUrl,
+      extensionRelay: source.extensionRelay === true,
       bitrate: toIntInRange(source.bitrate, DEFAULT_SETTINGS.bitrate, 100_000, 200_000_000),
       targetFps: toIntInRange(source.targetFps, DEFAULT_SETTINGS.targetFps, 1, 240),
       maxWidth: toIntInRange(source.maxWidth, DEFAULT_SETTINGS.maxWidth, 16, 7680),
@@ -299,6 +302,7 @@ if (!window.__BrowserPort_listener) {
   function applyRuntimeSettings(input) {
     const settings = normalizeRuntimeSettings(input);
     CONFIG.WS_URL = settings.wsUrl;
+    CONFIG.EXTENSION_RELAY = settings.extensionRelay;
     ENCODE.targetFps = settings.targetFps;
     ENCODE.bitrate = settings.bitrate;
     ENCODE.keyframeInterval = settings.keyframeInterval;
@@ -686,6 +690,78 @@ if (!window.__BrowserPort_listener) {
     }
   }
 
+
+  // Chrome Port messages use JSON serialization. Track unacknowledged
+  // bytes as well as the worker's own socket buffer; a blocked worker
+  // must not accumulate an unbounded queue of encoded images.
+  function openExtensionRelay(captureId) {
+    const limit = 8 * 1024 * 1024;
+    const port = chrome.runtime.connect({ name: 'browserport-local-relay-v1:' + captureId });
+    const pending = new Map();
+    let outstanding = 0;
+    let sequence = 0;
+    let lastAck = 0;
+    const socket = {
+      readyState: WebSocket.CONNECTING,
+      onopen: null, onmessage: null, onclose: null, onerror: null,
+      close: () => finish(true),
+      send(value) {
+        if (socket.readyState !== WebSocket.OPEN) return;
+        let data, kind;
+        if (typeof value === 'string') {
+          data = value;
+          kind = 'text';
+        } else {
+          const bytes = value instanceof ArrayBuffer ? new Uint8Array(value)
+            : ArrayBuffer.isView(value) ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength) : null;
+          if (!bytes || 4 * Math.ceil(bytes.byteLength / 3) > limit) { finish(true); return; }
+          // Avoid one huge spread call; preserve the exact binary frame.
+          let raw = '';
+          for (let i = 0; i < bytes.length; i += 8192) {
+            raw += String.fromCharCode(...bytes.subarray(i, i + 8192));
+          }
+          data = btoa(raw);
+          kind = 'binary';
+        }
+        const size = data.length * (kind === 'text' ? 4 : 1) + 64;
+        if (outstanding + size > limit || pending.size >= 256) { finish(true); return; }
+        const seq = ++sequence;
+        pending.set(seq, size);
+        outstanding += size;
+        try { port.postMessage({ kind, data, seq }); } catch { finish(true); }
+      },
+    };
+    function finish(disconnect) {
+      if (socket.readyState === WebSocket.CLOSED) return;
+      socket.readyState = WebSocket.CLOSED;
+      pending.clear();
+      outstanding = 0;
+      if (disconnect) { try { port.disconnect(); } catch {} }
+      // Match the asynchronous native WebSocket close event, even when
+      // a send hits the queue cap inside an encoder callback.
+      Promise.resolve().then(() => socket.onclose?.());
+    }
+    port.onDisconnect.addListener(() => finish(false));
+    port.onMessage.addListener(message => {
+      if (socket.readyState === WebSocket.CLOSED) return;
+      if (message?.kind === 'open' && socket.readyState === WebSocket.CONNECTING) {
+        socket.readyState = WebSocket.OPEN;
+        socket.onopen?.();
+      } else if (message?.kind === 'ack' && socket.readyState === WebSocket.OPEN
+        && message.seq === lastAck + 1 && pending.has(message.seq)) {
+        outstanding -= pending.get(message.seq);
+        pending.delete(message.seq);
+        lastAck = message.seq;
+      } else if (message?.kind === 'message' && socket.readyState === WebSocket.OPEN
+        && typeof message.data === 'string') {
+        socket.onmessage?.({ data: message.data });
+      } else {
+        finish(true);
+      }
+    });
+    return socket;
+  }
+
   function connectWebSocket() {
     if (!shouldReconnect()) {
       return;
@@ -702,7 +778,15 @@ if (!window.__BrowserPort_listener) {
     clearNativeGrant();
     announcedVideoEncoder = null;
     const captureId = currentCaptureId;
-    const socket = new WebSocket(CONFIG.WS_URL);
+    let socket;
+    try {
+      socket = CONFIG.EXTENSION_RELAY
+        ? openExtensionRelay(captureId) : new WebSocket(CONFIG.WS_URL);
+    } catch {
+      reportStatus('error', 'レシーバーへの接続を開始できません。');
+      scheduleReconnect();
+      return;
+    }
     webSocket = socket;
     socket.binaryType = 'arraybuffer';
     const current = () => socket === webSocket && isCurrentCapture(captureId);

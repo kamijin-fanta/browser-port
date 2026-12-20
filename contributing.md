@@ -55,6 +55,52 @@ node --test tests/*.test.mjs
 These tests use mock Chrome APIs. They are not evidence of capture, permissions,
 or playback working in a real browser.
 
+### Experimental extension-owned local relay
+
+The popup's **拡張機能からローカル中継（実験的）** setting is **off by default**.
+When enabled, the content script sends the existing protocol through a
+Chrome runtime Port and the extension service worker owns a separate WebSocket
+per explicitly assigned capture. Only numeric loopback `ws://127.0.0.1:PORT/`
+or `ws://[::1]:PORT/` root addresses are accepted. No host permissions are
+added, no automatic page-origin fallback is attempted, and the Agent protocol
+is unchanged. A normal capture still requires the toolbar assignment and
+native playback still needs the explicit per-video grant.
+
+Port identity must match the assigned top-frame document and capture ID.
+A candidate can open its Port while preparing, but cannot register with the
+Agent until its assignment is acknowledged. Revoking, navigating, replacing
+or changing settings closes the associated connection; another deck is not
+affected by a single-deck stop. Worker restart loses old assignments, so the
+operator must explicitly assign again. Binary packets are base64-encoded for
+Chrome's JSON Port transport; 8 MiB of outstanding data (and at most 256
+unacknowledged packets) are allowed in the content script, with a separate
+8 MiB WebSocket buffer limit in the worker. On overload, the relay closes
+rather than skipping compressed frames. Normal reconnect starts a new
+socket/keyframe sequence. Already queued socket data may finish sending during
+WebSocket close. This experiment has not established CPU/GPU cost at 60 FPS.
+
+The mock suite checks unauthorized senders, exact A/B identity, pending
+assignment and navigation, no direct fallback, sequence/queue limits, and
+binary packet equality. A separate optional test launches a locally built
+real Agent on a temporary loopback port with NDI disabled; it runs the
+production content and worker code under simulated Chrome APIs and real
+WebSockets, selecting A/B PCM and video watches, exercising an explicit
+B-only seek grant, and checking A retirement while B remains connected:
+
+```bash
+BROWSER_PORT_RELAY_AGENT="$PWD/agent/target/debug/browser-port" \
+  node --test --test-name-pattern="extension-owned transport relays" \
+  tests/background-assignment.test.mjs
+```
+
+Ensure the built Agent can locate its bundled runtime library. The test
+checks synthetic packets (not video decoding or built-in browser capture).
+Actual Chrome/YouTube local-device permission behavior, MV3 worker lifetime,
+capture performance and 60 FPS are **not** established by that test.
+Use the dedicated profile below; explicitly enable the experiment, decline
+any unexpected site-origin permission, then verify A/B video, audio and native
+control before considering default enablement.
+
 ### Independent A/B smoke check in Chrome
 
 Use a dedicated test profile without sync, load this checkout's `extention/`

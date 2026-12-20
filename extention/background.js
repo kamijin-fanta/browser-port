@@ -8,6 +8,7 @@ const controlsInFlight = new WeakSet();
 
 const DEFAULT_SETTINGS = {
   wsUrl: 'ws://127.0.0.1:1844',
+  extensionRelay: false,
   bitrate: 30_000_000,
   targetFps: 60,
   maxWidth: 1920,
@@ -61,6 +62,7 @@ function normalizeSettings(input) {
 
   return {
     wsUrl: wsUrl || DEFAULT_SETTINGS.wsUrl,
+    extensionRelay: source.extensionRelay === true,
     bitrate: clampInt(source.bitrate, DEFAULT_SETTINGS.bitrate, 100_000, 200_000_000),
     targetFps: clampInt(source.targetFps, DEFAULT_SETTINGS.targetFps, 1, 240),
     maxWidth: clampInt(source.maxWidth, DEFAULT_SETTINGS.maxWidth, 16, 7680),
@@ -211,6 +213,11 @@ function openHealthSocket() {
 
 function checkBrowserPortConnection() {
   try {
+    if (state.settings.extensionRelay && !localRelayAddress(state.settings.wsUrl)) {
+      state.browserPortConnected = false;
+      closeHealthSocket();
+      return;
+    }
     const now = Date.now();
     if (healthSocket && healthSocket.readyState === WebSocket.OPEN) {
       if (!healthHelloAcked) {
@@ -293,6 +300,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       return true;
 
     case 'SAVE_SETTINGS':
+      if (sender.url !== chrome.runtime.getURL('popup.html')) return false;
       settingsReady
         .then(() => handleSaveSettings(message.settings))
         .then(result => sendResponse(result))
@@ -365,6 +373,7 @@ async function handleAssignPlayer(tabId, playerId, pageUrl) {
     for (const [id, assignment] of Object.entries(state.assignments)) {
       if (assignment.tabId === null || (Number(id) !== playerId && assignment.tabId !== tabId)) continue;
       state.assignments[id] = createIdleAssignment();
+      closeLocalRelay(assignment.captureId);
       // Capture in the same document was replaced by START_CAPTURE. The
       // old grant must not stop the new capture in that same tab.
       if (assignment.tabId !== tabId || assignment.documentId !== documentId) {
@@ -372,6 +381,7 @@ async function handleAssignPlayer(tabId, playerId, pageUrl) {
       }
     }
     state.assignments[playerId] = candidate;
+    localRelays.get(candidate.captureId)?.activate();
     await Promise.all(displaced.map(stopAssignment));
     return { success: true };
   } catch {
@@ -424,6 +434,7 @@ async function controlPlayer({ playerId, tabId, pageUrl, captureId, mediaId, act
 }
 
 async function stopAssignment(assignment) {
+  closeLocalRelay(assignment.captureId);
   try {
     await chrome.tabs.sendMessage(assignment.tabId, {
       type: 'STOP_CAPTURE', captureId: assignment.captureId,
@@ -437,7 +448,10 @@ async function stopAssignment(assignment) {
 async function handleUnassignPlayer(playerId) {
   if (!knownPlayer(playerId)) return { success: false };
   const assignment = state.assignments[playerId];
-  if (handoffTouches(playerId, assignment.tabId)) assignmentRevision++;
+  if (handoffTouches(playerId, assignment.tabId)) {
+    assignmentRevision++;
+    closeLocalRelay(pendingAssignment?.candidate?.captureId);
+  }
   state.assignments[playerId] = createIdleAssignment();
   if (assignment.tabId !== null) await stopAssignment(assignment);
   return { success: true };
@@ -445,6 +459,14 @@ async function handleUnassignPlayer(playerId) {
 
 async function handleSaveSettings(rawSettings) {
   const normalized = normalizeSettings(rawSettings);
+  if (normalized.extensionRelay && !localRelayAddress(normalized.wsUrl)) {
+    return { success: false, error: 'Extension relay requires a numeric loopback ws:// address.' };
+  }
+  if (pendingAssignment) {
+    return { success: false, error: 'Wait for the current assignment to finish before saving settings.' };
+  }
+  // Never let a content-script port keep an endpoint from old settings.
+  for (const captureId of localRelays.keys()) closeLocalRelay(captureId);
   state.settings = normalized;
 
   await chrome.storage.local.set({
@@ -483,7 +505,11 @@ function handleStreamStatus(message, sender) {
   if (status === 'document-hidden') {
     const candidate = pendingAssignment?.candidate;
     if (candidate?.playerId === playerId && fromCapture(candidate)) assignmentRevision++;
-    if (fromCapture(assignment)) state.assignments[playerId] = createIdleAssignment();
+    if (fromCapture(assignment)) {
+      closeLocalRelay(captureId);
+      state.assignments[playerId] = createIdleAssignment();
+    }
+    if (candidate?.playerId === playerId && fromCapture(candidate)) closeLocalRelay(captureId);
     return;
   }
   if (!fromCapture(assignment)) return;
@@ -502,7 +528,10 @@ function handleStreamStatus(message, sender) {
 }
 
 function retireTab(tabId) {
-  if (pendingAssignment?.tabId === tabId) assignmentRevision++;
+  if (pendingAssignment?.tabId === tabId) {
+    assignmentRevision++;
+    closeLocalRelay(pendingAssignment.candidate?.captureId);
+  }
   for (const [id, assignment] of Object.entries(state.assignments)) {
     if (assignment.tabId === tabId) {
       state.assignments[id] = createIdleAssignment();
@@ -518,3 +547,139 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   // player changes are handled by the content script as before.
   if (changeInfo.status === 'loading') retireTab(tabId);
 });
+
+
+// Experimental opt-in, extension-owned transport. No host permissions or
+// site-origin requests are added. A port is bound to the same exact approved
+// document/capture as the toolbar assignment; the endpoint is never supplied
+// by the content script. On worker restart assignments are lost, so ports
+// fail closed and a fresh toolbar assignment is required.
+const LOCAL_RELAY_PREFIX = 'browserport-local-relay-v1:';
+const LOCAL_RELAY_MAX = 8 * 1024 * 1024;
+const localRelays = new Map();
+
+function localRelayAddress(value) {
+  try {
+    const url = new URL(value);
+    return url.protocol === 'ws:' && ['127.0.0.1', '[::1]'].includes(url.hostname)
+      && !url.username && !url.password && !url.hash && !url.search && url.pathname === '/';
+  } catch { return false; }
+}
+
+function relayPlayer(port, captureId) {
+  if (!state.settings.extensionRelay || !localRelayAddress(state.settings.wsUrl)
+    || port.sender?.id !== chrome.runtime.id || port.sender?.frameId !== 0
+    || !port.sender?.documentId || !Number.isInteger(port.sender.tab?.id)) return null;
+  const matches = row => row?.captureId === captureId
+    && row.tabId === port.sender.tab.id && row.documentId === port.sender.documentId;
+  const pending = pendingAssignment?.candidate;
+  if (pendingAssignment?.revision === assignmentRevision && matches(pending)) return pending.playerId;
+  for (const [player, row] of Object.entries(state.assignments)) {
+    if (matches(row)) return Number(player);
+  }
+  return null;
+}
+
+function closeLocalRelay(captureId) {
+  localRelays.get(captureId)?.close();
+}
+
+function relayPacket(message, playerId) {
+  if (!Number.isSafeInteger(message?.seq) || message.seq < 1
+    || typeof message.data !== 'string' || message.data.length > LOCAL_RELAY_MAX) return null;
+  if (message.kind === 'text') {
+    let packet;
+    try { packet = JSON.parse(message.data); } catch { return null; }
+    if (!packet || typeof packet !== 'object') return null;
+    if (packet.type === 'hello') {
+      if (packet.role !== 'browser-port-extension' || packet.protocolVersion !== 1) return null;
+    } else if (packet.playerId !== playerId || ![
+      'register', 'config', 'video-source-v1', 'audio-source-v1',
+      'video-control-grant-v1', 'video-control-result-v1', 'status', 'playback',
+      'search-results', 'search-selected',
+    ].includes(packet.type)) return null;
+    return message.data;
+  }
+  if (message.kind !== 'binary') return null;
+  try {
+    const binary = atob(message.data);
+    if (binary.length < 20) return null;
+    const bytes = Uint8Array.from(binary, c => c.charCodeAt(0));
+    const view = new DataView(bytes.buffer);
+    if (![1, 2].includes(view.getUint8(0)) || view.getUint8(1) !== 1
+      || view.getUint32(4, true) !== playerId
+      || view.getUint32(16, true) !== bytes.length - 20) return null;
+    return bytes;
+  } catch { return null; }
+}
+
+function startLocalRelay(port) {
+  if (!port.name.startsWith(LOCAL_RELAY_PREFIX)) return;
+  const captureId = port.name.slice(LOCAL_RELAY_PREFIX.length);
+  const playerId = relayPlayer(port, captureId);
+  if (!playerId || localRelays.has(captureId)) {
+    port.disconnect();
+    return;
+  }
+  const address = state.settings.wsUrl;
+  let socket = null;
+  let closed = false;
+  let lastSeq = 0;
+  const relay = { close, activate };
+  const current = () => !closed && localRelays.get(captureId) === relay
+    && state.settings.wsUrl === address && relayPlayer(port, captureId) === playerId;
+  function close() {
+    if (closed) return;
+    closed = true;
+    if (localRelays.get(captureId) === relay) localRelays.delete(captureId);
+    if (socket) {
+      socket.onopen = socket.onmessage = socket.onerror = socket.onclose = null;
+      try { socket.close(); } catch {}
+    }
+    try { port.disconnect(); } catch {}
+  }
+  function post(message) {
+    if (!current()) { close(); return; }
+    try { port.postMessage(message); } catch { close(); }
+  }
+  localRelays.set(captureId, relay);
+  port.onDisconnect.addListener(close);
+  port.onMessage.addListener(message => {
+    if (!current() || socket?.readyState !== WebSocket.OPEN
+      || message?.seq !== lastSeq + 1) { close(); return; }
+    const packet = relayPacket(message, playerId);
+    // text may require four UTF-8 bytes per code unit; account
+    // conservatively. Never drop individual H.264 frames to catch up.
+    const bytes = typeof packet === 'string' ? packet.length * 4 : packet?.byteLength;
+    if (!packet || !Number.isFinite(bytes) || !Number.isFinite(socket.bufferedAmount)
+      || socket.bufferedAmount + bytes > LOCAL_RELAY_MAX) {
+      close();
+      return;
+    }
+    try {
+      socket.send(packet);
+      lastSeq = message.seq;
+      post({ kind: 'ack', seq: lastSeq });
+    } catch { close(); }
+  });
+  function activate() {
+    if (socket || closed) return;
+    if (!current() || state.assignments[playerId]?.captureId !== captureId) return;
+    // START_CAPTURE may open the port before its acknowledgment. Do not
+    // register a new socket with the Agent until the handoff is committed.
+    try { socket = new WebSocket(address); } catch { close(); return; }
+    socket.onopen = () => post({ kind: 'open' });
+    socket.onmessage = event => {
+      // Agent-to-extension commands are JSON only. Bound message cost too.
+      if (typeof event.data !== 'string' || event.data.length > LOCAL_RELAY_MAX / 4) {
+        close(); return;
+      }
+      post({ kind: 'message', data: event.data });
+    };
+    socket.onerror = close;
+    socket.onclose = close;
+  }
+  activate();
+}
+
+chrome.runtime.onConnect.addListener(startLocalRelay);

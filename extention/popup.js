@@ -3,6 +3,7 @@
 
 const DEFAULT_SETTINGS = {
   wsUrl: 'ws://127.0.0.1:1844',
+  extensionRelay: false,
   bitrate: 30_000_000,
   targetFps: 60,
   maxWidth: 1920,
@@ -23,6 +24,7 @@ const closeSettingsEl = document.getElementById('close-settings');
 const settingsOverlayEl = document.getElementById('settings-overlay');
 const settingsFormEl = document.getElementById('settings-form');
 const wsUrlEl = document.getElementById('ws-url');
+const extensionRelayEl = document.getElementById('extension-relay');
 const bitrateEl = document.getElementById('bitrate');
 const targetFpsEl = document.getElementById('target-fps');
 const maxWidthEl = document.getElementById('max-width');
@@ -115,6 +117,7 @@ function normalizeSettings(input) {
     wsUrl: typeof source.wsUrl === 'string' && source.wsUrl.trim()
       ? source.wsUrl.trim()
       : DEFAULT_SETTINGS.wsUrl,
+    extensionRelay: source.extensionRelay === true,
     bitrate: toIntInRange(source.bitrate, DEFAULT_SETTINGS.bitrate, 100_000, 200_000_000),
     targetFps: toIntInRange(source.targetFps, DEFAULT_SETTINGS.targetFps, 1, 240),
     maxWidth: toIntInRange(source.maxWidth, DEFAULT_SETTINGS.maxWidth, 16, 7680),
@@ -145,6 +148,7 @@ function toIntInRange(value, fallback, min, max) {
 
 function applySettingsToForm(settings) {
   wsUrlEl.value = settings.wsUrl;
+  extensionRelayEl.checked = settings.extensionRelay;
   bitrateEl.value = String(settings.bitrate);
   targetFpsEl.value = String(settings.targetFps);
   maxWidthEl.value = String(settings.maxWidth);
@@ -389,6 +393,7 @@ function collectSettingsFromForm() {
 
   const settings = normalizeSettings({
     wsUrl,
+    extensionRelay: extensionRelayEl.checked,
     bitrate: bitrateEl.value,
     targetFps: targetFpsEl.value,
     maxWidth: maxWidthEl.value,

@@ -3,6 +3,9 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { runInNewContext } from 'node:vm';
+import { spawn } from 'node:child_process';
+import { createServer } from 'node:net';
+import { once } from 'node:events';
 
 const source = readFileSync(new URL('../extention/background.js', import.meta.url), 'utf8');
 const popup = 'chrome-extension://fixture/popup.html';
@@ -10,27 +13,38 @@ const page = id => 'https://video.example/watch/' + id;
 const activeTab = id => ({ id, url: page(id), status: 'complete' });
 const tick = () => new Promise(setImmediate);
 
-function fixture() {
-  let listener, update, remove, selected = activeTab(11);
+function fixture({ nativeAddress = null } = {}) {
+  let listener, update, remove, connect, selected = activeTab(11);
   const calls = [];
+  const sockets = [];
   const hook = {};
   class Socket {
     static CONNECTING = 0;
     static OPEN = 1;
     static CLOSED = 3;
     readyState = Socket.CONNECTING;
+    sent = [];
+    bufferedAmount = 0;
+    constructor(url) { this.url = url; sockets.push(this); }
+    open() { this.readyState = Socket.OPEN; this.onopen?.(); }
+    close() { this.readyState = Socket.CLOSED; this.onclose?.(); }
+    send(data) { this.sent.push(data); }
+  }
+  class NativeSocket extends WebSocket {
+    constructor(url) { super(url); sockets.push(this); }
   }
   const ctx = {
     console: { log() {}, warn() {} },
-    crypto: { randomUUID },
+    crypto: { randomUUID }, URL, atob,
     setInterval() {},
     setTimeout() {},
     clearTimeout() {},
-    WebSocket: Socket,
+    WebSocket: nativeAddress ? NativeSocket : Socket,
     chrome: {
-      storage: { local: { async get() { return {}; } } },
+      storage: { local: { async get() { return nativeAddress ? { browserPortSettings: { wsUrl: nativeAddress, extensionRelay: true } } : {}; }, async set() {} } },
       runtime: {
-        getURL: () => popup,
+        id: 'fixture', getURL: () => popup,
+        onConnect: { addListener(fn) { connect = fn; } },
         onMessage: { addListener(fn) { listener = fn; } },
       },
       tabs: {
@@ -59,7 +73,23 @@ function fixture() {
   });
   const assign = (id, player) => request({ type: 'ASSIGN_PLAYER', tabId: id, playerId: player, pageUrl: page(id) });
   const assignments = async () => (await request({ type: 'GET_STATUS' })).assignments;
-  return { calls, hook, request, assign, assignments, update, remove, select: id => { selected = activeTab(id); } };
+  const openPort = (row, sender = {}, name = 'browserport-local-relay-v1:' + row.captureId) => {
+    let message, disconnect;
+    const port = {
+      name,
+      sender: { id: 'fixture', tab: { id: row.tabId }, documentId: row.documentId, frameId: 0, ...sender },
+      posted: [], disconnected: false,
+      onMessage: { addListener(fn) { message = fn; } },
+      onDisconnect: { addListener(fn) { disconnect = fn; } },
+      postMessage(data) { this.posted.push(data); this.toContent?.(JSON.parse(JSON.stringify(data))); },
+      disconnect() { if (this.disconnected) return; this.disconnected = true; disconnect?.(); this.contentClosed?.(); },
+      receive(data) { message?.(data); },
+    };
+    connect(port);
+    return port;
+  };
+  return { calls, hook, request, assign, assignments, update, remove, sockets, openPort,
+    select: id => { selected = activeTab(id); } };
 }
 
 async function seeded() {
@@ -309,4 +339,368 @@ test('unassign cancels only a handoff involving the released player or source', 
     const stops = f.calls.filter(([type]) => type === 'STOP_CAPTURE');
     assert.equal(stops.some(([, , , id]) => id === candidateId), !completes);
   }
+});
+
+
+const relayText = (seq, type, playerId) => ({
+  seq, kind: 'text', data: JSON.stringify({ type, playerId }),
+});
+const relayBinary = (seq, player, kind = 1) => {
+  const bytes = Buffer.alloc(24);
+  bytes[0] = kind; bytes[1] = 1;
+  bytes.writeUInt32LE(player, 4);
+  bytes.writeUInt32LE(4, 16);
+  bytes.writeUInt32LE(0x12345678, 20);
+  return { seq, kind: 'binary', data: bytes.toString('base64') };
+};
+
+async function relaySeeded() {
+  const f = await seeded();
+  assert.equal((await f.request({ type: 'SAVE_SETTINGS', settings: { extensionRelay: true } })).success, true);
+  return f;
+}
+
+test('extension relay is opt-in and rejects remote or unauthenticated settings', async () => {
+  const f = await seeded();
+  const row = (await f.assignments())[1];
+  assert.equal(f.openPort(row).disconnected, true);
+  for (const wsUrl of ['ws://example.test:1844', 'wss://127.0.0.1:1844',
+    'ws://127.0.0.1.example.test:1844', 'ws://a:b@127.0.0.1:1844', 'ws://127.0.0.1:1844?target=x', 'ws://127.0.0.1:1844/audio-watch-v1']) {
+    assert.equal((await f.request({ type: 'SAVE_SETTINGS', settings: { extensionRelay: true, wsUrl } })).success, false);
+  }
+  assert.equal(await f.request({ type: 'SAVE_SETTINGS', settings: { extensionRelay: true } },
+    { url: page(11), tab: { id: 11 } }), undefined);
+  assert.equal(f.openPort(row).disconnected, true);
+  assert.equal((await f.request({ type: 'SAVE_SETTINGS', settings: { extensionRelay: true, wsUrl: 'ws://[::1]:1845' } })).success, true);
+  const p = f.openPort(row);
+  assert.equal(p.disconnected, false);
+  assert.equal(f.sockets.at(-1).url, 'ws://[::1]:1845');
+});
+
+test('extension relay preserves binary packets and separate A/B lifetimes', async () => {
+  const f = await relaySeeded();
+  const rows = await f.assignments();
+  for (const sender of [{ id: 'other-extension' }, { frameId: 1 }, { documentId: 'old' }, { tab: { id: 12 } }]) {
+    assert.equal(f.openPort(rows[1], sender).disconnected, true);
+  }
+  assert.equal(f.openPort(rows[1], {}, 'browserport-local-relay-v1:retired').disconnected, true);
+  const a = f.openPort(rows[1]); const sa = f.sockets.at(-1);
+  const b = f.openPort(rows[2]); const sb = f.sockets.at(-1);
+  assert.equal(f.openPort(rows[1]).disconnected, true, 'duplicate port cannot replace the active one');
+  sa.open(); sb.open();
+  assert.equal(a.posted[0].kind, 'open');
+  a.receive({ seq: 1, kind: 'text', data: JSON.stringify({ type: 'hello', role: 'browser-port-extension', protocolVersion: 1 }) });
+  a.receive(relayText(2, 'register', 1));
+  b.receive(relayText(1, 'register', 2));
+  const frame = relayBinary(3, 1);
+  a.receive(frame);
+  const audio = relayBinary(2, 2, 2);
+  b.receive(audio);
+  assert.deepEqual(Buffer.from(sa.sent[2]), Buffer.from(frame.data, 'base64'));
+  assert.deepEqual(Buffer.from(sb.sent[1]), Buffer.from(audio.data, 'base64'));
+  assert.equal(a.posted.at(-1).seq, 3);
+  const command = JSON.stringify({ type: 'video-control-command-v1', playerId: 2, token: 'fresh' });
+  sb.onmessage({ data: command });
+  assert.equal(b.posted.at(-1).data, command);
+  const oldMessage = sa.onmessage;
+  assert.equal((await f.request({ type: 'UNASSIGN_PLAYER', playerId: 1 })).success, true);
+  assert.equal(a.disconnected, true);
+  assert.equal(sa.readyState, 3);
+  assert.equal(b.disconnected, false);
+  const count = a.posted.length;
+  oldMessage({ data: 'stale' });
+  assert.equal(a.posted.length, count);
+  b.receive(relayText(3, 'playback', 2));
+  assert.equal(sb.sent.length, 3);
+  assert.equal(f.openPort(rows[1]).disconnected, true, 'retired capture cannot reconnect');
+});
+
+test('relay rejects wrong-player, invalid, out-of-order and buffered packets instead of dropping a frame', async () => {
+  for (const [fault, prepare] of [
+    [relayText(1, 'register', 2)],
+    [relayText(1, 'other-command', 1)],
+    [relayBinary(1, 2)],
+    [{ seq: 1, kind: 'binary', data: 'garbage' }],
+    [relayText(2, 'register', 1)],
+    [relayBinary(1, 1), socket => { socket.bufferedAmount = 8 * 1024 * 1024; }],
+  ]) {
+    const f = await relaySeeded();
+    const p = f.openPort((await f.assignments())[1]);
+    const sock = f.sockets.at(-1); sock.open();
+    prepare?.(sock);
+    p.receive(fault);
+    assert.equal(p.disconnected, true);
+    assert.equal(sock.sent.length, 0);
+  }
+});
+
+test('failed pending handoff closes its own relay, settings and navigation revoke existing ports', async () => {
+  const f = await relaySeeded();
+  const rows = await f.assignments();
+  const a = f.openPort(rows[1]); const b = f.openPort(rows[2]);
+  let candidate, release;
+  f.hook.message = (tabId, m, dst) => {
+    if (m.type === 'START_CAPTURE') {
+      candidate = f.openPort({ tabId, documentId: dst.documentId, captureId: m.captureId });
+      return new Promise(resolve => { release = resolve; });
+    }
+  };
+  const before = f.sockets.length;
+  const attempt = f.assign(13, 1);
+  await tick();
+  assert.equal(candidate.disconnected, false);
+  assert.equal(f.sockets.length, before, 'no Agent registration before acknowledged handoff');
+  assert.equal((await f.request({ type: 'SAVE_SETTINGS', settings: { extensionRelay: false } })).success, false);
+  f.update(13, { status: 'loading' });
+  assert.equal(candidate.disconnected, true);
+  release({ ok: true });
+  assert.equal((await attempt).success, false);
+  assert.equal(a.disconnected, false);
+  assert.equal(b.disconnected, false);
+  f.update(11, { status: 'loading' });
+  assert.equal(a.disconnected, true);
+  assert.equal(b.disconnected, false);
+  assert.equal((await f.request({ type: 'SAVE_SETTINGS', settings: { extensionRelay: false } })).success, true);
+  assert.equal(b.disconnected, true);
+  assert.equal(f.openPort(rows[2]).disconnected, true);
+});
+
+
+test('committed pending relay starts only after handoff acknowledgment and cannot be started twice', async () => {
+  const f = await relaySeeded();
+  const rows = await f.assignments();
+  const a = f.openPort(rows[1]); const b = f.openPort(rows[2]);
+  let candidate, release;
+  f.hook.message = (tabId, m, dst) => {
+    if (m.type === 'START_CAPTURE') {
+      candidate = f.openPort({ tabId, documentId: dst.documentId, captureId: m.captureId });
+      return new Promise(resolve => { release = resolve; });
+    }
+  };
+  const count = f.sockets.length;
+  const attempt = f.assign(13, 1);
+  await tick();
+  assert.equal(f.sockets.length, count);
+  assert.equal(a.disconnected, false);
+  assert.equal(b.disconnected, false);
+  release({ ok: true, mediaId: 'new' });
+  assert.equal((await attempt).success, true);
+  assert.equal(f.sockets.length, count + 1);
+  assert.equal(a.disconnected, true);
+  assert.equal(b.disconnected, false);
+  assert.equal(candidate.disconnected, false);
+  f.sockets.at(-1).open();
+  candidate.receive(relayText(1, 'register', 1));
+  assert.equal(f.sockets.at(-1).sent.length, 1);
+  assert.equal(f.openPort((await f.assignments())[1]).disconnected, true);
+});
+
+// Optional real-Agent loopback test. Browser APIs are still simulated, but
+// extension production source and workers use actual WebSocket transport.
+// No web pages, ordinary browser profile, hardware or output helper involved.
+const contentSource = readFileSync(new URL('../extention/content.js', import.meta.url), 'utf8');
+const sourceEntry = '  consumePendingSearchRequest();\n}\n';
+function publisher(f, row, player, address) {
+  const seen = [];
+  const tab = { currentTime: 8, currentSrc: 'fixture.mp4', duration: 60,
+    paused: false, playbackRate: 1, seeking: false, readyState: 4,
+    seekable: { length: 1, start: () => 0, end: () => 60 },
+    pause() { this.paused = true; }, async play() { this.paused = false; } };
+  let contentMessage, contentClosed;
+  const ctx = {
+    WebSocket, URL, btoa, performance, crypto: { randomUUID }, tab, address, location: { href: page(row.tabId) }, console: { log() {}, warn() {}, error() {} },
+    chrome: { runtime: {
+      onMessage: { addListener() {} }, sendMessage: () => Promise.resolve(),
+      connect({ name }) {
+        const port = f.openPort(row, {}, name);
+        port.toContent = data => queueMicrotask(() => contentMessage?.(data));
+        port.contentClosed = () => queueMicrotask(() => contentClosed?.());
+        return {
+          onMessage: { addListener(fn) { contentMessage = fn; } },
+          onDisconnect: { addListener(fn) { contentClosed = fn; } },
+          disconnect: () => port.disconnect(),
+          postMessage: data => queueMicrotask(() => port.receive(JSON.parse(JSON.stringify(data)))),
+        };
+      },
+    } },
+    window: { addEventListener() {} }, document: { body: {}, addEventListener() {}, querySelector: () => tab, title: 'Synthetic' },
+    MutationObserver: class { observe() {} }, seen, player, captureId: row.captureId,
+    setTimeout() { return 1; }, clearTimeout() {}, setInterval() { return 2; }, clearInterval() {},
+  };
+  assert.ok(contentSource.endsWith(sourceEntry));
+  runInNewContext(contentSource.slice(0, -sourceEntry.length) + `
+    captureActive = true;
+    currentPlayerId = player;
+    currentCaptureId = captureId;
+    CONFIG.EXTENSION_RELAY = true;
+    CONFIG.WS_URL = address;
+    maybeStartEncoding = () => {};
+    connectWebSocket();
+    globalThis.ready = () => audioWatchSupported && videoWatchSupported && nativePlaybackSupported;
+    globalThis.closed = () => webSocket.readyState === WebSocket.CLOSED;
+    globalThis.text = value => webSocket.send(JSON.stringify(value));
+    globalThis.binary = values => webSocket.send(Uint8Array.from(values));
+    globalThis.attachTab = () => {
+      videoElement = tab;
+      lastVideoSrc = tab.currentSrc;
+      controlMediaId = 'test-media';
+      announcedVideoEncoder = {};
+    };
+    globalThis.grant = allow => setNativeGrant({ captureId, mediaId: 'test-media', pageUrl: location.href, allow });
+    globalThis.end = () => { captureActive = false; webSocket.close(); };
+  }`, ctx);
+  return ctx;
+}
+
+async function until(predicate, label, timeout = 3000) {
+  const end = Date.now() + timeout;
+  while (Date.now() < end) {
+    const value = await predicate();
+    if (value) return value;
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  throw Error('timeout: ' + label);
+}
+
+function realSocket(address) {
+  const ws = new WebSocket(address);
+  ws.binaryType = 'arraybuffer';
+  const inbox = [];
+  let closed = false;
+  ws.onmessage = event => inbox.push(event.data);
+  ws.onclose = () => { closed = true; };
+  ws.onerror = () => { closed = true; };
+  return {
+    ws, closed: () => closed,
+    next: () => until(() => inbox.length ? { data: inbox.shift() } : closed ? { closed: true } : null, address),
+  };
+}
+
+async function nativeWatch(endpoint, kind, player) {
+  const untilBoth = async () => {
+    const socket = realSocket(endpoint);
+    const offer = await socket.next();
+    if (!offer.data) throw Error('Native watch rejected by actual Agent');
+    const list = JSON.parse(offer.data);
+    assert.equal(list.type, kind + '-sources-v1');
+    if (list.sources.length !== 2) { socket.ws.close(); return null; }
+    const source = list.sources.find(x => x.playerId === player);
+    assert.ok(source);
+    socket.ws.send(JSON.stringify({ type: kind + '-bind-v1', playerId: player, generation: source.generation }));
+    const bound = JSON.parse((await socket.next()).data);
+    assert.equal(bound.type, kind + '-bound-v1');
+    return socket;
+  };
+  return until(untilBoth, 'two native watch sources');
+}
+
+function pcm(player, sample) {
+  const bytes = Buffer.alloc(32);
+  bytes[0] = 2; bytes[1] = 1;
+  bytes.writeUInt32LE(player, 4);
+  bytes.writeBigUInt64LE(8000000n, 8);
+  bytes.writeUInt32LE(12, 16);
+  bytes.writeUInt32LE(48000, 20);
+  bytes.writeUInt16LE(1, 24);
+  bytes.writeUInt16LE(1, 26);
+  bytes.writeFloatLE(sample, 28);
+  return bytes;
+}
+
+test('extension-owned transport relays independent PCM, video and control through actual loopback Agent', {
+  skip: !process.env.BROWSER_PORT_RELAY_AGENT, timeout: 20000,
+}, async t => {
+  const reserve = createServer();
+  reserve.listen(0, '127.0.0.1');
+  await once(reserve, 'listening');
+  const port = reserve.address().port;
+  await new Promise(resolve => reserve.close(resolve));
+  const address = 'ws://127.0.0.1:' + port;
+  const child = spawn(process.env.BROWSER_PORT_RELAY_AGENT, [], {
+    env: { ...process.env, BROWSER_PORT_AGENT_BIND: '127.0.0.1:' + port,
+      BROWSER_PORT_HEADLESS: '1', BROWSER_PORT_NDI_AVAILABLE: 'false' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let log = '';
+  child.stdout.on('data', data => { log += data; });
+  child.stderr.on('data', data => { log += data; });
+  const exited = once(child, 'exit');
+  t.after(async () => {
+    if (child.exitCode === null) child.kill('SIGTERM');
+    const force = setTimeout(() => child.kill('SIGKILL'), 2000);
+    try { await exited; } finally { clearTimeout(force); }
+  });
+  await until(() => log.includes('BrowserPort listening on ' + address), 'Agent start');
+  const f = fixture({ nativeAddress: address });
+  t.after(() => { for (const socket of f.sockets) socket.close(); });
+  assert.equal((await f.assign(11, 1)).success, true);
+  f.select(12);
+  assert.equal((await f.assign(12, 2)).success, true);
+  const rows = await f.assignments();
+  const a = publisher(f, rows[1], 1, address), b = publisher(f, rows[2], 2, address);
+  t.after(() => { a.end(); b.end(); });
+  await until(() => a.ready() && b.ready(), 'actual Agent hello-ack');
+  for (const [ctx, player] of [[a, 1], [b, 2]]) {
+    ctx.text({ type: 'audio-source-v1', state: 'start', playerId: player, title: 'Synthetic ' + player });
+    ctx.text({ type: 'video-source-v1', state: 'start', playerId: player, title: 'Synthetic ' + player });
+    ctx.attachTab();
+  }
+  // Before an explicit grant, neither source is controllable.
+  let c = realSocket(address + '/video-control-v1');
+  assert.equal(JSON.parse((await c.next()).data).sources.length, 0);
+  c.ws.close();
+  assert.equal(b.grant(true).ok, true);
+  const choice = await until(async () => {
+    const socket = realSocket(address + '/video-control-v1');
+    const list = JSON.parse((await socket.next()).data);
+    if (!list.sources.length) { socket.ws.close(); return null; }
+    assert.deepEqual(list.sources.map(x => x.playerId), [2]);
+    return { socket, source: list.sources[0] };
+  }, 'B-only native grant');
+  choice.socket.ws.send(JSON.stringify({
+    type: 'video-control-v1', playerId: 2, generation: choice.source.generation,
+    token: choice.source.token, action: 'seek', time: 22.5,
+  }));
+  assert.equal(JSON.parse((await choice.socket.next()).data).status, 'accepted');
+  choice.socket.ws.close();
+  assert.equal(b.tab.currentTime, 22.5);
+  assert.equal(a.tab.currentTime, 8);
+  assert.equal(b.grant(false).ok, true);
+  await until(async () => {
+    const socket = realSocket(address + '/video-control-v1');
+    const list = JSON.parse((await socket.next()).data);
+    socket.ws.close();
+    return list.sources.length === 0;
+  }, 'B grant withdrawal');
+
+  const av = await nativeWatch(address + '/video-watch-v1', 'video', 1);
+  const bv = await nativeWatch(address + '/video-watch-v1', 'video', 2);
+  t.after(() => { av.ws.close(); bv.ws.close(); });
+  const videoPacket = (player, byte) => {
+    const p = Buffer.alloc(24); p[0] = 1; p[1] = 1; p[2] = 1;
+    p.writeUInt32LE(player, 4); p.writeUInt32LE(4, 16); p.fill(byte, 20);
+    return p;
+  };
+  const avPacket = videoPacket(1, 0x81), bvPacket = videoPacket(2, 0x55);
+  a.binary(Array.from(avPacket)); b.binary(Array.from(bvPacket));
+  assert.deepEqual(Buffer.from((await av.next()).data), avPacket);
+  assert.deepEqual(Buffer.from((await bv.next()).data), bvPacket);
+
+  const aw = await nativeWatch(address + '/audio-watch-v1', 'audio', 1);
+  const bw = await nativeWatch(address + '/audio-watch-v1', 'audio', 2);
+  t.after(() => { aw.ws.close(); bw.ws.close(); });
+  const aPacket = pcm(1, 0.25), bPacket = pcm(2, -0.5);
+  a.binary(Array.from(aPacket)); b.binary(Array.from(bPacket));
+  assert.deepEqual(Buffer.from((await aw.next()).data), aPacket);
+  assert.deepEqual(Buffer.from((await bw.next()).data), bPacket);
+  assert.equal((await f.request({ type: 'UNASSIGN_PLAYER', playerId: 1 })).success, true);
+  await until(() => a.closed() && aw.closed() && av.closed(), 'A source retirement');
+  assert.equal(b.closed(), false);
+  assert.equal(bw.closed(), false);
+  assert.equal(bv.closed(), false);
+  const later = pcm(2, 0.75);
+  b.binary(Array.from(later));
+  assert.deepEqual(Buffer.from((await bw.next()).data), later);
+  b.binary(Array.from(bvPacket));
+  assert.deepEqual(Buffer.from((await bv.next()).data), bvPacket);
 });

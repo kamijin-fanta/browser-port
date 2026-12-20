@@ -500,6 +500,14 @@
         </div>
 
         <div class="bp-field">
+          <label for="extension-relay">
+            <input id="extension-relay" type="checkbox" aria-describedby="extension-relay-hint" style="width: auto">
+            拡張機能からローカル中継（実験的）
+          </label>
+          <small id="extension-relay-hint">127.0.0.1 / [::1] 限定。失敗時は直接接続に自動で戻りません。</small>
+        </div>
+
+        <div class="bp-field">
           <label for="bitrate">bitrate (bps)</label>
           <div class="bp-field--inline">
             <input id="bitrate" type="number" min="100000" step="100000" required>
