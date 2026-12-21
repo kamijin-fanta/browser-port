@@ -625,6 +625,28 @@ test(clockProbe ? 'real Chrome fixed A/B audio continuity and tab focus'
   const aAfter=await a.$eval('video',v=>v.currentTime);
   const drift=Math.abs(aAfter-aBefore);
   assert.ok(Math.min(drift,90-drift)<6,'A must not follow B seek');
+
+  // Verify the audio discontinuity/restart before revoking or stopping
+  // anything. Otherwise a B audio failure after stopping A is ambiguous.
+  const originalSeekAudio=afterB[1];
+  await until(()=>originalSeekAudio.closed(),'pre-seek B audio watch closed');
+  const postSeek=await until(async()=>{
+    const list=await sourceList(address,'audio');
+    return list.sources.find(x=>x.playerId===2 && x.generation!==originalSeekAudio.source.generation);
+  },'fresh B audio source after seek');
+  assert.equal(postSeek.mediaIdentity,originalSeekAudio.source.mediaIdentity,'B seek retains the media identity');
+  const seekAudio=await watch(address,'audio',2);
+  t.after(()=>seekAudio.ws.close());
+  assert.notEqual(seekAudio.source.generation,originalSeekAudio.source.generation);
+  assert.equal(seekAudio.source.mediaIdentity,originalSeekAudio.source.mediaIdentity);
+  await until(()=>seekAudio.drain().some(raw=>{
+    const pcm=pcmEvidence(raw,2);
+    if(!pcm) return false;
+    const position=Buffer.from(raw).readBigUInt64LE(8);
+    return position>=59_500_000n && position<72_000_000n && pcm.hz>650 && pcm.hz<1150;
+  }),'B audio from the new playhead before A retirement');
+  t.diagnostic('B seek retired its previous PCM watch and delivered the same clip near the new playhead before stopping A.');
+
   // Revocation is explicit. If seek changed the encoder and retired it
   // earlier, the grant is already empty; this still exercises the button.
   popup=await popupFor(browser,extension,b);
