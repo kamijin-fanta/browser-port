@@ -150,6 +150,61 @@ function pcmEvidence(raw, player) {
   const rms=Math.sqrt(energy/n);
   return rms>0.003 && n>=128 ? {rms,hz:crossings*rate/(2*n)} : null;
 }
+// Diagnostic only. Measure sample-clock runs inside one bound generation,
+// not the cadence of JS callbacks or network arrivals. A discontinuity
+// starts a new run and is never counted toward the old one.
+function pcmContinuity(player) {
+  let run=0,longest=0,packets=0,gaps=0,maxGapUs=0,format,expected;
+  return {
+    accept(raw){
+      if (!(raw instanceof ArrayBuffer)) return;
+      const b=Buffer.from(raw);
+      assert.ok(b.length>=28 && b[0]===2 && b[1]===1);
+      assert.equal(b.readUInt32LE(4),player);
+      assert.equal(b.readUInt32LE(16),b.length-20);
+      const time=Number(b.readBigUInt64LE(8));
+      const rate=b.readUInt32LE(20),ch=b.readUInt16LE(24),n=b.readUInt16LE(26);
+      assert.ok(Number.isSafeInteger(time) && rate>0 && ch>0 && n>0);
+      assert.equal(b.length,28+n*ch*4);
+      const signature=rate+':'+ch;
+      if(expected!==undefined){
+        const delta=Math.abs(time-expected);
+        maxGapUs=Math.max(maxGapUs,delta);
+        if(delta>2000 || format!==signature){gaps++;run=0;}
+      }
+      const us=n*1_000_000/rate;
+      expected=time+us;format=signature;run+=us;packets++;
+      longest=Math.max(longest,run);
+    },
+    stats:()=>({packets,gaps,maxGapUs:Math.round(maxGapUs),longestSec:+(longest/1e6).toFixed(3)}),
+  };
+}
+
+async function measureFixedAudio(t,address,label,changeFocus){
+  const taps=await Promise.all([watch(address,'audio',1),watch(address,'audio',2)]);
+  const meters=[pcmContinuity(1),pcmContinuity(2)];
+  const started=performance.now();
+  let nextFocus=0;
+  try {
+    while(performance.now()-started<17000){
+      taps.forEach((tap,i)=>tap.drain().forEach(raw=>meters[i].accept(raw)));
+      if(changeFocus && nextFocus<4 && performance.now()-started>3000*(nextFocus+1)){
+        await changeFocus(nextFocus++);
+      }
+      await wait(70);
+    }
+    taps.forEach((tap,i)=>tap.drain().forEach(raw=>meters[i].accept(raw)));
+    const list=await sourceList(address,'audio');
+    const result=taps.map((tap,i)=>({
+      player:i+1,...meters[i].stats(),closed:tap.closed(),
+      sameGeneration:list.sources.find(x=>x.playerId===i+1)?.generation===tap.source.generation,
+    }));
+    assert.ok(result.every(x=>x.packets>0),label+' must start with actual PCM on both decks');
+    t.diagnostic(label+' 17s, fixed generations: '+JSON.stringify(result));
+    if(changeFocus) assert.equal(nextFocus,4);
+  } finally { taps.forEach(tap=>tap.ws.close()); }
+}
+
 function videoEvidence(raw, player) {
   if (!(raw instanceof ArrayBuffer)) return false;
   const b=Buffer.from(raw);
@@ -542,6 +597,33 @@ test('real Chrome toolbar assignment, live settings, A/B WebCodecs PCM, native c
     until(()=>freshB[1].drain().map(raw=>pcmEvidence(raw,2)).find(Boolean),'continuing B PCM'),
   ]);
   t.diagnostic('B-only explicit native seek accepted; permissions revoked and A retired; B video and PCM continued.');
+
+  // Start an independent ordinary-playback measurement with fresh
+  // documents. Neither phase includes a seek, loop, popup, settings
+  // transition or source change. The only action in phase two is focus.
+  const retirements=[[],[]];
+  for(const [i,page] of [a,b].entries()){
+    page.on('console',m=>{
+      const match=/^\[BrowserPort\] Audio watch retired: ([a-z-]+)$/.exec(m.text());
+      if(match && retirements[i].length<32) retirements[i].push(match[1]);
+    });
+    await page.goto(web+(i===0?'/A':'/B')+'?continuity');
+    await page.click('#start');
+    await page.waitForFunction(()=>{const v=document.querySelector('video');return !v.paused&&v.readyState>=2});
+    popup=await popupFor(browser,extension,page);
+    await assign(popup,i+1);
+    await closePopup(popup);
+  }
+  for(const [label,focus] of [
+    ['Stationary foreground B',null],
+    ['Four A/B tab focus changes',async i=>(i%2===0?a:b).bringToFront()],
+  ]){
+    await until(async()=> (await sourceList(address,'audio')).sources.length===2,label+' A/B audio sources');
+    retirements.forEach(x=>x.length=0);
+    await measureFixedAudio(t,address,label,focus);
+    t.diagnostic(label+' retirements (A/B): '+JSON.stringify(retirements));
+  }
+
 
 
 });
