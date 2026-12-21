@@ -514,6 +514,8 @@ test('real Chrome toolbar assignment, live settings, A/B WebCodecs PCM, native c
   // Isolate this from B's intentional seek below, which can itself retire
   // and republish an audio scope while the playback clock settles.
   const [originalAV,originalBV,originalAW,originalBW]=w;
+  bAudioRetirements.length=0;
+  let navigationAudioRebound=false;
   c=await grantPlayer(browser,extension,a,address,1);
   const oldA=c.list.sources[0]; c.ws.close();
   await a.bringToFront();
@@ -553,8 +555,21 @@ test('real Chrome toolbar assignment, live settings, A/B WebCodecs PCM, native c
     const list=await sourceList(address,kind);
     const sameB=list.sources.find(x=>x.playerId===2);
     t.diagnostic(`B ${kind}: generation ${before.generation} -> ${sameB.generation}, same media identity ${sameB.mediaIdentity===before.mediaIdentity}`);
-    assert.equal(sameB.generation,before.generation,'B '+kind+' generation after A navigation');
     assert.equal(sameB.mediaIdentity,before.mediaIdentity,'B '+kind+' media identity after A navigation');
+    if(kind==='audio' && sameB.generation!==before.generation){
+      // A continuous capture is not promised across a measured clock
+      // fault. Prove explicit retirement and the same B media; never
+      // accept a reconnect, source change, or unknown retirement here.
+      await until(()=>originalBW.closed(),'B invalid-clock watch retired');
+      const clockFaults=['[BrowserPort] Audio watch retired: sample-clock-discontinuity',
+        '[BrowserPort] Audio watch retired: media-clock-anchor'];
+      assert.ok(bAudioRetirements.length && bAudioRetirements.every(reason=>clockFaults.includes(reason)),
+        'B audio generation changed without a clock-only explanation: '+JSON.stringify(bAudioRetirements));
+      navigationAudioRebound=true;
+      t.diagnostic('B audio re-bound after clock retirement, not continuous: '+JSON.stringify(bAudioRetirements));
+    } else {
+      assert.equal(sameB.generation,before.generation,'B '+kind+' generation after A navigation');
+    }
   }
   const afterB=await Promise.all([watch(address,'video',2),watch(address,'audio',2)]);
   t.after(()=>afterB.forEach(x=>x.ws.close()));
@@ -563,7 +578,7 @@ test('real Chrome toolbar assignment, live settings, A/B WebCodecs PCM, native c
     until(()=>afterB[1].drain().map(raw=>pcmEvidence(raw,2)).find(Boolean),'unchanged B audio after A navigation'),
   ]);
   await staleGrantRejected(address,oldA);
-  t.diagnostic('Real A navigation: stale permissions rejected before/after explicit reassignment; B scopes unchanged and both new A/B PCM and keyframes delivered.');
+  t.diagnostic('Real A navigation: stale permissions rejected before/after explicit reassignment; B video unchanged, B audio '+(navigationAudioRebound?'retired and rebound':'unchanged')+'; A/B PCM and keyframes delivered.');
 
   const [av,aw]=newA;
   c=await grantPlayer(browser,extension,b,address,2);
