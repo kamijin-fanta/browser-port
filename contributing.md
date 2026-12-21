@@ -436,6 +436,12 @@ actual page WebSocket handshakes and closure (no permission changes).
 Each stage must yield separate non-silent audio and video for both decks,
 fresh scoped generations, and refusal of the old playback permission.
 No tab reassignment or media restart is required during settings changes.
+The same-element resource scenario changes A's existing HTMLVideoElement
+to the second generated clip without navigation. The assigned document
+may recapture it, but the old audio/video watches and native playback
+permission must retire. The new A media identity must match its own
+audio/video, and the old B watches must deliver fresh PCM and keyframes
+without changing their generations or media identity.
 The document replacement scenario navigates A to a new loopback
 document while B is still playing, then confirms that A does not
 implicitly capture the new document and the old grant cannot pause it.

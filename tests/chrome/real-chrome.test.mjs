@@ -270,7 +270,7 @@ async function staleGrantRejected(address,grant) {
   } finally {c.ws.close();}
 }
 
-test('real Chrome toolbar assignment, live settings, A/B WebCodecs PCM, native controls and document replacement', {
+test('real Chrome toolbar assignment, live settings, A/B WebCodecs PCM, native controls and resource/document replacement', {
   skip: !binary, timeout: 150000,
 }, async t => {
   const dir=await mkdtemp(join(tmpdir(),'browserport-chrome-fixture-'));
@@ -374,6 +374,62 @@ test('real Chrome toolbar assignment, live settings, A/B WebCodecs PCM, native c
   assert.equal(await b.$eval('video',v=>v.paused),false);
   assert.equal(await a.$eval('video',v=>v.paused),false);
   t.diagnostic('Real direct page handshakes and both transport transitions confirmed; all old grants rejected.');
+
+  // Replacing only the resource of the existing HTMLVideoElement is
+  // distinct from a navigation. Capture remains assigned to this document,
+  // but old video/audio watches and control consent must not transfer.
+  const [beforeAV,beforeBV,beforeAW,beforeBW]=w;
+  c=await grantPlayer(browser,extension,a,address,1);
+  const oldResourceGrant=c.list.sources[0]; c.ws.close();
+  await a.bringToFront();
+  await a.$eval('video',(v,src)=>{
+    v.dataset.originalFixture='same-element';
+    v.src=src;
+  },web+'/B.mp4');
+  await a.click('#start');
+  await a.waitForFunction(src=>{
+    const v=document.querySelector('video');
+    return v.dataset.originalFixture==='same-element' && v.currentSrc===src
+      && !v.paused && v.readyState>=2;
+  },{},web+'/B.mp4');
+  await until(()=>beforeAV.closed()&&beforeAW.closed(),'A old resource watches retired');
+  await until(async()=>{
+    const lists=await Promise.all(['video','audio'].map(kind=>sourceList(address,kind)));
+    return lists.every((list,i)=>{
+      const source=list.sources.find(x=>x.playerId===1);
+      return source && source.generation!==[beforeAV,beforeAW][i].source.generation
+        && source.mediaIdentity!==[beforeAV,beforeAW][i].source.mediaIdentity;
+    });
+  },'recaptured A replacement resource',20000);
+  const resourceA=await Promise.all([watch(address,'video',1),watch(address,'audio',1)]);
+  t.after(()=>resourceA.forEach(x=>x.ws.close()));
+  assert.ok(resourceA[0].source.mediaIdentity);
+  assert.equal(resourceA[0].source.mediaIdentity,resourceA[1].source.mediaIdentity);
+  assert.notEqual(resourceA[0].source.mediaIdentity,beforeBV.source.mediaIdentity);
+  const replacementEvidence=await Promise.all([
+    until(()=>resourceA[0].drain().some(raw=>videoEvidence(raw,1)),'A replacement keyframe'),
+    until(()=>resourceA[1].drain().map(raw=>pcmEvidence(raw,1)).find(Boolean),'A replacement PCM'),
+  ]);
+  assert.ok(replacementEvidence[1].hz>650&&replacementEvidence[1].hz<1150,
+    'A now carries the replacement 880Hz resource');
+  await staleGrantRejected(address,oldResourceGrant);
+  assert.equal(await a.$eval('video',v=>v.paused),false,'old resource grant cannot pause replacement');
+  for(const [i,kind] of ['video','audio'].entries()){
+    const before=[beforeBV,beforeBW][i].source;
+    const list=await sourceList(address,kind);
+    const sameB=list.sources.find(x=>x.playerId===2);
+    assert.equal(sameB.generation,before.generation,'B '+kind+' generation after A resource replacement');
+    assert.equal(sameB.mediaIdentity,before.mediaIdentity,'B '+kind+' identity after A resource replacement');
+  }
+  assert.equal(beforeBV.closed(),false);
+  assert.equal(beforeBW.closed(),false);
+  beforeBV.drain(); beforeBW.drain();
+  await Promise.all([
+    until(()=>beforeBV.drain().some(raw=>videoEvidence(raw,2)),'B continuing keyframe'),
+    until(()=>beforeBW.drain().map(raw=>pcmEvidence(raw,2)).find(Boolean),'B continuing PCM'),
+  ]);
+  t.diagnostic('Real same-element A resource replacement: new A video/PCM identity, old native permission rejected, B original watches continued.');
+  w=[resourceA[0],beforeBV,resourceA[1],beforeBW];
 
   // Isolate this from B's intentional seek below, which can itself retire
   // and republish an audio scope while the playback clock settles.
