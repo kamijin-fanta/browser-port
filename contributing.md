@@ -327,3 +327,30 @@ from waiting 24 seconds with the default 120-frame interval. Backpressure,
 a stalled frame source, or an encoder error can delay actual delivery; this
 is not a promise of a new picture while the source is stalled. Seek and
 source replacement still force their own keyframes.
+
+### Scoped audio sample clock
+
+The PCM wire timestamp for a continuous scope is anchored once to the
+media position and then derived from the actual AudioData/AudioProcessing
+sample clock and accepted frame count. Both adjacent and cumulative
+source-clock continuity and the media-time anchor are checked. Missing
+buffers, duplicates, format changes, media jumps and missing source clocks
+retire the scope; legacy forwarding is still separate. Repeated bad
+MediaStreamTrackProcessor clocks (observed as paired duplicate timestamps
+on macOS) trigger the existing WebAudio graph fallback once per capture,
+with a new scope and no old callback forwarded across the switch.
+
+For macOS Chrome for Testing with a newly created **non-signed-in** test
+profile and strictly synthetic local media, Chromium's documented
+`--use-mock-keychain` avoids prompts accessing the real user's keychain.
+Do not use this option with a normal profile, account or sensitive data.
+See https://chromium.googlesource.com/chromium/src/+/main/docs/mac_build_instructions.md .
+
+Native M1 Pro Chrome for Testing 159 rehearsal (local synthetic 15 fps
+A/B, real Agent and yt-deck; no account or real keychain): the corrected
+automatic fallback matched A +2.01 s (target +2.00) and B -2.96 s
+(target -3.00) from independent 15-second windows, while both decoded
+16 pictures and both had same-media audio/video/control correlation.
+B matched -2.98 s through an A pause/play, A matched +2.05 s through
+B seek. This validates the normal direct relay path, not YouTube ads,
+external presentation FPS, or an experimental transport switch.

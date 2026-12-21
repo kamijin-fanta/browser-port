@@ -113,6 +113,7 @@ function scopedFixture(youtube = false) {
     readyState: 1,
     send: message => count.push(typeof message === 'string' ? JSON.parse(message) : {
       type: 'pcm', playerId: new DataView(message).getUint32(4, true),
+      positionUs: Number(new DataView(message).getBigUint64(8, true)),
     }),
   };
   const ctx = {
@@ -140,8 +141,19 @@ function scopedFixture(youtube = false) {
     lastVideoSrc = tab.currentSrc;
     scopedAudioCapturePage = location.href;
     webSocket = socket;
+    let testClockUs = 10_000_000;
+    let graphSwitches = 0;
     globalThis.sound = {
-      packet: (rate = 48000) => sendAudioChunk(new Float32Array(2048), rate, tab.currentTime),
+      trackClockFixture: () => {
+        audioCaptureMode = 'track';
+        audioTrackProcessorRunning = true;
+        startAudioCaptureWebAudio = () => { graphSwitches++; audioCaptureMode = 'webaudio'; };
+      },
+      graphSwitches: () => graphSwitches,
+      packet: (rate = 48000, frames = 2048, clockUs = testClockUs) => {
+        sendAudioChunk(new Float32Array(frames), rate, tab.currentTime, clockUs);
+        testClockUs = Math.round(testClockUs + frames * 1_000_000 / rate);
+      },
       enable: () => audioWatchSupported = true,
       video: () => { videoWatchSupported = true; encoder = {state:'configured'}; announceVideoSource(); },
       replaceRevision: () => {
@@ -211,6 +223,50 @@ test('scoped PCM starts only after negotiation and retires before old-source pac
   f.tick(201);
   f.packet(44100);
   assert.deepEqual(states(f.count).slice(-2), ['pcm', 'pcm'], 'requires recapture, not automatic reuse on the new page');
+});
+
+test('bursty callbacks use actual audio sample clock, not quantized media callback time', () => {
+  const f = scopedFixture(); f.enable();
+  const rate=48000, frames=512;
+  for (let i=0;i<12;i++) {
+    // Two callbacks have virtually the same media currentTime, then jump
+    // by two buffers. Source clock remains sample-exact.
+    f.tab.currentTime=8+Math.floor(i/2)*2*frames/rate+(i%2)*0.00008;
+    f.packet(rate, frames, Math.round(10_000_000+i*frames*1e6/rate));
+  }
+  assert.equal(f.count.filter(m=>m.type==='audio-source-v1'&&m.state==='start').length,1);
+  const times=f.count.filter(m=>m.type==='pcm').map(m=>m.positionUs);
+  assert.deepEqual(times,Array.from({length:12},(_,i)=>Math.round(8_000_000+i*frames*1e6/rate)));
+});
+
+test('missing source buffer, duplicate clock and unreported media jump retire scoped audio', () => {
+  const f=scopedFixture();f.enable();f.packet(48000,512,1_000_000);
+  f.tab.currentTime+=512/48000;f.packet(48000,512,1_021_333);
+  assert.deepEqual(states(f.count).slice(-2),['stop','pcm']);
+  f.tick(201);f.packet(48000,512,2_000_000);f.packet(48000,512,2_000_000);
+  assert.deepEqual(states(f.count).slice(-2),['stop','pcm']);
+  f.tick(201);f.packet(48000,512,3_000_000);f.tab.currentTime+=4;f.packet(48000,512,3_010_667);
+  assert.deepEqual(states(f.count).slice(-2),['stop','pcm']);
+  f.tick(201);f.packet(48000,512,4_000_000);f.packet(48000,512,null);
+  assert.deepEqual(states(f.count).slice(-2),['stop','pcm']);
+});
+
+test('repeated faulty track clocks retire old scope and switch once to WebAudio', () => {
+  const f=scopedFixture();f.enable();f.trackClockFixture();
+  f.packet(48000,512,1_000_000);
+  f.packet(48000,512,1_000_000); // duplicated track timestamp
+  f.tick(20);f.packet(48000,512,1_021_333);
+  f.packet(48000,512,1_021_333);
+  f.tick(20);f.packet(48000,512,1_042_667);
+  const before=f.count.length;
+  f.packet(48000,512,1_042_667);
+  assert.equal(f.graphSwitches(),1);
+  assert.equal(f.count.length,before,'no PCM from the callback that switched graphs');
+  assert.equal(f.count.filter(m=>m.type==='audio-source-v1'&&m.state==='stop').length,1);
+  f.tick(201);f.packet(44100,2048,2_000_000);
+  assert.deepEqual(states(f.count).slice(-3),['start','playback','pcm']);
+  f.tab.currentTime+=2048/44100;f.packet(44100,2048,2_046_440);
+  assert.equal(f.graphSwitches(),1);
 });
 
 test('a transient YouTube ad closes scoped PCM but does not change legacy playback', () => {

@@ -55,6 +55,11 @@ if (!window.__BrowserPort_listener) {
   let videoWatchSupported = false;
   let audioWatchSupported = false;
   let audioScope = null;
+  // A source sample clock is independent of JS callback scheduling.
+  let audioMediaClock = null;
+  let audioClockFaults = 0;
+  let lastAudioClockFaultMs = null;
+  let audioClockFallbackAttempted = false;
   let scopedAudioNotBefore = 0;
   let scopedAudioCapturePage = null;
   let nativePlaybackSupported = false;
@@ -1465,7 +1470,7 @@ if (!window.__BrowserPort_listener) {
       ? videoElement.currentTime
       : 0;
     noteAudioChunk();
-    sendAudioChunk(mono, audioData.sampleRate, currentTime);
+    sendAudioChunk(mono, audioData.sampleRate, currentTime, audioData.timestamp);
   }
 
   function extractMonoFromAudioData(audioData) {
@@ -1579,7 +1584,8 @@ if (!window.__BrowserPort_listener) {
 
     const currentTime = Number.isFinite(videoElement.currentTime) ? videoElement.currentTime : 0;
     noteAudioChunk();
-    sendAudioChunk(mono, input.sampleRate, currentTime);
+    sendAudioChunk(mono, input.sampleRate, currentTime,
+      Number.isFinite(event.playbackTime) ? Math.round(event.playbackTime * 1_000_000) : null);
   }
 
   function scopedAudioMediaIsCurrent(scope) {
@@ -1595,6 +1601,7 @@ if (!window.__BrowserPort_listener) {
   }
 
   function retireAudioSource() {
+    audioMediaClock = null;
     if (audioWatchSupported) scopedAudioNotBefore = performance.now() + SCOPED_AUDIO_SETTLE_MS;
     if (!audioScope) return;
     const old = audioScope;
@@ -1645,7 +1652,77 @@ if (!window.__BrowserPort_listener) {
     reportPlayback(true);
   }
 
-  function sendAudioChunk(samples, sampleRate, currentTimeSec) {
+  function handleAudioClockFault() {
+    retireAudioSource();
+    // A real macOS track processor can expose the same timestamp for each
+    // pair of 512-frame buffers. That is not a reliable sample clock.
+    // Prefer a verified WebAudio graph after repeated faults; never relax
+    // the fixed-capture continuity check or silently join old scopes.
+    if (!audioWatchSupported || audioCaptureMode !== 'track' || audioClockFallbackAttempted
+      || !videoElement || videoElement.paused || videoElement.seeking || videoElement.ended
+      || !capturedVideoIsCurrent(videoElement)) return;
+    const now = performance.now();
+    audioClockFaults = lastAudioClockFaultMs !== null && now - lastAudioClockFaultMs <= 500
+      ? audioClockFaults + 1 : 1;
+    lastAudioClockFaultMs = now;
+    if (audioClockFaults < 3) return;
+    audioClockFallbackAttempted = true;
+    stopAudioTrackProcessor();
+    audioCaptureMode = null;
+    try { startAudioCaptureWebAudio(); }
+    catch (err) { console.warn('[BrowserPort] WebAudio clock fallback failed:', err); }
+    if (audioCaptureMode !== 'webaudio') startAudioTrackProcessor();
+  }
+
+  // Map the source's actual audio clock onto the video timeline once. Raw
+  // video.currentTime can be identical for two callbacks delivered together
+  // (e.g. 512-frame WebAudio buffers on macOS), followed by a double step.
+  // Do not pretend arbitrary buffers are contiguous: check both adjacent
+  // clock intervals and the cumulative sample clock, plus the media anchor.
+  function scopedAudioPosition(sampleRate, frames, mediaSec, sourceClockUs) {
+    if (!Number.isInteger(sampleRate) || sampleRate < 16000 || sampleRate > 96000
+      || !Number.isInteger(frames) || frames < 1 || frames > 8192
+      || !Number.isFinite(mediaSec) || mediaSec < 0 || mediaSec > 604800) {
+      retireAudioSource();
+      return null;
+    }
+    if (!Number.isSafeInteger(sourceClockUs) || sourceClockUs < 0) {
+      handleAudioClockFault();
+      return null;
+    }
+    const observedUs = Math.round(mediaSec * 1_000_000);
+    const c = audioMediaClock;
+    if (!c) {
+      audioMediaClock = { rate: sampleRate, mode: audioCaptureMode, socket: webSocket,
+        capture: currentCaptureId, media: controlMediaId, key: watchMediaKey,
+        mediaUs: observedUs, sourceUs: sourceClockUs, previousUs: sourceClockUs,
+        previousFrames: frames, inputFrames: frames };
+      return observedUs;
+    }
+    const step = c.previousFrames * 1_000_000 / c.rate;
+    const elapsed = c.inputFrames * 1_000_000 / c.rate;
+    const predicted = Math.round(c.mediaUs + elapsed);
+    // Microsecond rounding and resampler jitter are small; never absorb a
+    // missing 512-frame buffer (10.7 ms), duplicate or backwards clock.
+    const tolerance = Math.min(2000, Math.max(20, step * 0.2));
+    if (c.rate !== sampleRate || c.mode !== audioCaptureMode || c.socket !== webSocket
+      || c.capture !== currentCaptureId || c.media !== controlMediaId || c.key !== watchMediaKey
+      || Math.abs(observedUs - predicted) > 200000 || predicted > 604800 * 1_000_000) {
+      retireAudioSource();
+      return null;
+    }
+    if (sourceClockUs <= c.previousUs || Math.abs(sourceClockUs - c.previousUs - step) > tolerance
+      || Math.abs(sourceClockUs - c.sourceUs - elapsed) > 2000) {
+      handleAudioClockFault();
+      return null;
+    }
+    c.previousUs = sourceClockUs;
+    c.previousFrames = frames;
+    c.inputFrames += frames;
+    return predicted;
+  }
+
+  function sendAudioChunk(samples, sampleRate, currentTimeSec, sourceClockUs) {
     if (!webSocket || webSocket.readyState !== WebSocket.OPEN) return;
     if (!currentPlayerId || !samples || samples.length === 0) return;
     if (!Number.isFinite(sampleRate) || sampleRate <= 0) return;
@@ -1662,9 +1739,13 @@ if (!window.__BrowserPort_listener) {
     view.setUint8(3, 0);
     view.setUint32(4, currentPlayerId ?? 0, true);
 
-    const timestampUs = Number.isFinite(currentTimeSec)
+    const previousMode = audioCaptureMode;
+    const scopedPositionUs = scopedAudioPosition(sampleRate, samples.length, currentTimeSec, sourceClockUs);
+    // The callback that triggered a graph switch belongs to the old source.
+    if (audioCaptureMode !== previousMode) return;
+    const timestampUs = scopedPositionUs ?? (Number.isFinite(currentTimeSec)
       ? Math.max(0, Math.round(currentTimeSec * 1_000_000))
-      : 0;
+      : 0);
     view.setBigUint64(8, BigInt(timestampUs), true);
     view.setUint32(16, AUDIO_META_SIZE + payloadBytes, true);
     view.setUint32(CHUNK_HEADER_SIZE, Math.round(sampleRate), true);
@@ -1673,7 +1754,9 @@ if (!window.__BrowserPort_listener) {
 
     const payload = new Float32Array(message, fullHeaderSize, samples.length);
     payload.set(samples);
-    prepareScopedAudio(sampleRate, samples.length, currentTimeSec);
+    // An absent/invalid source clock can still serve the original legacy
+    // relay, but cannot be advertised as a continuous fixed capture.
+    if (scopedPositionUs !== null) prepareScopedAudio(sampleRate, samples.length, scopedPositionUs / 1_000_000);
     webSocket.send(message);
   }
 
@@ -2032,6 +2115,9 @@ if (!window.__BrowserPort_listener) {
     audioSourceStream = null;
     audioCaptureMode = null;
     lastAudioChunkWallMs = null;
+    audioClockFaults = 0;
+    lastAudioClockFaultMs = null;
+    audioClockFallbackAttempted = false;
   }
 
   function stopAudioTrackProcessor() {
