@@ -471,7 +471,11 @@ It reports adjacent sample-clock gaps over 2 ms, longest observed
 runs, and scoped retirement reasons. For sample-clock retirements, it
 also reports the capture path (TrackProcessor or WebAudio) and a fixed
 fault category (duplicate, backward, short or long interval, cumulative
-drift, or invalid source clock). These diagnostics omit media identity,
+drift, or invalid source clock). If Chromium exposes
+[TrackProcessor discarded-frame stats](https://chromium.googlesource.com/chromium/src/third_party/+/e3dcc3150517c2071383b0664f2835094c1efbde),
+the diagnostic adds whether a discard was reported since this watch
+began. This does not identify which frame caused the gap; an unavailable
+counter is not evidence of zero discards. These diagnostics omit media identity,
 PCM, URLs and raw times. The probe does not concatenate distinct
 generations, guarantee a full Rust alignment result, or measure a
 physical audio output.

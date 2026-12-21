@@ -151,6 +151,7 @@ function scopedFixture(youtube = false) {
         audioTrackProcessorRunning = true;
         startAudioCaptureWebAudio = () => { graphSwitches++; audioCaptureMode = 'webaudio'; };
       },
+      trackDiscards: count => { audioTrackProcessor = { discardedFrames: count }; },
       graphSwitches: () => graphSwitches,
       packet: (rate = 48000, frames = 2048, clockUs = testClockUs) => {
         sendAudioChunk(new Float32Array(frames), rate, tab.currentTime, clockUs);
@@ -273,9 +274,28 @@ test('clock retirement logs only the capture path and fault category, once per w
     f.packet(48000, 512, null);
     assert.deepEqual(f.diagnostics, [
       ['[BrowserPort] Audio watch retired:', 'sample-clock-discontinuity'],
-      ['[BrowserPort] Audio clock fault:', mode, cause],
+      ['[BrowserPort] Audio clock fault:', mode, cause, 'unavailable'],
     ], cause);
     assert.deepEqual(states(f.count).filter(s => s === 'start' || s === 'stop'), ['start', 'stop']);
+  }
+});
+
+test('clock retirement reports coarse discarded-frame evidence for this watch only', () => {
+  for (const [before, after, evidence] of [
+    [15, 16, 'discarded'],
+    [16, 16, 'no-discard-reported'],
+    [16, 0, 'unavailable'],
+    [undefined, 1, 'unavailable'],
+  ]) {
+    const f = scopedFixture();
+    f.enable();
+    f.trackClockFixture();
+    f.trackDiscards(before);
+    f.packet(48000, 512, 1_000_000);
+    f.trackDiscards(after);
+    f.packet(48000, 512, 1_021_333);
+    assert.deepEqual(f.diagnostics.at(-1),
+      ['[BrowserPort] Audio clock fault:', 'track', 'long-interval', evidence]);
   }
 });
 

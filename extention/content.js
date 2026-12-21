@@ -1750,6 +1750,14 @@ if (!window.__BrowserPort_listener) {
         && !youtubeControlBlocked(scope.youtubePlayer)));
   }
 
+  // Chromium can expose discarded-frame stats for TrackProcessor. Read
+  // only at watch start and sample-clock retirement, never on the PCM hot path.
+  function readAudioTrackDiscardCount() {
+    if (audioCaptureMode !== 'track') return null;
+    const count = audioTrackProcessor?.discardedFrames;
+    return Number.isSafeInteger(count) && count >= 0 ? count : null;
+  }
+
   function retireAudioSource(reason = 'source-state', clockFault = null) {
     audioMediaClock = null;
     if (audioWatchSupported) scopedAudioNotBefore = performance.now() + SCOPED_AUDIO_SETTLE_MS;
@@ -1763,7 +1771,11 @@ if (!window.__BrowserPort_listener) {
       // Closed categories only, emitted once per retired watch. Do not
       // log clock values, identifiers, metadata, frames or browser state.
       const mode = old.mode === 'track' || old.mode === 'webaudio' ? old.mode : 'unknown';
-      console.debug('[BrowserPort] Audio clock fault:', mode, clockFault);
+      const count = readAudioTrackDiscardCount();
+      const initial = old.initialTrackDiscards;
+      const discardEvidence = count === null || initial === null || count < initial
+        ? 'unavailable' : count > initial ? 'discarded' : 'no-discard-reported';
+      console.debug('[BrowserPort] Audio clock fault:', mode, clockFault, discardEvidence);
     }
     old.observer?.disconnect();
     if (old.socket === webSocket) {
@@ -1794,7 +1806,8 @@ if (!window.__BrowserPort_listener) {
     const scope = { socket: webSocket, video: videoElement, src: lastVideoSrc, stream: lastVideoStream, page: location.href,
       player: currentPlayerId, capture: currentCaptureId, media: controlMediaId,
       mediaKey: watchMediaKey,
-      mode: audioCaptureMode, rate: sampleRate, youtubePlayer };
+      mode: audioCaptureMode, rate: sampleRate, youtubePlayer,
+      initialTrackDiscards: readAudioTrackDiscardCount() };
     audioScope = scope;
     if (youtubePlayer) {
       scope.observer = new MutationObserver(records => {

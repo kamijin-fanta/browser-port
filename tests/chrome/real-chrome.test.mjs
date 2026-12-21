@@ -406,7 +406,7 @@ test(clockProbe ? 'real Chrome fixed A/B audio continuity and tab focus'
       page.on('console',m=>{
         const match=/^\[BrowserPort\] Audio watch retired: ([a-z-]+)$/.exec(m.text());
         if(match && retirements[i].length<32) retirements[i].push(match[1]);
-        const fault=/^\[BrowserPort\] Audio clock fault: (track|webaudio|unknown) (duplicate|backward|long-interval|short-interval|cumulative-drift|invalid-source-clock)$/.exec(m.text());
+        const fault=/^\[BrowserPort\] Audio clock fault: (track|webaudio|unknown) (duplicate|backward|long-interval|short-interval|cumulative-drift|invalid-source-clock) (discarded|no-discard-reported|unavailable)$/.exec(m.text());
         if(fault && clockFaults[i].length<32) clockFaults[i].push(fault.slice(1));
       });
     }
@@ -425,7 +425,7 @@ test(clockProbe ? 'real Chrome fixed A/B audio continuity and tab focus'
       [...retirements,...clockFaults].forEach(x=>x.length=0);
       await measureFixedAudio(t,address,label,focus);
       t.diagnostic(label+' retirements (A/B): '+JSON.stringify(retirements));
-      t.diagnostic(label+' clock fault path/category (A/B): '+JSON.stringify(clockFaults));
+      t.diagnostic(label+' clock fault path/category/discard evidence (A/B): '+JSON.stringify(clockFaults));
     }
     return;
   }
