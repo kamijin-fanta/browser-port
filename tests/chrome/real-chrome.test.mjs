@@ -395,6 +395,33 @@ test('real Chrome toolbar assignment, live settings, A/B WebCodecs PCM, native c
   popup=await popupFor(browser,extension,b);
   await assign(popup,2);
   await closePopup(popup);
+  // Measure the original two playing documents before any settings,
+  // seek, replacement or navigation. The only action in phase two is
+  // activation, and no new browser document is required for the probe.
+  const retirements=[[],[]];
+  for(const [i,page] of [a,b].entries()){
+    page.on('console',m=>{
+      const match=/^\[BrowserPort\] Audio watch retired: ([a-z-]+)$/.exec(m.text());
+      if(match && retirements[i].length<32) retirements[i].push(match[1]);
+    });
+  }
+  const boundedFocus=async i=>{
+    let timeout;
+    try {
+      await Promise.race([(i%2===0?a:b).bringToFront(),
+        new Promise((_,reject)=>{timeout=setTimeout(()=>reject(new Error('Tab activation timed out')),4000);})]);
+    } finally {clearTimeout(timeout);}
+  };
+  for(const [label,focus] of [
+    ['Stationary foreground B',null],
+    ['Four A/B tab focus changes',boundedFocus],
+  ]){
+    await until(async()=> (await sourceList(address,'audio')).sources.length===2,label+' A/B audio sources');
+    retirements.forEach(x=>x.length=0);
+    await measureFixedAudio(t,address,label,focus);
+    t.diagnostic(label+' retirements (A/B): '+JSON.stringify(retirements));
+  }
+
   let w=await dualEvidence(t,address,null,'extension-owned');
   assert.equal(netA.created.size,0,'A has no page relay socket');
   assert.equal(netB.created.size,0,'B has no page relay socket');
@@ -612,33 +639,6 @@ test('real Chrome toolbar assignment, live settings, A/B WebCodecs PCM, native c
     until(()=>freshB[1].drain().map(raw=>pcmEvidence(raw,2)).find(Boolean),'continuing B PCM'),
   ]);
   t.diagnostic('B-only explicit native seek accepted; permissions revoked and A retired; B video and PCM continued.');
-
-  // Start an independent ordinary-playback measurement with fresh
-  // documents. Neither phase includes a seek, loop, popup, settings
-  // transition or source change. The only action in phase two is focus.
-  const retirements=[[],[]];
-  for(const [i,page] of [a,b].entries()){
-    page.on('console',m=>{
-      const match=/^\[BrowserPort\] Audio watch retired: ([a-z-]+)$/.exec(m.text());
-      if(match && retirements[i].length<32) retirements[i].push(match[1]);
-    });
-    await page.goto(web+(i===0?'/A':'/B')+'?continuity');
-    await page.click('#start');
-    await page.waitForFunction(()=>{const v=document.querySelector('video');return !v.paused&&v.readyState>=2});
-    popup=await popupFor(browser,extension,page);
-    await assign(popup,i+1);
-    await closePopup(popup);
-  }
-  for(const [label,focus] of [
-    ['Stationary foreground B',null],
-    ['Four A/B tab focus changes',async i=>(i%2===0?a:b).bringToFront()],
-  ]){
-    await until(async()=> (await sourceList(address,'audio')).sources.length===2,label+' A/B audio sources');
-    retirements.forEach(x=>x.length=0);
-    await measureFixedAudio(t,address,label,focus);
-    t.diagnostic(label+' retirements (A/B): '+JSON.stringify(retirements));
-  }
-
 
 
 });
