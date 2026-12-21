@@ -485,6 +485,8 @@ fresh profiles. Each probe uses a temporary extension copy: one retains
 the normal TrackProcessor-first policy; the other skips TrackProcessor
 for audio only and uses the existing WebAudio graph. The production
 extension and manifest are never changed. Both arms verify actual
-non-silent PCM from the two independently assigned fixtures and log the
-capture paths observed. Treat continuity as diagnostic, not a pass
+non-silent PCM from the two independently assigned fixtures when a
+watch is established and log the capture paths observed. For the
+experimental WebAudio arm only, no A/B audio watch within 12 seconds
+is recorded separately with graph state and callback evidence. Treat continuity as diagnostic, not a pass
 threshold or a reason to concatenate two scopes.

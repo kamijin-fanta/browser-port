@@ -35,6 +35,17 @@ async function stageProbeExtension(dir) {
   if(audioProbePath==='webaudio'){
     const choose="if (audioTrack && 'MediaStreamTrackProcessor' in window) {";
     replaceOnce(choose,"if (audioTrack && 'MediaStreamTrackProcessor' in window && false) {");
+    replaceOnce('audioProcessorNode.onaudioprocess = onAudioProcess;', `
+      ctx.addEventListener('statechange', () => console.debug('[BrowserPort fixture] Audio graph: '+ctx.state));
+      console.debug('[BrowserPort fixture] Audio graph: '+ctx.state);
+      let sawCallback = false;
+      audioProcessorNode.onaudioprocess = event => {
+        if(!sawCallback){
+          sawCallback = true;
+          console.debug('[BrowserPort fixture] Audio graph: callback');
+        }
+        onAudioProcess(event);
+      };`);
   }
   await writeFile(path,code);
   return staged;
@@ -215,7 +226,17 @@ function pcmContinuity(player) {
 }
 
 async function measureFixedAudio(t,address,label,changeFocus){
-  const taps=await Promise.all([watch(address,'audio',1),watch(address,'audio',2)]);
+  const taps=[];
+  try {
+    for(const player of [1,2]){
+      const tap=await until(()=>watch(address,'audio',player,{allowRebind:true}),
+        label+' initial PCM bind for deck '+player);
+      taps.push(tap);
+    }
+  } catch(err) {
+    taps.forEach(tap=>tap.ws.close());
+    throw err;
+  }
   const meters=[pcmContinuity(1),pcmContinuity(2)];
   const toneSeen=[false,false];
   const drain=()=>taps.forEach((tap,i)=>tap.drain().forEach(raw=>{
@@ -413,12 +434,14 @@ test(clockProbe ? 'real Chrome fixed A/B audio continuity and tab focus'
   assert.ok(extension.id);
   const [initial]=await browser.pages();
   const a=initial || await browser.newPage();
-  const audioPaths=[[],[]];
+  const audioPaths=[[],[]], audioGraph=[[],[]];
   function observeAudioPath(page,i){
     if(!clockProbe) return;
     page.on('console',m=>{
       const match=/^\[BrowserPort fixture\] Audio path: (track|webaudio)$/.exec(m.text());
       if(match && audioPaths[i].length<32) audioPaths[i].push(match[1]);
+      const graph=/^\[BrowserPort fixture\] Audio graph: (running|suspended|closed|interrupted|callback)$/.exec(m.text());
+      if(graph && audioGraph[i].length<16) audioGraph[i].push(graph[1]);
     });
   }
   observeAudioPath(a,0);
@@ -472,6 +495,22 @@ test(clockProbe ? 'real Chrome fixed A/B audio continuity and tab focus'
       ['Stationary foreground B',null],
       ['Four A/B tab focus changes',boundedFocus],
     ]){
+      if(audioProbePath==='webaudio' && focus===null){
+        // Startup is itself an experimental outcome. Keep the default
+        // transport acceptance strict and record a bounded no-start result.
+        const deadline=Date.now()+12_000;
+        let players=[];
+        do {
+          players=(await sourceList(address,'audio')).sources.map(source=>source.playerId);
+          if(players.includes(1)&&players.includes(2)) break;
+          await wait(50);
+        } while(Date.now()<deadline);
+        if(!(players.includes(1)&&players.includes(2))){
+          assert.ok(audioPaths.every(p=>p[0]==='webaudio'),'both trial graphs must be constructed');
+          t.diagnostic('WebAudio A/B startup unavailable: '+JSON.stringify({players,paths:audioPaths,graph:audioGraph,clockFaults}));
+          return;
+        }
+      }
       await until(async()=> (await sourceList(address,'audio')).sources.length===2,label+' A/B audio sources');
       [...retirements,...clockFaults].forEach(x=>x.length=0);
       await measureFixedAudio(t,address,label,focus);
