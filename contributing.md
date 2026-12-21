@@ -468,6 +468,10 @@ separate from the control/navigation test so the extra observation
 time cannot change its media positions. This mode records two bounded
 17-second fixed PCM scopes, stationary and with four tab activations.
 It reports adjacent sample-clock gaps over 2 ms, longest observed
-runs, and scoped retirement reasons; it does not concatenate distinct
+runs, and scoped retirement reasons. For sample-clock retirements, it
+also reports the capture path (TrackProcessor or WebAudio) and a fixed
+fault category (duplicate, backward, short or long interval, cumulative
+drift, or invalid source clock). These diagnostics omit media identity,
+PCM, URLs and raw times. The probe does not concatenate distinct
 generations, guarantee a full Rust alignment result, or measure a
 physical audio output.

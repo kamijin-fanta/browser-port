@@ -1750,7 +1750,7 @@ if (!window.__BrowserPort_listener) {
         && !youtubeControlBlocked(scope.youtubePlayer)));
   }
 
-  function retireAudioSource(reason = 'source-state') {
+  function retireAudioSource(reason = 'source-state', clockFault = null) {
     audioMediaClock = null;
     if (audioWatchSupported) scopedAudioNotBefore = performance.now() + SCOPED_AUDIO_SETTLE_MS;
     if (!audioScope) return;
@@ -1759,6 +1759,12 @@ if (!window.__BrowserPort_listener) {
     // A fixed-audio discontinuity is deliberately not concealed. Record
     // only the category: no URL, title, token, sample or timeline data.
     console.debug('[BrowserPort] Audio watch retired:', reason);
+    if (clockFault !== null) {
+      // Closed categories only, emitted once per retired watch. Do not
+      // log clock values, identifiers, metadata, frames or browser state.
+      const mode = old.mode === 'track' || old.mode === 'webaudio' ? old.mode : 'unknown';
+      console.debug('[BrowserPort] Audio clock fault:', mode, clockFault);
+    }
     old.observer?.disconnect();
     if (old.socket === webSocket) {
       sendJsonMessage({ type: 'audio-source-v1', state: 'stop', playerId: old.player });
@@ -1805,8 +1811,8 @@ if (!window.__BrowserPort_listener) {
     reportPlayback(true);
   }
 
-  function handleAudioClockFault() {
-    retireAudioSource('sample-clock-discontinuity');
+  function handleAudioClockFault(cause) {
+    retireAudioSource('sample-clock-discontinuity', cause);
     // A real macOS track processor can expose the same timestamp for each
     // pair of 512-frame buffers. That is not a reliable sample clock.
     // Prefer a verified WebAudio graph after repeated faults; never relax
@@ -1840,7 +1846,7 @@ if (!window.__BrowserPort_listener) {
       return null;
     }
     if (!Number.isSafeInteger(sourceClockUs) || sourceClockUs < 0) {
-      handleAudioClockFault();
+      handleAudioClockFault('invalid-source-clock');
       return null;
     }
     const observedUs = Math.round(mediaSec * 1_000_000);
@@ -1864,9 +1870,16 @@ if (!window.__BrowserPort_listener) {
       retireAudioSource('media-clock-anchor');
       return null;
     }
-    if (sourceClockUs <= c.previousUs || Math.abs(sourceClockUs - c.previousUs - step) > tolerance
-      || Math.abs(sourceClockUs - c.sourceUs - elapsed) > 2000) {
-      handleAudioClockFault();
+    const interval = sourceClockUs - c.previousUs;
+    const intervalError = interval - step;
+    const cause = interval === 0 ? 'duplicate'
+      : interval < 0 ? 'backward'
+      : intervalError > tolerance ? 'long-interval'
+      : intervalError < -tolerance ? 'short-interval'
+      : Math.abs(sourceClockUs - c.sourceUs - elapsed) > 2000 ? 'cumulative-drift'
+      : null;
+    if (cause !== null) {
+      handleAudioClockFault(cause);
       return null;
     }
     c.previousUs = sourceClockUs;

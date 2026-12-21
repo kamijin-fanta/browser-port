@@ -106,6 +106,7 @@ function scopedFixture(youtube = false) {
   const tab = { currentSrc: 'blob:media', currentTime: 8, duration: 120, paused: false,
     seeking: false, playbackRate: 1, closest: () => player };
   const count = [];
+  const diagnostics = [];
   const observers = [];
   const handlers = new Map();
   const location = { href: youtube ? 'https://www.youtube.com/watch?v=fixture' : 'http://127.0.0.1/test' };
@@ -117,6 +118,7 @@ function scopedFixture(youtube = false) {
     }),
   };
   const ctx = {
+    console: { debug: (...fields) => diagnostics.push(fields) },
     window: { addEventListener() {} },
     document: { body: {}, title: 'same', querySelector: () => tab, addEventListener: (key, fn) => handlers.set(key, fn) },
     MutationObserver: class {
@@ -166,7 +168,7 @@ function scopedFixture(youtube = false) {
       remoteLocation: url => location.href = url,
     };
   }`, ctx);
-  return { ...ctx.sound, count, tab, observers, handlers,
+  return { ...ctx.sound, count, diagnostics, tab, observers, handlers,
     tick: ms => { now += ms; }, classes: value => { classes = value; } };
 }
 
@@ -249,6 +251,32 @@ test('missing source buffer, duplicate clock and unreported media jump retire sc
   assert.deepEqual(states(f.count).slice(-2),['stop','pcm']);
   f.tick(201);f.packet(48000,512,4_000_000);f.packet(48000,512,null);
   assert.deepEqual(states(f.count).slice(-2),['stop','pcm']);
+});
+
+test('clock retirement logs only the capture path and fault category, once per watch', () => {
+  const cases = [
+    ['track', 'duplicate', [1_000_000]],
+    ['webaudio', 'backward', [999_999]],
+    ['webaudio', 'long-interval', [1_021_333]],
+    ['webaudio', 'short-interval', [1_008_000]],
+    // Adjacent deviations under 2ms each can still fail the cumulative check.
+    ['track', 'cumulative-drift', [1_011_767, 1_023_534]],
+    ['track', 'invalid-source-clock', [null]],
+  ];
+  for (const [mode, cause, times] of cases) {
+    const f = scopedFixture();
+    f.enable();
+    if (mode === 'track') f.trackClockFixture();
+    f.packet(48000, 512, 1_000_000);
+    for (const time of times) f.packet(48000, 512, time);
+    // This has no active scoped watch left to retire.
+    f.packet(48000, 512, null);
+    assert.deepEqual(f.diagnostics, [
+      ['[BrowserPort] Audio watch retired:', 'sample-clock-discontinuity'],
+      ['[BrowserPort] Audio clock fault:', mode, cause],
+    ], cause);
+    assert.deepEqual(states(f.count).filter(s => s === 'start' || s === 'stop'), ['start', 'stop']);
+  }
 });
 
 test('repeated faulty track clocks retire old scope and switch once to WebAudio', () => {

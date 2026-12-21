@@ -401,11 +401,13 @@ test(clockProbe ? 'real Chrome fixed A/B audio continuity and tab focus'
     // Measure the original two playing documents before any settings,
     // seek, replacement or navigation. The only action in phase two is
     // activation, and no new browser document is required for the probe.
-    const retirements=[[],[]];
+    const retirements=[[],[]], clockFaults=[[],[]];
     for(const [i,page] of [a,b].entries()){
       page.on('console',m=>{
         const match=/^\[BrowserPort\] Audio watch retired: ([a-z-]+)$/.exec(m.text());
         if(match && retirements[i].length<32) retirements[i].push(match[1]);
+        const fault=/^\[BrowserPort\] Audio clock fault: (track|webaudio|unknown) (duplicate|backward|long-interval|short-interval|cumulative-drift|invalid-source-clock)$/.exec(m.text());
+        if(fault && clockFaults[i].length<32) clockFaults[i].push(fault.slice(1));
       });
     }
     const boundedFocus=async i=>{
@@ -420,9 +422,10 @@ test(clockProbe ? 'real Chrome fixed A/B audio continuity and tab focus'
       ['Four A/B tab focus changes',boundedFocus],
     ]){
       await until(async()=> (await sourceList(address,'audio')).sources.length===2,label+' A/B audio sources');
-      retirements.forEach(x=>x.length=0);
+      [...retirements,...clockFaults].forEach(x=>x.length=0);
       await measureFixedAudio(t,address,label,focus);
       t.diagnostic(label+' retirements (A/B): '+JSON.stringify(retirements));
+      t.diagnostic(label+' clock fault path/category (A/B): '+JSON.stringify(clockFaults));
     }
     return;
   }
