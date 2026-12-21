@@ -501,3 +501,10 @@ stationary watch retirement after 7.765 seconds, despite later full
 windows. See [the comparison run](https://github.com/kamijin-fanta/browser-port/actions/runs/50912401464).
 The comparison did not test YouTube, macOS or physical audio, and does
 not justify changing the default capture path.
+
+If the audio TrackProcessor reader ends unexpectedly, the extension
+retires its PCM watch before a single fresh reader attempt on the same
+live assigned track. A replacement, navigation or withdrawn capture
+must not trigger this retry. The old watch never receives replacement
+PCM. Tests exercise EOF and read errors with a synthetic reader; this
+is not a fix for a clock gap while the reader is still delivering data.

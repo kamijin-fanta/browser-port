@@ -10,6 +10,10 @@ assert.ok(source.endsWith(entry + '\n'));
 function fixture() {
   const readers = [];
   const packets = [];
+  const messages = [];
+  let now = 1000;
+  const location = { href: "http://127.0.0.1/fixture" };
+  const tab = { currentSrc: "fixture.mp4", duration: 120, paused: false, playbackRate: 1, currentTime: 3, captureStream() {} };
   const audioNode = { connect() {}, disconnect() {} };
   class AudioContext {
     state = 'running';
@@ -19,11 +23,13 @@ function fixture() {
   }
   class MediaStreamTrackProcessor {
     constructor() {
-      let deliver;
+      let deliver, fail;
       const reader = {
-        read: () => new Promise(resolve => { deliver = resolve; }),
+        read: () => new Promise((resolve, reject) => { deliver = resolve; fail = reject; }),
         cancel: () => Promise.resolve(),
-        releaseLock() {},
+        releaseLock() { this.released = true; },
+        end: () => deliver({ done: true }),
+        error: () => fail(new Error("test reader failure")),
         deliver: value => deliver({ done: false, value }),
       };
       readers.push(reader);
@@ -31,33 +37,47 @@ function fixture() {
     }
   }
   const ctx = {
-    console,
+    console: { ...console, error() {} },
     window: { AudioContext, MediaStreamTrackProcessor, addEventListener() {} },
-    document: { body: {}, addEventListener() {} },
+    document: { body: {}, addEventListener() {}, querySelector: () => tab },
+    location, tab,
     MutationObserver: class { observe() {} },
     chrome: { runtime: { onMessage: { addListener() {} } } },
     MediaStreamTrackProcessor,
     WebSocket: { OPEN: 1 },
-    performance: { now: () => 1 },
+    performance: { now: () => now },
     setTimeout: () => 1,
     clearTimeout() {},
-    socket: { readyState: 1, send: packet => packets.push(new DataView(packet).getUint16(26, true)) },
+    socket: { readyState: 1, send: packet => {
+      if(typeof packet === 'string') { const value = JSON.parse(packet); if(value.type==='audio-source-v1') messages.push(value.state); }
+      else { packets.push(new DataView(packet).getUint16(26, true)); messages.push('pcm'); }
+    } },
   };
   const inject = `
-  videoElement = { paused: false, playbackRate: 1, currentTime: 3, captureStream() {} };
-  mediaStream = { getAudioTracks: () => [{}] };
+  videoElement = tab;
+  mediaStream = { getAudioTracks: () => audioTrack ? [audioTrack] : [{}] };
+  lastVideoSrc = tab.currentSrc;
+  lastVideoStream = tab.srcObject;
+  scopedAudioCapturePage = location.href;
+  currentCaptureId = 'capture-id';
+  controlMediaId = 'media-id';
+  captureActive = true;
   webSocket = socket;
   currentPlayerId = 1;
   globalThis.audio = {
     available: () => { audioTrack = { readyState: 'live' }; },
     start: startAudioCapture,
+    enableScoped: () => audioWatchSupported = true,
+    endTrack: () => { audioTrack.readyState = 'ended'; },
+    withdraw: () => { captureActive = false; },
+    changedTrack: () => { audioTrack = {readyState:'live'}; },
     stop: stopAudioCapture,
     activeNode: () => audioProcessorNode,
     callback: onAudioProcess,
   };
 }`;
   runInNewContext(source.slice(0, -entry.length - 1) + inject, ctx);
-  return { ...ctx.audio, packets, readers };
+  return { ...ctx.audio, packets, readers, messages, tab, location, tick: ms => {now += ms;} };
 }
 
 test('a late track cannot start alongside the active Web Audio graph', () => {
@@ -97,6 +117,51 @@ test('a replaced track closes its late audio without sending it', async () => {
   await new Promise(setImmediate);
   assert.deepEqual(accepted, ['old closed', 'new closed']);
   assert.deepEqual(f.packets, [2]);
+});
+
+const liveAudioFrame = (timestamp) => ({
+  numberOfFrames: 512, numberOfChannels: 1, sampleRate: 48000, timestamp,
+  copyTo: dest => dest.fill(0.25), close() {},
+});
+
+test('reader EOF or error retires scoped PCM before one same-track restart', async () => {
+  for(const terminal of ['end','error']) {
+    const f=fixture(); f.enableScoped(); f.available(); f.start(); f.tick(201);
+    f.readers[0].deliver(liveAudioFrame(1_000_000));
+    await new Promise(setImmediate);
+    assert.deepEqual(f.messages,['start','pcm']);
+    f.readers[0][terminal]();
+    await new Promise(setImmediate);
+    assert.equal(f.readers.length,2);
+    assert.equal(f.readers[0].released,true);
+    assert.deepEqual(f.messages,['start','pcm','stop']);
+    f.tick(201);
+    f.readers[1].deliver(liveAudioFrame(2_000_000));
+    await new Promise(setImmediate);
+    assert.deepEqual(f.messages,['start','pcm','stop','start','pcm']);
+    f.readers[1].end();
+    await new Promise(setImmediate);
+    f.start();
+    assert.equal(f.readers.length,2,'never loop or silently start another graph');
+    assert.equal(f.activeNode(),null);
+    assert.deepEqual(f.messages,['start','pcm','stop','start','pcm','stop']);
+    f.stop(); f.available(); f.start();
+    assert.equal(f.readers.length,3,'a new explicit capture resets the bounded retry');
+  }
+});
+
+test('reader EOF cannot recapture a revoked, ended, changed or navigated source', async () => {
+  for(const invalidate of [f=>f.withdraw(), f=>f.endTrack(), f=>f.changedTrack(),
+    f=>{f.tab.currentSrc='replacement.mp4';}, f=>{f.location.href+='/new';}]) {
+    const f=fixture(); f.enableScoped(); f.available(); f.start(); f.tick(201);
+    f.readers[0].deliver(liveAudioFrame(1_000_000));
+    await new Promise(setImmediate);
+    invalidate(f);
+    f.readers[0].end();
+    await new Promise(setImmediate);
+    assert.equal(f.readers.length,1);
+    assert.deepEqual(f.messages,['start','pcm','stop']);
+  }
 });
 
 function scopedFixture(youtube = false) {

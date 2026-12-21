@@ -108,6 +108,7 @@ if (!window.__BrowserPort_listener) {
   let audioTrackProcessor = null;
   let audioTrackReader = null;
   let audioTrackProcessorRunning = false;
+  let audioReaderRestartUsed = false;
   let audioCaptureMode = null;
   let audioFallbackTimer = null;
   let lastAudioChunkWallMs = null;
@@ -1507,7 +1508,7 @@ if (!window.__BrowserPort_listener) {
   function startAudioCapture() {
     // Setup is called on both media discovery and WebSocket readiness.
     // A late track must not run alongside an already active Web Audio graph.
-    if (!videoElement || audioCaptureMode === 'webaudio' || audioTrackProcessorRunning) return;
+    if (!videoElement || audioCaptureMode === 'webaudio' || audioTrackProcessorRunning || audioReaderRestartUsed) return;
     if (audioTrack && 'MediaStreamTrackProcessor' in window) {
       if (startAudioTrackProcessor()) {
         scheduleAudioFallbackCheck();
@@ -1571,7 +1572,10 @@ if (!window.__BrowserPort_listener) {
       audioTrackReader = audioTrackProcessor.readable.getReader();
       audioTrackProcessorRunning = true;
       audioCaptureMode = 'track';
-      processAudioFrames(audioTrackReader).catch((err) => {
+      const identity = { video: videoElement, track: audioTrack, stream: mediaStream,
+        player: currentPlayerId, capture: currentCaptureId, page: location.href,
+        src: lastVideoSrc, sourceObject: lastVideoStream };
+      processAudioFrames(audioTrackReader, identity).catch((err) => {
         console.error('[BrowserPort] Audio track processor error:', err);
       });
       return true;
@@ -1582,7 +1586,7 @@ if (!window.__BrowserPort_listener) {
     }
   }
 
-  async function processAudioFrames(reader) {
+  async function processAudioFrames(reader, identity) {
     const active = () => audioTrackProcessorRunning && audioCaptureMode === 'track'
       && audioTrackReader === reader;
     try {
@@ -1599,8 +1603,26 @@ if (!window.__BrowserPort_listener) {
     } catch (err) {
       if (active()) console.error('[BrowserPort] Audio track read failed:', err);
     } finally {
-      if (active()) retireAudioSource();
+      if (active()) finishAudioTrackReader(identity);
     }
+  }
+
+  function finishAudioTrackReader(identity) {
+    // End the broken watch before exposing any replacement PCM. A
+    // canceled/stale reader never reaches here. Retry once for the same
+    // already-consented live track, without recapturing the page or video.
+    stopAudioTrackProcessor('track-reader-ended');
+    audioCaptureMode = null;
+    if (audioReaderRestartUsed || !captureActive || !currentCaptureId
+      || currentCaptureId !== identity.capture || currentPlayerId !== identity.player
+      || scopedAudioCapturePage !== identity.page || location.href !== identity.page
+      || lastVideoSrc !== identity.src || lastVideoStream !== identity.sourceObject
+      || audioTrack !== identity.track || audioTrack.readyState !== 'live'
+      || !mediaStream || mediaStream !== identity.stream
+      || mediaStream.getAudioTracks()[0] !== audioTrack
+      || !capturedVideoIsCurrent(identity.video) || identity.video.ended) return;
+    audioReaderRestartUsed = true;
+    startAudioTrackProcessor();
   }
 
   function handleAudioData(audioData) {
@@ -2303,10 +2325,11 @@ if (!window.__BrowserPort_listener) {
     audioClockFaults = 0;
     lastAudioClockFaultMs = null;
     audioClockFallbackAttempted = false;
+    audioReaderRestartUsed = false;
   }
 
-  function stopAudioTrackProcessor() {
-    retireAudioSource();
+  function stopAudioTrackProcessor(reason = 'source-state') {
+    retireAudioSource(reason);
     audioTrackProcessorRunning = false;
     if (audioTrackReader) {
       audioTrackReader.cancel().catch(() => { });
