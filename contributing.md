@@ -508,3 +508,9 @@ live assigned track. A replacement, navigation or withdrawn capture
 must not trigger this retry. The old watch never receives replacement
 PCM. Tests exercise EOF and read errors with a synthetic reader; this
 is not a fix for a clock gap while the reader is still delivering data.
+
+The separate real-Chrome reader test uses a copied extension and an
+explicit test-only action to cancel a real A reader, leaving the track
+live. It requires a fresh A PCM generation with the same media identity
+and tone, and verifies that both old video watches and the original B
+audio watch continue. The cancellation hook does not ship.

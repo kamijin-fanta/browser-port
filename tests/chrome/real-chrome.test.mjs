@@ -16,6 +16,8 @@ const root = fileURLToPath(new URL('../../', import.meta.url));
 const extensionDir = join(root, 'extention');
 const binary = process.env.BROWSER_PORT_REAL_CHROME_AGENT;
 const clockProbe = process.env.BROWSER_PORT_CHROME_CLOCK_PROBE === '1';
+const readerProbe = process.env.BROWSER_PORT_CHROME_READER_PROBE === '1';
+assert.ok(!(clockProbe&&readerProbe),'test arms use independent profiles');
 const audioProbePath = process.env.BROWSER_PORT_CHROME_PROBE_AUDIO_PATH || 'default';
 assert.ok(['default','webaudio'].includes(audioProbePath));
 assert.ok(clockProbe || audioProbePath==='default','alternate capture path is fixture-only');
@@ -46,6 +48,20 @@ async function stageProbeExtension(dir) {
         }
         onAudioProcess(event);
       };`);
+  }
+  if(readerProbe){
+    // Mutate only the copied fixture extension, never the real package.
+    // Cancel a real reader while retaining its live source track.
+    const entry='  consumePendingSearchRequest();\n}';
+    assert.ok(code.endsWith(entry+'\n'));
+    code=code.slice(0,-entry.length-1)+`
+      document.addEventListener('browserport-fixture-end-reader', () => {
+        if(audioCaptureMode==='track' && audioTrack?.readyState==='live' && audioTrackReader){
+          console.debug('[BrowserPort fixture] Canceling live PCM reader');
+          void audioTrackReader.cancel();
+        }
+      }, {once:true});
+    `+entry+'\n';
   }
   await writeFile(path,code);
   return staged;
@@ -388,7 +404,8 @@ async function staleGrantRejected(address,grant) {
   } finally {c.ws.close();}
 }
 
-test(clockProbe ? 'real Chrome fixed A/B audio continuity and tab focus'
+test(readerProbe ? 'real Chrome audio reader replacement keeps the other deck live'
+  : clockProbe ? 'real Chrome fixed A/B audio continuity and tab focus'
   : 'real Chrome toolbar assignment, live settings, A/B WebCodecs PCM, native controls and resource/document replacement', {
   skip: !binary, timeout: 150000,
 }, async t => {
@@ -430,7 +447,7 @@ test(clockProbe ? 'real Chrome fixed A/B audio continuity and tab focus'
   });
 
   t.diagnostic(await browser.version());
-  const extension=await browser.installExtension(clockProbe ? await stageProbeExtension(dir) : extensionDir);
+  const extension=await browser.installExtension(clockProbe||readerProbe ? await stageProbeExtension(dir) : extensionDir);
   assert.ok(extension.id);
   const [initial]=await browser.pages();
   const a=initial || await browser.newPage();
@@ -471,6 +488,40 @@ test(clockProbe ? 'real Chrome fixed A/B audio continuity and tab focus'
   popup=await popupFor(browser,extension,b);
   await assign(popup,2);
   await closePopup(popup);
+  if(readerProbe){
+    const before=await dualEvidence(t,address,null,'before reader cancellation');
+    const [av,bv,aw,bw]=before;
+    let requested=false, retired=false;
+    a.on('console',m=>{
+      if(m.text()==='[BrowserPort fixture] Canceling live PCM reader') requested=true;
+      if(m.text()==='[BrowserPort] Audio watch retired: track-reader-ended') retired=true;
+    });
+    await a.evaluate(()=>document.dispatchEvent(new Event('browserport-fixture-end-reader')));
+    await until(()=>requested&&retired&&aw.closed(),'A reader ended and its previous watch closed');
+    await until(async()=>{
+      const list=await sourceList(address,'audio');
+      return list.sources.some(x=>x.playerId===1 && x.generation!==aw.source.generation);
+    },'replacement A PCM generation');
+    const again=await watch(address,'audio',1);
+    t.after(()=>again.ws.close());
+    assert.notEqual(again.source.generation,aw.source.generation);
+    assert.equal(again.source.mediaIdentity,aw.source.mediaIdentity);
+    const newPcm=await until(()=>again.drain().map(raw=>pcmEvidence(raw,1)).find(Boolean),'replacement A PCM');
+    assert.ok(newPcm.hz>200&&newPcm.hz<650,'same A tone after restart');
+    for(const [tap,player] of [[av,1],[bv,2]]){
+      assert.equal(tap.closed(),false,'video watch survives for deck '+player);
+      tap.drain();
+      await until(()=>tap.drain().some(raw=>videoEvidence(raw,player)),'continuing video for deck '+player);
+    }
+    // B audio is independently clock-checked, so retain its strict scope
+    // for this trial rather than accepting another B watch.
+    assert.equal(bw.closed(),false,'B original PCM scope remains');
+    bw.drain();
+    const bPcm=await until(()=>bw.drain().map(raw=>pcmEvidence(raw,2)).find(Boolean),'continuing original B PCM');
+    assert.ok(bPcm.hz>650&&bPcm.hz<1150);
+    t.diagnostic('Real reader cancellation: A fresh PCM watch on the same media, A/B original video and B original PCM continued.');
+    return;
+  }
   if(clockProbe){
     // Measure the original two playing documents before any settings,
     // seek, replacement or navigation. The only action in phase two is

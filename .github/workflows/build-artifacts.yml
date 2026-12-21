@@ -76,6 +76,7 @@ jobs:
         run: |
           status=0
           xvfb-run -a npm test || status=$?
+          BROWSER_PORT_CHROME_READER_PROBE=1 xvfb-run -a npm test || status=$?
           # Alternate paths and order across pairs on the same runner.
           set -o pipefail
           baseline_completed=0
