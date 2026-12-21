@@ -1750,12 +1750,15 @@ if (!window.__BrowserPort_listener) {
         && !youtubeControlBlocked(scope.youtubePlayer)));
   }
 
-  function retireAudioSource() {
+  function retireAudioSource(reason = 'source-state') {
     audioMediaClock = null;
     if (audioWatchSupported) scopedAudioNotBefore = performance.now() + SCOPED_AUDIO_SETTLE_MS;
     if (!audioScope) return;
     const old = audioScope;
     audioScope = null;
+    // A fixed-audio discontinuity is deliberately not concealed. Record
+    // only the category: no URL, title, token, sample or timeline data.
+    console.debug('[BrowserPort] Audio watch retired:', reason);
     old.observer?.disconnect();
     if (old.socket === webSocket) {
       sendJsonMessage({ type: 'audio-source-v1', state: 'stop', playerId: old.player });
@@ -1778,7 +1781,7 @@ if (!window.__BrowserPort_listener) {
       && frames <= 8192 && Number.isFinite(position) && position >= 0 && position <= 604800;
     if (!eligible || (audioScope && (!scopedAudioMediaIsCurrent(audioScope) || audioScope.rate !== sampleRate))) {
       // Stop precedes any unscoped legacy packet; no old native watcher can receive it.
-      retireAudioSource();
+      retireAudioSource('source-not-eligible');
       return;
     }
     if (audioScope || performance.now() < scopedAudioNotBefore) return;
@@ -1803,7 +1806,7 @@ if (!window.__BrowserPort_listener) {
   }
 
   function handleAudioClockFault() {
-    retireAudioSource();
+    retireAudioSource('sample-clock-discontinuity');
     // A real macOS track processor can expose the same timestamp for each
     // pair of 512-frame buffers. That is not a reliable sample clock.
     // Prefer a verified WebAudio graph after repeated faults; never relax
@@ -1833,7 +1836,7 @@ if (!window.__BrowserPort_listener) {
     if (!Number.isInteger(sampleRate) || sampleRate < 16000 || sampleRate > 96000
       || !Number.isInteger(frames) || frames < 1 || frames > 8192
       || !Number.isFinite(mediaSec) || mediaSec < 0 || mediaSec > 604800) {
-      retireAudioSource();
+      retireAudioSource('invalid-audio-clock-input');
       return null;
     }
     if (!Number.isSafeInteger(sourceClockUs) || sourceClockUs < 0) {
@@ -1858,7 +1861,7 @@ if (!window.__BrowserPort_listener) {
     if (c.rate !== sampleRate || c.mode !== audioCaptureMode || c.socket !== webSocket
       || c.capture !== currentCaptureId || c.media !== controlMediaId || c.key !== watchMediaKey
       || Math.abs(observedUs - predicted) > 200000 || predicted > 604800 * 1_000_000) {
-      retireAudioSource();
+      retireAudioSource('media-clock-anchor');
       return null;
     }
     if (sourceClockUs <= c.previousUs || Math.abs(sourceClockUs - c.previousUs - step) > tolerance
@@ -2172,7 +2175,7 @@ if (!window.__BrowserPort_listener) {
     }
     if (event?.type === 'emptied') clearNativeGrant();
     if (['pause', 'seeking', 'seeked', 'ratechange', 'ended', 'loadedmetadata', 'emptied'].includes(event?.type)) {
-      retireAudioSource();
+      retireAudioSource('playback-' + event.type);
     }
     const force = event?.type && event.type !== 'timeupdate';
     if (event?.type === 'play' || event?.type === 'playing') {
@@ -2197,7 +2200,7 @@ if (!window.__BrowserPort_listener) {
 
   function reportPlayback(force) {
     if (nativeGrant && !isNativeGrantCurrent(nativeGrant)) clearNativeGrant();
-    if (audioScope && !scopedAudioMediaIsCurrent(audioScope)) retireAudioSource();
+    if (audioScope && !scopedAudioMediaIsCurrent(audioScope)) retireAudioSource('scope-no-longer-current');
     if (!currentPlayerId || !controlMediaId || !capturedVideoIsCurrent(videoElement)
       || !webSocket || webSocket.readyState !== WebSocket.OPEN) return;
 

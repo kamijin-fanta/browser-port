@@ -325,6 +325,14 @@ test('real Chrome toolbar assignment, live settings, A/B WebCodecs PCM, native c
   await closePopup(popup);
   await until(async()=> (await sourceList(address,'video')).sources.some(x=>x.playerId===1), 'A video source',20000);
   const b=await browser.newPage();
+  const bAudioRetirements=[];
+  b.on('console',message=>{
+    const value=message.text();
+    if(value.startsWith('[BrowserPort] Audio watch retired:')) {
+      bAudioRetirements.push(value);
+      if(bAudioRetirements.length>32) bAudioRetirements.shift();
+    }
+  });
   const netB=await pageRelaySockets(b,address);
   await b.goto(web+'/B');
   await b.click('#start');
@@ -378,10 +386,27 @@ test('real Chrome toolbar assignment, live settings, A/B WebCodecs PCM, native c
   // Replacing only the resource of the existing HTMLVideoElement is
   // distinct from a navigation. Capture remains assigned to this document,
   // but old video/audio watches and control consent must not transfer.
-  const [beforeAV,beforeBV,beforeAW,beforeBW]=w;
   c=await grantPlayer(browser,extension,a,address,1);
   const oldResourceGrant=c.list.sources[0]; c.ws.close();
   await a.bringToFront();
+  // Establish the observation after the toolbar/focus and previous relay
+  // change, not while the background tab's audio clock is settling.
+  // Preserve exact B media identity across that earlier transition.
+  await wait(800);
+  const before=await Promise.all([watch(address,'video',1),watch(address,'video',2),
+    watch(address,'audio',1),watch(address,'audio',2)]);
+  t.after(()=>before.forEach(x=>x.ws.close()));
+  const [beforeAV,beforeBV,beforeAW,beforeBW]=before;
+  assert.equal(beforeAV.source.generation,oldResourceGrant.generation);
+  assert.equal(beforeBV.source.mediaIdentity,w[1].source.mediaIdentity);
+  assert.equal(beforeBW.source.mediaIdentity,w[3].source.mediaIdentity);
+  await Promise.all([
+    until(()=>beforeBV.drain().some(raw=>videoEvidence(raw,2)),'B baseline keyframe'),
+    until(()=>beforeBW.drain().map(raw=>pcmEvidence(raw,2)).find(Boolean),'B baseline PCM'),
+  ]);
+  t.diagnostic('B before resource change: audio generation '+w[3].source.generation+' -> '+beforeBW.source.generation
+    +'; clock retirements '+JSON.stringify(bAudioRetirements));
+  bAudioRetirements.length=0;
   await a.$eval('video',(v,src)=>{
     v.dataset.originalFixture='same-element';
     v.src=src;
@@ -418,7 +443,7 @@ test('real Chrome toolbar assignment, live settings, A/B WebCodecs PCM, native c
     const before=[beforeBV,beforeBW][i].source;
     const list=await sourceList(address,kind);
     const sameB=list.sources.find(x=>x.playerId===2);
-    assert.equal(sameB.generation,before.generation,'B '+kind+' generation after A resource replacement');
+    assert.equal(sameB.generation,before.generation,'B '+kind+' generation after A resource replacement; diagnostics '+JSON.stringify(bAudioRetirements));
     assert.equal(sameB.mediaIdentity,before.mediaIdentity,'B '+kind+' identity after A resource replacement');
   }
   assert.equal(beforeBV.closed(),false);
