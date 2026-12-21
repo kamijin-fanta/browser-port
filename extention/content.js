@@ -172,16 +172,20 @@ if (!window.__BrowserPort_listener) {
       case 'CONTROL_CAPTURE':
         toolbarPlayback(message).then(sendResponse, () => sendResponse({ ok: false }));
         return true;
-      case 'UPDATE_SETTINGS':
+      case 'UPDATE_SETTINGS': {
         if (message.captureId !== currentCaptureId) return false;
+        const before = { ...ENCODE };
         applyRuntimeSettings(message.settings);
         if (captureActive && currentPlayerId !== null) {
-          cleanup(true, false);
-          connectWebSocket();
-          startCapture();
+          if (!reconfigureCurrentCapture(before)) {
+            cleanup(true, false);
+            connectWebSocket();
+            startCapture();
+          }
         }
         sendResponse({ ok: true });
         return false;
+      }
       case 'STOP_CAPTURE':
         if (message.captureId !== currentCaptureId) return false;
         captureActive = false;
@@ -323,6 +327,50 @@ if (!window.__BrowserPort_listener) {
     ENCODE.maxHeight = settings.maxHeight;
     return settings;
   }
+  function reconfigureCurrentCapture(before) {
+    // Saving transport settings used to stop captureStream tracks and
+    // rebuild the WebAudio graph. On real Chrome a second capture of the
+    // still-playing element can produce all-zero audio. Preserve the exact
+    // current media and audio graph; do not retain any old socket grant.
+    if (!controlMediaId || !capturedVideoIsCurrent(videoElement)
+      || videoElement.ended || !encoder || encoder.state !== 'configured'
+      || videoTrack?.readyState === 'ended' || audioTrack?.readyState === 'ended') return false;
+    const encodingChanged = ['targetFps', 'bitrate', 'hardwareAcceleration', 'latencyMode', 'maxWidth', 'maxHeight']
+      .some(key => before[key] !== ENCODE[key]);
+    retireVideoSource();
+    retireAudioSource();
+    stopReconnectTimer();
+    if (connectTimeoutTimer) { clearTimeout(connectTimeoutTimer); connectTimeoutTimer = null; }
+    if (webSocket) {
+      const old = webSocket;
+      webSocket = null;
+      suppressReconnect = true;
+      old.onopen = null; old.onclose = null; old.onmessage = null; old.onerror = null;
+      old.close();
+    }
+    if (encodingChanged) {
+      // Only the video encoder needs a new configuration. Keep both
+      // tracks and the established audio source, while fencing late chunks.
+      stopTrackProcessor();
+      if (frameCallbackHandle !== null) {
+        if (typeof videoElement.cancelVideoFrameCallback === 'function') videoElement.cancelVideoFrameCallback(frameCallbackHandle);
+        else clearTimeout(frameCallbackHandle);
+        frameCallbackHandle = null;
+      }
+      const oldEncoder = encoder;
+      encoder = null;
+      oldEncoder.close();
+      activeEncoderConfig = null; pendingDecoderConfig = null; lastDecoderConfigSig = null;
+      if (videoTrack?.applyConstraints) videoTrack.applyConstraints({ frameRate: ENCODE.targetFps }).catch(() => {});
+    } else {
+      // Existing decoder configuration is sent on new socket open, with a
+      // fresh keyframe and new scoped-watch generation after hello-ack.
+      forceNextKeyframe = true;
+    }
+    connectWebSocket();
+    return true;
+  }
+
   window.addEventListener('popstate', () => {
     preparedCapture = null;
     clearNativeGrant();

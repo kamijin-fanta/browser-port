@@ -354,3 +354,23 @@ automatic fallback matched A +2.01 s (target +2.00) and B -2.96 s
 B matched -2.98 s through an A pause/play, A matched +2.05 s through
 B seek. This validates the normal direct relay path, not YouTube ads,
 external presentation FPS, or an experimental transport switch.
+
+### Live settings changes and transport switching
+
+On an unchanged, live media element, saving settings now retires the old
+relay socket and scoped grants but preserves the captured tracks and
+working audio graph. Encoder-related settings restart only the video
+encoder; transport-only settings keep it and request a new keyframe.
+An ended/replaced media still follows the existing guarded recapture.
+Previous playback grants cannot be carried over the new connection.
+
+Native M1 Pro / Chrome for Testing 159 actual synthetic dual-deck
+acceptance at 15 fps: starting with extension-owned relay yielded A
++2.00 / B -2.97 s and 16 decoded frames each. Previously switching from
+direct to extension relay recaptured both playing elements and supplied
+silent PCM. The new path retained two audio/video same-media pairs,
+revoked both old grants, and matched A +2.02 / B -2.98 after direct→relay;
+then +2.02 / -2.97 after 30→5 Mbps encoder reconfiguration; and
++2.00 / -2.96 after relay→direct. Each step decoded 16 frames per deck.
+No account, real keychain, ordinary extension or Agent was used.
+This checks the local fixture, not 60 fps load or YouTube advertising.

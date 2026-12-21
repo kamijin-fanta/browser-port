@@ -76,6 +76,16 @@ function fixture() {
       announcedVideoEncoder = {};
       nativeGrant = { token: 'grant-a' };
     };
+    let encoderCloses=0;
+    globalThis.configuredCapture = () => {
+      encoder = { state:'configured', close() { encoderCloses++; this.state='closed'; } };
+      audioCaptureMode='webaudio';
+      audioProcessorNode={ disconnect(){} };
+      videoWatchSupported=true; audioWatchSupported=true;
+      watchMediaKey='aabbccdd-1111-4444-8888-123456789abc';
+    };
+    globalThis.retained = () => ({media:controlMediaId, key:watchMediaKey, audio:!!audioProcessorNode,
+      encoder:!!encoder, encoderCloses, grant:!!nativeGrant, scopes:!!announcedVideoEncoder});
     globalThis.openRelay = (id, player) => {
       captureActive = true;
       currentPlayerId = player;
@@ -125,6 +135,24 @@ test('pagehide closes live transport and revokes its grant; pageshow never resta
   f.events.get('pageshow')({ persisted: true });
   f.events.get('pagehide')({ persisted: true });
   assert.equal(f.messages.length, 1, 'no second capture was restored');
+});
+
+test('transport-only settings close the old grant but preserve current capture and audio graph', () => {
+  const f=fixture();f.ctx.attachCapture('old');f.ctx.configuredCapture();f.ctx.stubEncoder();f.ctx.instrumentStart();
+  assert.equal(f.request({type:'UPDATE_SETTINGS',captureId:'not-current',settings:{wsUrl:'ws://127.0.0.1:1845'}}),undefined);
+  assert.equal(f.closes(),0);
+  assert.equal(f.request({type:'UPDATE_SETTINGS',captureId:'old',settings:{wsUrl:'ws://127.0.0.1:1845'}}).ok,true);
+  assert.equal(f.closes(),1);assert.equal(f.tracksStopped(),0);assert.equal(f.starts(),0);
+  assert.deepEqual(JSON.parse(JSON.stringify(f.ctx.retained())),{media:'media-a',key:'aabbccdd-1111-4444-8888-123456789abc',audio:true,encoder:true,encoderCloses:0,grant:false,scopes:false});
+  assert.equal(f.sockets.length,1);
+  assert.deepEqual(f.frames.map(m=>m.type),['video-control-grant-v1','video-source-v1']);
+});
+
+test('encoder settings retire only video encoder, not audio graph or media tracks', () => {
+  const f=fixture();f.ctx.attachCapture('old');f.ctx.configuredCapture();f.ctx.stubEncoder();f.ctx.instrumentStart();
+  assert.equal(f.request({type:'UPDATE_SETTINGS',captureId:'old',settings:{bitrate:5000000}}).ok,true);
+  assert.equal(f.tracksStopped(),0);assert.equal(f.starts(),0);
+  assert.deepEqual(JSON.parse(JSON.stringify(f.ctx.retained())),{media:'media-a',key:'aabbccdd-1111-4444-8888-123456789abc',audio:true,encoder:false,encoderCloses:1,grant:false,scopes:false});
 });
 
 test('restoring a document invalidates its old prepare token and its delayed loadeddata', () => {
