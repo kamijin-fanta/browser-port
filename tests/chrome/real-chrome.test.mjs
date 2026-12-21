@@ -115,16 +115,25 @@ async function sourceList(address, kind) {
     return list;
   } finally { socket.ws.close(); }
 }
-async function watch(address, kind, player) {
+async function watch(address, kind, player, {allowRebind=false}={}) {
   const socket = nativeSocket(address + '/' + kind + '-watch-v1');
-  const reply = await socket.next();
-  const list = JSON.parse(reply.data);
-  const source = list.sources.find(x=>x.playerId===player);
-  assert.ok(source, kind + ' source missing for ' + player);
-  socket.ws.send(JSON.stringify({type:kind+'-bind-v1',playerId:player,generation:source.generation}));
-  const bound = JSON.parse((await socket.next()).data);
-  assert.equal(bound.type, kind+'-bound-v1');
-  return {...socket, source, instance:list.instance};
+  let keep=false;
+  try {
+    const reply = await socket.next();
+    const list = JSON.parse(reply.data);
+    const source = list.sources.find(x=>x.playerId===player);
+    if(!source && allowRebind) return null;
+    assert.ok(source, kind + ' source missing for ' + player);
+    socket.ws.send(JSON.stringify({type:kind+'-bind-v1',playerId:player,generation:source.generation}));
+    const bound = JSON.parse((await socket.next()).data);
+    if(allowRebind && bound.type===kind+'-ended-v1' && bound.reason==='selection no longer available') return null;
+    assert.equal(bound.type, kind+'-bound-v1');
+    assert.equal(bound.generation,source.generation);
+    keep=true;
+    return {...socket, source, instance:list.instance};
+  } finally {
+    if(!keep) socket.ws.close();
+  }
 }
 async function controls(address) {
   const socket = nativeSocket(address + '/video-control-v1');
@@ -574,8 +583,20 @@ test(clockProbe ? 'real Chrome fixed A/B audio continuity and tab focus'
     const lists=await Promise.all(['video','audio'].map(kind=>sourceList(address,kind)));
     return lists.every(x=>x.sources.length===2);
   },'new document captured only after explicit toolbar action',20000);
-  const newA=await Promise.all([watch(address,'video',1),watch(address,'audio',1)]);
-  t.after(()=>newA.forEach(x=>x.ws.close()));
+  const newAV=await watch(address,'video',1);
+  t.after(()=>newAV.ws.close());
+  // Listing and binding are separate: a newly assigned document can
+  // briefly retire PCM while its clock settles. Wait only at this explicit
+  // reassignment boundary. Do not retry or stitch an established watch.
+  let audioBindRetries=0;
+  const newAW=await until(async()=>{
+    const tap=await watch(address,'audio',1,{allowRebind:true});
+    if(!tap) audioBindRetries++;
+    return tap;
+  },'new document A PCM scope bind');
+  const newA=[newAV,newAW];
+  t.after(()=>newAW.ws.close());
+  t.diagnostic('New document A audio bind retries while scope unavailable: '+audioBindRetries);
   assert.notEqual(newA[0].source.generation,originalAV.source.generation);
   assert.notEqual(newA[1].source.generation,originalAW.source.generation);
   assert.equal(newA[0].source.mediaIdentity,newA[1].source.mediaIdentity);
