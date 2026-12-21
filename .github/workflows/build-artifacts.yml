@@ -55,6 +55,25 @@ jobs:
           BROWSER_PORT_RELAY_AGENT="$PWD/agent/target/debug/browser-port" \
             BROWSER_PORT_RELAY_ONLY_AGENT="$PWD/agent/target/debug/browser-port" \
             node --test tests/background-assignment.test.mjs
+      - name: Install isolated Chrome for Testing
+        working-directory: tests/chrome
+        env:
+          PUPPETEER_CACHE_DIR: ${{ runner.temp }}/browserport-chrome
+          PUPPETEER_SKIP_CHROME_HEADLESS_SHELL_DOWNLOAD: 'true'
+        run: |
+          if ! command -v ffmpeg || ! command -v xvfb-run || ! command -v xauth; then
+            sudo apt-get update
+            sudo apt-get install -y ffmpeg xvfb xauth
+          fi
+          npm ci --no-audit --no-fund
+      - name: Real Chrome toolbar and dual-deck acceptance
+        working-directory: tests/chrome
+        timeout-minutes: 5
+        env:
+          PUPPETEER_CACHE_DIR: ${{ runner.temp }}/browserport-chrome
+          BROWSER_PORT_REAL_CHROME_AGENT: ${{ github.workspace }}/agent/target/debug/browser-port
+          BROWSER_PORT_CHROME_NO_SANDBOX: '1'
+        run: xvfb-run -a npm test
 
   build:
     # Routine pushes to the integration branch only exercise extension and relay smoke.

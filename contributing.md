@@ -418,3 +418,30 @@ YouTube ad variant has the same behavior. Mock tests cover initial and
 transient ads, previous media/permission retirement, navigation to a new
 ad, unrelated deck preservation and an explicit stop. 62 Node tests
 passed, two optional load/live-agent cases skipped.
+
+### Repeatable real Chrome acceptance (Linux)
+
+The integration-branch Linux smoke also runs a headful Chrome for Testing
+in Xvfb using a fresh, disposable profile, the actual unpacked extension,
+and the SDK-free relay Agent. It generates two local H.264/AAC clips
+with distinct tones. Puppeteer uses the browser extension toolbar action
+([Chrome action API](https://developer.chrome.com/blog/debug-extensions-puppeteer-devtools-agents)),
+rather than granting synthetic host permissions or opening popup HTML as
+a normal tab. Assertions cover actual video and PCM on both decks,
+same-media correlation, explicit B-only seek permission/revocation, and
+continued B capture after A stops. No account or external media is needed.
+
+Run locally with Node 24, FFmpeg, and a display (or Xvfb on Linux):
+
+```sh
+cargo build --manifest-path agent/Cargo.toml --locked --no-default-features --bin browser-port
+cd tests/chrome
+PUPPETEER_SKIP_CHROME_HEADLESS_SHELL_DOWNLOAD=true npm ci
+BROWSER_PORT_REAL_CHROME_AGENT="$(pwd)/../../agent/target/debug/browser-port" xvfb-run -a npm test
+```
+
+On an existing display omit `xvfb-run -a`. The test uses an isolated
+profile and leaves the Chrome sandbox enabled by default. The disposable
+GitHub-hosted runner explicitly opts out of the Chrome sandbox for this
+local synthetic fixture only; do not opt out on a normal workstation.
+This is a functional test, not a benchmark, DRM test, or YouTube ad test.

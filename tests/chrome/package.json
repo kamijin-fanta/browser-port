@@ -1,0 +1,7 @@
+{
+  "name": "browser-port-real-chrome-acceptance",
+  "private": true,
+  "type": "module",
+  "scripts": {"test": "node real-chrome.test.mjs"},
+  "devDependencies": {"puppeteer": "26.3.0"}
+}
