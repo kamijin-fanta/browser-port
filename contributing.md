@@ -435,7 +435,13 @@ bitrate change while both videos are playing. CDP Network events confirm
 actual page WebSocket handshakes and closure (no permission changes).
 Each stage must yield separate non-silent audio and video for both decks,
 fresh scoped generations, and refusal of the old playback permission.
-No tab reassignment or media restart is required by the test. No account or external media is needed.
+No tab reassignment or media restart is required during settings changes.
+The final document replacement scenario navigates A to a new loopback
+document while B is still playing, then confirms that A does not
+implicitly capture the new document and the old grant cannot pause it.
+Only a new toolbar assignment starts A again; B retains its scope
+generations and media identity even when both tabs now play the same
+synthetic media bytes. No account or external media is needed.
 
 Run locally with Node 24, FFmpeg, and a display (or Xvfb on Linux):
 
