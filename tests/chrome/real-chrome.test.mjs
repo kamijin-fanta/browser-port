@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { spawn, execFileSync } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { cp, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -16,6 +16,30 @@ const root = fileURLToPath(new URL('../../', import.meta.url));
 const extensionDir = join(root, 'extention');
 const binary = process.env.BROWSER_PORT_REAL_CHROME_AGENT;
 const clockProbe = process.env.BROWSER_PORT_CHROME_CLOCK_PROBE === '1';
+const audioProbePath = process.env.BROWSER_PORT_CHROME_PROBE_AUDIO_PATH || 'default';
+assert.ok(['default','webaudio'].includes(audioProbePath));
+assert.ok(clockProbe || audioProbePath==='default','alternate capture path is fixture-only');
+async function stageProbeExtension(dir) {
+  const staged=join(dir,'extension');
+  await cp(extensionDir,staged,{recursive:true});
+  const path=join(staged,'content.js');
+  let code=await readFile(path,'utf8');
+  function replaceOnce(needle,replacement){
+    assert.equal(code.split(needle).length,2,'probe hook must occur exactly once');
+    code=code.replace(needle,replacement);
+  }
+  for(const mode of ['track','webaudio']){
+    const setting=`audioCaptureMode = '${mode}';`;
+    replaceOnce(setting,setting+` console.debug('[BrowserPort fixture] Audio path: ${mode}');`);
+  }
+  if(audioProbePath==='webaudio'){
+    const choose="if (audioTrack && 'MediaStreamTrackProcessor' in window) {";
+    replaceOnce(choose,"if (audioTrack && 'MediaStreamTrackProcessor' in window && false) {");
+  }
+  await writeFile(path,code);
+  return staged;
+}
+
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 async function until(read, label, ms = 12_000) {
@@ -193,23 +217,31 @@ function pcmContinuity(player) {
 async function measureFixedAudio(t,address,label,changeFocus){
   const taps=await Promise.all([watch(address,'audio',1),watch(address,'audio',2)]);
   const meters=[pcmContinuity(1),pcmContinuity(2)];
+  const toneSeen=[false,false];
+  const drain=()=>taps.forEach((tap,i)=>tap.drain().forEach(raw=>{
+    meters[i].accept(raw);
+    if(!toneSeen[i]){
+      const pcm=pcmEvidence(raw,i+1);
+      toneSeen[i]=!!pcm && (i===0 ? pcm.hz>200&&pcm.hz<650 : pcm.hz>650&&pcm.hz<1150);
+    }
+  }));
   const started=performance.now();
   let nextFocus=0;
   try {
     while(performance.now()-started<17000){
-      taps.forEach((tap,i)=>tap.drain().forEach(raw=>meters[i].accept(raw)));
+      drain();
       if(changeFocus && nextFocus<4 && performance.now()-started>3000*(nextFocus+1)){
         await changeFocus(nextFocus++);
       }
       await wait(70);
     }
-    taps.forEach((tap,i)=>tap.drain().forEach(raw=>meters[i].accept(raw)));
+    drain();
     const list=await sourceList(address,'audio');
     const result=taps.map((tap,i)=>({
       player:i+1,...meters[i].stats(),closed:tap.closed(),
       sameGeneration:list.sources.find(x=>x.playerId===i+1)?.generation===tap.source.generation,
     }));
-    assert.ok(result.every(x=>x.packets>0),label+' must start with actual PCM on both decks');
+    assert.ok(toneSeen.every(Boolean),label+' must contain the expected non-silent PCM on both decks');
     t.diagnostic(label+' 17s, fixed generations: '+JSON.stringify(result));
     if(changeFocus) assert.equal(nextFocus,4);
   } finally { taps.forEach(tap=>tap.ws.close()); }
@@ -377,10 +409,19 @@ test(clockProbe ? 'real Chrome fixed A/B audio continuity and tab focus'
   });
 
   t.diagnostic(await browser.version());
-  const extension=await browser.installExtension(extensionDir);
+  const extension=await browser.installExtension(clockProbe ? await stageProbeExtension(dir) : extensionDir);
   assert.ok(extension.id);
   const [initial]=await browser.pages();
   const a=initial || await browser.newPage();
+  const audioPaths=[[],[]];
+  function observeAudioPath(page,i){
+    if(!clockProbe) return;
+    page.on('console',m=>{
+      const match=/^\[BrowserPort fixture\] Audio path: (track|webaudio)$/.exec(m.text());
+      if(match && audioPaths[i].length<32) audioPaths[i].push(match[1]);
+    });
+  }
+  observeAudioPath(a,0);
   const netA=await pageRelaySockets(a,address);
   await a.goto(web+'/A');
   await a.click('#start');
@@ -391,6 +432,7 @@ test(clockProbe ? 'real Chrome fixed A/B audio continuity and tab focus'
   await closePopup(popup);
   await until(async()=> (await sourceList(address,'video')).sources.some(x=>x.playerId===1), 'A video source',20000);
   const b=await browser.newPage();
+  observeAudioPath(b,1);
   const bAudioRetirements=[];
   b.on('console',message=>{
     const value=message.text();
@@ -436,6 +478,10 @@ test(clockProbe ? 'real Chrome fixed A/B audio continuity and tab focus'
       t.diagnostic(label+' retirements (A/B): '+JSON.stringify(retirements));
       t.diagnostic(label+' clock fault path/category/discard evidence (A/B): '+JSON.stringify(clockFaults));
     }
+    const expectedPath=audioProbePath==='default' ? 'track' : 'webaudio';
+    assert.ok(audioPaths.every(p=>p[0]===expectedPath),'both decks used the expected initial path: '+JSON.stringify(audioPaths));
+    if(expectedPath==='webaudio') assert.ok(audioPaths.every(p=>p.every(mode=>mode==='webaudio')));
+    t.diagnostic('Observed capture paths: '+JSON.stringify({profile:audioProbePath,decks:audioPaths}));
     return;
   }
 

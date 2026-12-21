@@ -479,3 +479,12 @@ counter is not evidence of zero discards. These diagnostics omit media identity,
 PCM, URLs and raw times. The probe does not concatenate distinct
 generations, guarantee a full Rust alignment result, or measure a
 physical audio output.
+
+To compare capture paths, CI repeats the clock probe in both orders with
+fresh profiles. Each probe uses a temporary extension copy: one retains
+the normal TrackProcessor-first policy; the other skips TrackProcessor
+for audio only and uses the existing WebAudio graph. The production
+extension and manifest are never changed. Both arms verify actual
+non-silent PCM from the two independently assigned fixtures and log the
+capture paths observed. Treat continuity as diagnostic, not a pass
+threshold or a reason to concatenate two scopes.

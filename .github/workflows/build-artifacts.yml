@@ -68,7 +68,7 @@ jobs:
           npm ci --no-audit --no-fund
       - name: Real Chrome toolbar and dual-deck acceptance
         working-directory: tests/chrome
-        timeout-minutes: 5
+        timeout-minutes: 8
         env:
           PUPPETEER_CACHE_DIR: ${{ runner.temp }}/browserport-chrome
           BROWSER_PORT_REAL_CHROME_AGENT: ${{ github.workspace }}/agent/target/debug/browser-port
@@ -76,7 +76,12 @@ jobs:
         run: |
           status=0
           xvfb-run -a npm test || status=$?
-          BROWSER_PORT_CHROME_CLOCK_PROBE=1 xvfb-run -a npm test || status=$?
+          # Alternate paths and order across pairs on the same runner.
+          for path in default webaudio webaudio default default webaudio; do
+            echo "Audio comparison: $path"
+            BROWSER_PORT_CHROME_CLOCK_PROBE=1 BROWSER_PORT_CHROME_PROBE_AUDIO_PATH="$path" \
+              xvfb-run -a npm test || status=$?
+          done
           exit "$status"
 
   build:
