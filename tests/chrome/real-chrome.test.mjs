@@ -172,11 +172,11 @@ async function popupFor(browser, extension, page) {
 async function closePopup(popup) {
   await popup.close();
 }
-async function configure(popup,address) {
+async function configure(popup,address,{relay=true,bitrate=1_000_000}={}) {
   await popup.click('#open-settings');
   await popup.locator('#ws-url').fill(address);
-  if(!(await popup.$eval('#extension-relay',x=>x.checked))) await popup.click('#extension-relay');
-  await popup.locator('#bitrate').fill('1000000');
+  if((await popup.$eval('#extension-relay',x=>x.checked))!==relay) await popup.click('#extension-relay');
+  await popup.locator('#bitrate').fill(String(bitrate));
   await popup.locator('#target-fps').fill('15');
   await popup.locator('#max-width').fill('320');
   await popup.locator('#max-height').fill('180');
@@ -194,7 +194,83 @@ async function assign(popup,player) {
   await popup.waitForFunction(i=>document.querySelectorAll('.bp-deck-card')[i].classList.contains('is-active'),{},player-1);
 }
 
-test('real Chrome toolbar assignment, A/B WebCodecs PCM, explicit native seek and withdrawal', {
+// Observe actual page connections through CDP. We do not intercept requests,
+// modify permissions, or inspect the extension's service worker. The fixture
+// only ever navigates to local generated media.
+async function pageRelaySockets(page,address) {
+  const cdp=await page.createCDPSession();
+  await cdp.send('Network.enable');
+  const created=new Set(), open=new Set(), closed=new Set();
+  cdp.on('Network.webSocketCreated', ({requestId,url})=>{
+    if(new URL(url).href===new URL(address).href) created.add(requestId);
+  });
+  cdp.on('Network.webSocketHandshakeResponseReceived',({requestId,response})=>{
+    if(created.has(requestId)&&response.status===101) open.add(requestId);
+  });
+  cdp.on('Network.webSocketClosed',({requestId})=>{
+    if(created.has(requestId)) {open.delete(requestId);closed.add(requestId);}
+  });
+  return {created,open,closed};
+}
+
+async function dualEvidence(t,address,previous,label) {
+  const wanted=[['video',1],['video',2],['audio',1],['audio',2]];
+  await until(async()=>{
+    const lists=await Promise.all(['video','audio'].map(kind=>sourceList(address,kind)));
+    return wanted.every(([kind,player],i)=>{
+      const source=lists[kind==='video'?0:1].sources.find(x=>x.playerId===player);
+      return source && (!previous || source.generation!==previous[i].source.generation);
+    });
+  },label+' four fresh scopes',20000);
+  const w=await Promise.all(wanted.map(([kind,player])=>watch(address,kind,player)));
+  t.after(()=>w.forEach(s=>s.ws.close()));
+  if(previous) {
+    await until(()=>previous.every(s=>s.closed()),label+' old watches retire');
+    w.forEach((s,i)=>assert.notEqual(s.source.generation,previous[i].source.generation));
+  }
+  const [av,bv,aw,bw]=w;
+  assert.ok(aw.source.mediaIdentity&&bw.source.mediaIdentity);
+  assert.equal(aw.instance,av.instance); assert.equal(bw.instance,bv.instance);
+  assert.equal(aw.source.mediaIdentity,av.source.mediaIdentity);
+  assert.equal(bw.source.mediaIdentity,bv.source.mediaIdentity);
+  assert.notEqual(aw.source.mediaIdentity,bw.source.mediaIdentity);
+  const samples=await Promise.all([
+    until(()=>av.drain().some(raw=>videoEvidence(raw,1)),label+' A keyframe'),
+    until(()=>bv.drain().some(raw=>videoEvidence(raw,2)),label+' B keyframe'),
+    until(()=>aw.drain().map(raw=>pcmEvidence(raw,1)).find(Boolean),label+' A actual PCM'),
+    until(()=>bw.drain().map(raw=>pcmEvidence(raw,2)).find(Boolean),label+' B actual PCM'),
+  ]);
+  const [,,toneA,toneB]=samples;
+  assert.ok(toneA.hz>200&&toneA.hz<650,`A tone ${toneA.hz}`);
+  assert.ok(toneB.hz>650&&toneB.hz<1150,`B tone ${toneB.hz}`);
+  t.diagnostic(`${label}: two actual video keyframes and distinct PCM tones ${Math.round(toneA.hz)}/${Math.round(toneB.hz)} Hz`);
+  return w;
+}
+async function grantB(browser,extension,b,address) {
+  const popup=await popupFor(browser,extension,b);
+  await popup.waitForSelector('#allow-native-playback',{visible:true});
+  await popup.click('#allow-native-playback');
+  await popup.waitForFunction(()=>document.querySelector('#playback-result').textContent.includes('許可しました'));
+  await closePopup(popup);
+  const c=await until(async()=>{
+    const candidate=await controls(address);
+    if(!candidate.list.sources.length){candidate.ws.close();return null;}
+    return candidate;
+  },'B native permission');
+  assert.deepEqual(c.list.sources.map(x=>x.playerId),[2]);
+  return c;
+}
+async function staleGrantRejected(address,grant) {
+  const c=await controls(address);
+  try {
+    assert.equal(c.list.sources.length,0);
+    c.ws.send(JSON.stringify({type:'video-control-v1',playerId:2,generation:grant.generation,
+      token:grant.token,action:'pause'}));
+    assert.equal(JSON.parse((await c.next()).data).status,'unavailable');
+  } finally {c.ws.close();}
+}
+
+test('real Chrome toolbar assignment, live transport and encoder changes, A/B WebCodecs PCM, explicit native seek and withdrawal', {
   skip: !binary, timeout: 150000,
 }, async t => {
   const dir=await mkdtemp(join(tmpdir(),'browserport-chrome-fixture-'));
@@ -239,6 +315,7 @@ test('real Chrome toolbar assignment, A/B WebCodecs PCM, explicit native seek an
   assert.ok(extension.id);
   const [initial]=await browser.pages();
   const a=initial || await browser.newPage();
+  const netA=await pageRelaySockets(a,address);
   await a.goto(web+'/A');
   await a.click('#start');
   await a.waitForFunction(()=>{const v=document.querySelector('video');return !v.paused&&v.readyState>=2});
@@ -248,46 +325,59 @@ test('real Chrome toolbar assignment, A/B WebCodecs PCM, explicit native seek an
   await closePopup(popup);
   await until(async()=> (await sourceList(address,'video')).sources.some(x=>x.playerId===1), 'A video source',20000);
   const b=await browser.newPage();
+  const netB=await pageRelaySockets(b,address);
   await b.goto(web+'/B');
   await b.click('#start');
   await b.waitForFunction(()=>{const v=document.querySelector('video');return !v.paused&&v.readyState>=2});
   popup=await popupFor(browser,extension,b);
   await assign(popup,2);
   await closePopup(popup);
-  await until(async()=> (await sourceList(address,'video')).sources.length===2, 'two video sources',20000);
-  await until(async()=> (await sourceList(address,'audio')).sources.length===2, 'two audio sources',20000);
-  const w=await Promise.all([watch(address,'video',1),watch(address,'video',2),watch(address,'audio',1),watch(address,'audio',2)]);
-  t.after(()=>w.forEach(s=>s.ws.close()));
-  const [av,bv,aw,bw]=w;
-  assert.ok(aw.source.mediaIdentity&&bw.source.mediaIdentity);
-  assert.equal(aw.instance,av.instance); assert.equal(bw.instance,bv.instance);
-  assert.equal(aw.source.mediaIdentity,av.source.mediaIdentity);
-  assert.equal(bw.source.mediaIdentity,bv.source.mediaIdentity);
-  assert.notEqual(aw.source.mediaIdentity,bw.source.mediaIdentity);
-  const samples=await Promise.all([
-    until(()=>av.drain().some(raw=>videoEvidence(raw,1)),'A keyframe'),
-    until(()=>bv.drain().some(raw=>videoEvidence(raw,2)),'B keyframe'),
-    until(()=>aw.drain().map(raw=>pcmEvidence(raw,1)).find(Boolean),'A actual PCM'),
-    until(()=>bw.drain().map(raw=>pcmEvidence(raw,2)).find(Boolean),'B actual PCM'),
-  ]);
-  const [, , toneA,toneB]=samples;
-  assert.ok(toneA.hz>200&&toneA.hz<650,`A tone ${toneA.hz}`);
-  assert.ok(toneB.hz>650&&toneB.hz<1150,`B tone ${toneB.hz}`);
-  t.diagnostic(`Two real video keyframes and distinct PCM tones ${Math.round(toneA.hz)}/${Math.round(toneB.hz)} Hz`);
-  let c=await controls(address);
-  assert.equal(c.list.sources.length,0); c.ws.close();
+  let w=await dualEvidence(t,address,null,'extension-owned');
+  assert.equal(netA.created.size,0,'A has no page relay socket');
+  assert.equal(netB.created.size,0,'B has no page relay socket');
+  let c=await grantB(browser,extension,b,address);
+  let grant=c.list.sources[0]; c.ws.close();
+
+  // Live capture must survive switching transports without a fresh toolbar
+  // assignment or recapturing the still-playing audio element. Each socket
+  // change invalidates all previous watches and control grants.
   popup=await popupFor(browser,extension,b);
-  await popup.waitForSelector('#allow-native-playback',{visible:true});
-  await popup.click('#allow-native-playback');
-  await popup.waitForFunction(()=>document.querySelector('#playback-result').textContent.includes('許可しました'));
+  await configure(popup,address,{relay:false});
   await closePopup(popup);
-  c=await until(async()=>{
-    const candidate=await controls(address);
-    if(!candidate.list.sources.length){candidate.ws.close();return null;}
-    return candidate;
-  },'B native permission');
-  assert.deepEqual(c.list.sources.map(x=>x.playerId),[2]);
-  const grant=c.list.sources[0];
+  w=await dualEvidence(t,address,w,'extension-owned -> direct');
+  await until(()=>netA.open.size===1&&netB.open.size===1,'actual direct page handshakes');
+  await staleGrantRejected(address,grant);
+  assert.equal(await b.$eval('video',v=>v.paused),false);
+  assert.equal(await a.$eval('video',v=>v.paused),false);
+
+  c=await grantB(browser,extension,b,address);
+  grant=c.list.sources[0]; c.ws.close();
+  const directA=[...netA.open][0], directB=[...netB.open][0];
+  popup=await popupFor(browser,extension,b);
+  await configure(popup,address,{relay:false,bitrate:500_000});
+  await closePopup(popup);
+  w=await dualEvidence(t,address,w,'bitrate 1M -> 500k');
+  await until(()=>netA.closed.has(directA)&&netB.closed.has(directB)
+    &&netA.open.size===1&&netB.open.size===1,'direct sockets replaced after encoder change');
+  await staleGrantRejected(address,grant);
+
+  c=await grantB(browser,extension,b,address);
+  grant=c.list.sources[0]; c.ws.close();
+  const secondA=[...netA.open][0], secondB=[...netB.open][0];
+  popup=await popupFor(browser,extension,b);
+  await configure(popup,address,{relay:true,bitrate:500_000});
+  await closePopup(popup);
+  w=await dualEvidence(t,address,w,'direct -> extension-owned');
+  await until(()=>netA.closed.has(secondA)&&netB.closed.has(secondB)
+    &&netA.open.size===0&&netB.open.size===0,'direct page sockets retired');
+  await staleGrantRejected(address,grant);
+  assert.equal(await b.$eval('video',v=>v.paused),false);
+  assert.equal(await a.$eval('video',v=>v.paused),false);
+  t.diagnostic('Real direct page handshakes and both transport transitions confirmed; all old grants rejected.');
+
+  const [av,bv,aw,bw]=w;
+  c=await grantB(browser,extension,b,address);
+  grant=c.list.sources[0];
   const aBefore=await a.$eval('video',v=>v.currentTime);
   c.ws.send(JSON.stringify({type:'video-control-v1',playerId:2,generation:grant.generation,token:grant.token,action:'seek',time:60}));
   assert.equal(JSON.parse((await c.next()).data).status,'accepted'); c.ws.close();

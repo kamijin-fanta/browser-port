@@ -429,7 +429,13 @@ with distinct tones. Puppeteer uses the browser extension toolbar action
 rather than granting synthetic host permissions or opening popup HTML as
 a normal tab. Assertions cover actual video and PCM on both decks,
 same-media correlation, explicit B-only seek permission/revocation, and
-continued B capture after A stops. No account or external media is needed.
+continued B capture after A stops. The live settings scenario additionally
+changes extension-owned → direct → extension-owned transport, including a
+bitrate change while both videos are playing. CDP Network events confirm
+actual page WebSocket handshakes and closure (no permission changes).
+Each stage must yield separate non-silent audio and video for both decks,
+fresh scoped generations, and refusal of the old playback permission.
+No tab reassignment or media restart is required by the test. No account or external media is needed.
 
 Run locally with Node 24, FFmpeg, and a display (or Xvfb on Linux):
 
