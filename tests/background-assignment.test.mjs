@@ -603,7 +603,7 @@ async function nativeWatch(endpoint, kind, player) {
     socket.ws.send(JSON.stringify({ type: kind + '-bind-v1', playerId: player, generation: source.generation }));
     const bound = JSON.parse((await socket.next()).data);
     assert.equal(bound.type, kind + '-bound-v1');
-    return socket;
+    return Object.assign(socket, { source, instance: list.instance });
   };
   return until(untilBoth, 'two native watch sources');
 }
@@ -658,8 +658,11 @@ async function realPublishers(t, address) {
   t.after(() => { a.end(); b.end(); });
   await until(() => a.ready() && b.ready(), 'actual Agent hello-ack');
   for (const [ctx, player] of [[a, 1], [b, 2]]) {
-    ctx.text({ type: 'audio-source-v1', state: 'start', playerId: player, title: 'Synthetic ' + player });
-    ctx.text({ type: 'video-source-v1', state: 'start', playerId: player, title: 'Synthetic ' + player });
+    // Intentionally use the same key for A/B: the Agent must bind it
+    // to the actual connection rather than trusting a value on its own.
+    const mediaKey = 'aabbccdd-1111-4444-8888-123456789abc';
+    ctx.text({ type: 'audio-source-v1', state: 'start', playerId: player, title: 'Synthetic ' + player, mediaKey });
+    ctx.text({ type: 'video-source-v1', state: 'start', playerId: player, title: 'Synthetic ' + player, mediaKey });
     ctx.attachTab();
   }
   return { f, a, b };
@@ -714,12 +717,29 @@ test('extension-owned transport relays independent PCM, video and control throug
   const aw = await nativeWatch(address + '/audio-watch-v1', 'audio', 1);
   const bw = await nativeWatch(address + '/audio-watch-v1', 'audio', 2);
   t.after(() => { aw.ws.close(); bw.ws.close(); });
+  assert.ok(aw.source.mediaIdentity);
+  assert.equal(aw.instance, av.instance);
+  assert.equal(bw.instance, bv.instance);
+  assert.equal(aw.source.mediaIdentity, av.source.mediaIdentity);
+  assert.equal(bw.source.mediaIdentity, bv.source.mediaIdentity);
+  assert.notEqual(aw.source.mediaIdentity, bw.source.mediaIdentity);
+
   const aPacket = pcm(1, 0.25), bPacket = pcm(2, -0.5);
   a.binary(Array.from(aPacket)); b.binary(Array.from(bPacket));
   assert.deepEqual(Buffer.from((await aw.next()).data), aPacket);
   assert.deepEqual(Buffer.from((await bw.next()).data), bPacket);
+  // Replace video within A's same connection. The earlier audio match can
+  // no longer be associated with the new video; B retains its identity.
+  a.text({ type:'video-source-v1', state:'start', playerId:1, title:'Synthetic 1',
+    mediaKey:'aabbccdd-2222-4444-8888-123456789abc' });
+  await until(() => av.closed(), 'old A video watch retired');
+  const nextA = await nativeWatch(address + '/video-watch-v1', 'video', 1);
+  t.after(() => nextA.ws.close());
+  assert.notEqual(nextA.source.mediaIdentity, aw.source.mediaIdentity);
+  assert.equal(nextA.instance, aw.instance);
+  assert.equal(bv.closed(), false);
   assert.equal((await f.request({ type: 'UNASSIGN_PLAYER', playerId: 1 })).success, true);
-  await until(() => a.closed() && aw.closed() && av.closed(), 'A source retirement');
+  await until(() => a.closed() && aw.closed() && av.closed() && nextA.closed(), 'A source retirement');
   assert.equal(b.closed(), false);
   assert.equal(bw.closed(), false);
   assert.equal(bv.closed(), false);

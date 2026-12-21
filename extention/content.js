@@ -65,6 +65,8 @@ if (!window.__BrowserPort_listener) {
   let currentPlayerId = null;
   let currentCaptureId = null;
   let controlMediaId = null;
+  // Correlation only, never an assignment or playback permission.
+  let watchMediaKey = null;
   let controlMediaRevision = 0;
   let frameCallbackHandle = null;
   let trackProcessor = null;
@@ -254,6 +256,7 @@ if (!window.__BrowserPort_listener) {
     // YouTube may keep the old URL, video and MediaSource during a route
     // transition. Only a fresh binding can publish pictures and playhead.
     controlMediaId = null;
+    watchMediaKey = null;
     retireVideoSource();
     retireAudioSource();
   });
@@ -655,6 +658,10 @@ if (!window.__BrowserPort_listener) {
       connectWebSocket();
       maybeStartEncoding();
       controlMediaId = String(++controlMediaRevision);
+      // Independent opaque identity for the concrete media revision. If
+      // unavailable, old clients keep working without cross-watch linkage.
+      try { watchMediaKey = globalThis.crypto?.randomUUID?.() ?? null; }
+      catch { watchMediaKey = null; }
       startPlaybackReporter();
       return true;
     } catch (err) {
@@ -671,6 +678,7 @@ if (!window.__BrowserPort_listener) {
       || !encoder || encoder.state !== 'configured' || announcedVideoEncoder === encoder) return;
     webSocket.send(JSON.stringify({
       type: 'video-source-v1', playerId: currentPlayerId, state: 'start',
+      ...(watchMediaKey ? { mediaKey: watchMediaKey } : {}),
       title: typeof document.title === 'string' ? document.title.slice(0, 96) : '',
     }));
     announcedVideoEncoder = encoder;
@@ -1240,6 +1248,7 @@ if (!window.__BrowserPort_listener) {
     // recapture timer runs. Retire the old video watch before more packets.
     if (!controlMediaId || !capturedVideoIsCurrent(videoElement)) {
       controlMediaId = null;
+      watchMediaKey = null;
       retireVideoSource();
       retireAudioSource();
       if (!recaptureTimer) scheduleRecapture();
@@ -1574,6 +1583,7 @@ if (!window.__BrowserPort_listener) {
       && scope.src === lastVideoSrc && scope.stream === lastVideoStream
       && scope.page === location.href && scope.player === currentPlayerId
       && scope.capture === currentCaptureId && scope.media === controlMediaId
+      && scope.mediaKey === watchMediaKey
       && scope.mode === audioCaptureMode && captureActive && !scope.video.paused
       && !scope.video.seeking && !scope.video.ended && Math.abs(scope.video.playbackRate - 1) <= 0.001
       && (!scope.youtubePlayer || (scope.youtubePlayer === youtubeControlPlayer(scope.video)
@@ -1613,6 +1623,7 @@ if (!window.__BrowserPort_listener) {
     if (audioScope || performance.now() < scopedAudioNotBefore) return;
     const scope = { socket: webSocket, video: videoElement, src: lastVideoSrc, stream: lastVideoStream, page: location.href,
       player: currentPlayerId, capture: currentCaptureId, media: controlMediaId,
+      mediaKey: watchMediaKey,
       mode: audioCaptureMode, rate: sampleRate, youtubePlayer };
     audioScope = scope;
     if (youtubePlayer) {
@@ -1625,6 +1636,7 @@ if (!window.__BrowserPort_listener) {
       });
     }
     sendJsonMessage({ type: 'audio-source-v1', state: 'start', playerId: scope.player,
+      ...(scope.mediaKey ? { mediaKey: scope.mediaKey } : {}),
       title: typeof document.title === 'string' ? document.title.slice(0, 96) : '' });
     reportPlayback(true);
   }
@@ -1920,6 +1932,7 @@ if (!window.__BrowserPort_listener) {
         // Keep the original source pin until startCapture binds a fresh
         // decoder and media ID, even if the next source already has metadata.
         controlMediaId = null;
+        watchMediaKey = null;
         retireVideoSource();
         scheduleRecapture();
       }
@@ -2069,6 +2082,7 @@ if (!window.__BrowserPort_listener) {
     mediaStream = null;
     videoElement = null;
     controlMediaId = null;
+    watchMediaKey = null;
     scopedAudioCapturePage = null;
     captureStreamSupported = false;
     lastVideoSrc = null;

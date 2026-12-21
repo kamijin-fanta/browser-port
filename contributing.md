@@ -297,3 +297,23 @@ Per job outputs uploaded as an artifact:
 - Extension shows disconnected:
   - Verify agent is running.
   - Verify WebSocket URL in extension settings (`ws://127.0.0.1:1844` by default).
+
+
+### Correlating the two local watches
+
+A recent extension may supply an optional, independent UUID `mediaKey`
+on both `audio-source-v1` and `video-source-v1` start messages. It changes
+with the concrete media revision, not just the tab title or player number;
+audio restart on the same media does not rotate it. The local Agent binds
+the UUID to the actual extension connection and adds an optional
+`mediaIdentity` to the corresponding audio/video source offers. Both
+watch lists carry the same Agent `instance`. Compare all three of
+Agent instance, player number and **media identity** to associate
+a historical audio capture with the currently reviewed video source.
+Independent watch generations still gate each operation and must never
+be equated or replaced by this label. Old publishers without a valid key
+remain supported and cannot establish cross-watch correlation. The label
+is not a playback grant; local playback control continues to require
+an explicit separate, current video permission. Do not include it in
+copied user summaries or telemetry. Only the local connection gets
+correlation labels; no URL, title or media payload is encoded in the label.

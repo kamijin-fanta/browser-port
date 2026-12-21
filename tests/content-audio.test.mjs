@@ -135,6 +135,7 @@ function scopedFixture(youtube = false) {
     currentPlayerId = 1;
     currentCaptureId = 'cap';
     controlMediaId = 'media';
+    watchMediaKey = 'aabbccdd-1111-4444-8888-123456789abc';
     audioCaptureMode = 'webaudio';
     lastVideoSrc = tab.currentSrc;
     scopedAudioCapturePage = location.href;
@@ -142,6 +143,13 @@ function scopedFixture(youtube = false) {
     globalThis.sound = {
       packet: (rate = 48000) => sendAudioChunk(new Float32Array(2048), rate, tab.currentTime),
       enable: () => audioWatchSupported = true,
+      video: () => { videoWatchSupported = true; encoder = {state:'configured'}; announceVideoSource(); },
+      replaceRevision: () => {
+        retireVideoSource();
+        retireAudioSource();
+        controlMediaId = 'new-media';
+        watchMediaKey = 'aabbccdd-2222-4444-8888-123456789abc';
+      },
       event: type => onPlaybackEvent({type}),
       remoteLocation: url => location.href = url,
     };
@@ -151,6 +159,28 @@ function scopedFixture(youtube = false) {
 }
 
 const states = list => list.map(m => m.type === 'audio-source-v1' ? m.state : m.type);
+
+test('both watchers receive only the same concrete media correlation key, not a control grant', () => {
+  const f = scopedFixture();
+  f.enable();
+  f.video();
+  f.packet();
+  const starts = () => f.count.filter(m => m.state === 'start' &&
+    ['audio-source-v1','video-source-v1'].includes(m.type));
+  assert.deepEqual(starts().map(m => m.mediaKey), [
+    'aabbccdd-1111-4444-8888-123456789abc',
+    'aabbccdd-1111-4444-8888-123456789abc',
+  ]);
+  assert.ok(starts().every(m => !('token' in m) && !('captureId' in m)));
+  f.replaceRevision();
+  f.tick(201);
+  f.video();
+  f.packet();
+  assert.deepEqual(starts().slice(-2).map(m => m.mediaKey), [
+    'aabbccdd-2222-4444-8888-123456789abc',
+    'aabbccdd-2222-4444-8888-123456789abc',
+  ]);
+});
 
 test('scoped PCM starts only after negotiation and retires before old-source packets', () => {
   const f = scopedFixture();

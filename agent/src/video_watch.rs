@@ -56,6 +56,7 @@ struct Source {
     owner: ConnId,
     generation: u64,
     title: String,
+    media_identity: Option<String>,
     controls: Option<Controls>,
     stopped: Arc<AtomicBool>,
     frames: broadcast::Sender<Bytes>,
@@ -141,7 +142,22 @@ fn index(player: u32) -> Option<usize> {
 }
 
 impl Registry {
+    pub(crate) fn instance(&self) -> &str {
+        &self.instance
+    }
+
+    #[cfg(test)]
     pub(crate) fn start(&mut self, player: u32, owner: ConnId, title: &str) {
+        self.start_with_media(player, owner, title, None);
+    }
+
+    pub(crate) fn start_with_media(
+        &mut self,
+        player: u32,
+        owner: ConnId,
+        title: &str,
+        key: Option<&str>,
+    ) {
         let Some(idx) = index(player) else { return };
         let Some(generation) = self.generation.checked_add(1) else {
             return;
@@ -152,6 +168,7 @@ impl Registry {
             owner,
             generation,
             title: title.chars().take(96).filter(|c| !c.is_control()).collect(),
+            media_identity: crate::watch_media_identity(owner, key),
             controls: None,
             stopped: Arc::new(AtomicBool::new(false)),
             frames,
@@ -187,17 +204,21 @@ impl Registry {
         }
     }
 
-    fn list(&self) -> Vec<Value> {
+    pub(super) fn list(&self) -> Vec<Value> {
         self.players
             .iter()
             .enumerate()
             .filter_map(|(i, source)| {
                 let source = source.as_ref()?;
-                Some(json!({
+                let mut row = json!({
                     "playerId": i + 1,
                     "generation": source.generation.to_string(),
                     "title": source.title
-                }))
+                });
+                if let Some(identity) = &source.media_identity {
+                    row["mediaIdentity"] = json!(identity);
+                }
+                Some(row)
             })
             .collect()
     }

@@ -34,6 +34,21 @@ mod windows_tray;
 
 type ConnId = u64;
 
+// An optional correlation label, not an authentication or control token.
+// Bind the extension's media revision key to the actual local connection.
+fn watch_media_identity(owner: ConnId, key: Option<&str>) -> Option<String> {
+    let key = key?;
+    let valid = key.len() == 36
+        && key.bytes().enumerate().all(|(i, c)| {
+            if [8, 13, 18, 23].contains(&i) {
+                c == b'-'
+            } else {
+                c.is_ascii_hexdigit()
+            }
+        });
+    valid.then(|| format!("{owner}:{key}"))
+}
+
 const PROTOCOL_VERSION: i64 = 1;
 const MSG_TYPE_VIDEO: u8 = 1;
 const MSG_TYPE_AUDIO: u8 = 2;
@@ -155,13 +170,15 @@ impl Default for SharedState {
             spout_enabled: output_availability.spout_available,
             syphon_enabled: output_availability.syphon_available,
         };
+        let video_registry = video_watch::Registry::default();
+        let audio_registry = audio_watch::Registry::new(video_registry.instance().to_owned());
         Self {
             connections: HashMap::new(),
             player_routes: HashMap::new(),
             player_streams: HashMap::new(),
             player_configs: HashMap::new(),
-            video_sources: Arc::new(RwLock::new(video_watch::Registry::default())),
-            audio_sources: Arc::new(RwLock::new(audio_watch::Registry::default())),
+            video_sources: Arc::new(RwLock::new(video_registry)),
+            audio_sources: Arc::new(RwLock::new(audio_registry)),
             syphon_client_count: 0,
             outputs,
             output_availability,
@@ -1323,10 +1340,11 @@ async fn handle_text_message(
                         let sources = state.read().await.audio_sources.clone();
                         let mut sources = sources.write().await;
                         match value["state"].as_str() {
-                            Some("start") => sources.start(
+                            Some("start") => sources.start_with_media(
                                 player,
                                 conn_id,
                                 value["title"].as_str().unwrap_or(""),
+                                value["mediaKey"].as_str(),
                             ),
                             Some("stop") => sources.stop(player, conn_id),
                             _ => {}
@@ -1345,9 +1363,12 @@ async fn handle_text_message(
                 let sources = Arc::clone(&state.read().await.video_sources);
                 let mut registry = sources.write().await;
                 match value["state"].as_str() {
-                    Some("start") => {
-                        registry.start(player, conn_id, value["title"].as_str().unwrap_or(""))
-                    }
+                    Some("start") => registry.start_with_media(
+                        player,
+                        conn_id,
+                        value["title"].as_str().unwrap_or(""),
+                        local.then(|| value["mediaKey"].as_str()).flatten(),
+                    ),
                     Some("stop") => registry.stop(player, conn_id),
                     _ => {}
                 }
@@ -2104,5 +2125,51 @@ fn parse_env_bool(raw: &str) -> Option<bool> {
         "1" | "true" | "yes" | "on" => Some(true),
         "0" | "false" | "no" | "off" => Some(false),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod watch_identity_tests {
+    use super::*;
+
+    const MEDIA: &str = "aabbccdd-1111-4444-8888-123456789abc";
+    const NEW_MEDIA: &str = "aabbccdd-2222-4444-8888-123456789abc";
+
+    #[tokio::test]
+    async fn registries_share_one_instance_but_media_linkage_is_connection_scoped() {
+        let state = SharedState::default();
+        let mut v = state.video_sources.write().await;
+        let mut a = state.audio_sources.write().await;
+        assert_eq!(a.instance(), v.instance());
+        assert_ne!(v.instance(), video_watch::Registry::default().instance());
+        v.start_with_media(1, 10, "same title", Some(MEDIA));
+        a.start_with_media(1, 10, "same title", Some(MEDIA));
+        let identity = |rows: Vec<Value>| rows[0]["mediaIdentity"].as_str().map(str::to_owned);
+        assert!(identity(a.list()).is_some());
+        assert_eq!(identity(a.list()), identity(v.list()));
+        let first = identity(a.list());
+        // Re-announcing audio after a pause changes its stream generation,
+        // but still refers to the same browser media revision and connection.
+        a.stop(1, 10);
+        a.start_with_media(1, 10, "same title", Some(MEDIA));
+        assert_ne!(a.list()[0]["generation"], v.list()[0]["generation"]);
+        assert_eq!(identity(a.list()), first);
+        v.start_with_media(1, 10, "same title", Some(NEW_MEDIA));
+        assert_ne!(identity(a.list()), identity(v.list()));
+        a.start_with_media(1, 11, "same title", Some(NEW_MEDIA));
+        assert_ne!(
+            identity(a.list()),
+            identity(v.list()),
+            "same key from different connection"
+        );
+        a.start_with_media(1, 10, "same title", Some(NEW_MEDIA));
+        assert_eq!(identity(a.list()), identity(v.list()));
+        a.start_with_media(1, 10, "same title", Some("not a media UUID"));
+        assert!(identity(a.list()).is_none());
+        v.start_with_media(1, 10, "same title", None);
+        assert!(
+            identity(v.list()).is_none(),
+            "old extensions stay supported without identity"
+        );
     }
 }

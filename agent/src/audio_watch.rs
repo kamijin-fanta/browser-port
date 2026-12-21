@@ -23,8 +23,8 @@ const SEND: Duration = Duration::from_millis(250);
 const MAX_WATCH: Duration = Duration::from_secs(22);
 const PCM_GAP: Duration = Duration::from_millis(1500);
 
-#[derive(Default)]
 pub(crate) struct Registry {
+    instance: String,
     players: [Option<Source>; 4],
     generation: u64,
 }
@@ -33,6 +33,7 @@ struct Source {
     owner: ConnId,
     generation: u64,
     title: String,
+    media_identity: Option<String>,
     stopped: Arc<AtomicBool>,
     events: broadcast::Sender<Packet>,
 }
@@ -70,8 +71,42 @@ fn index(player: u32) -> Option<usize> {
     (n < 4).then_some(n)
 }
 
+#[cfg(test)]
+impl Default for Registry {
+    fn default() -> Self {
+        Self::new(
+            crate::video_watch::Registry::default()
+                .instance()
+                .to_owned(),
+        )
+    }
+}
+
 impl Registry {
+    pub(crate) fn new(instance: String) -> Self {
+        Self {
+            instance,
+            players: Default::default(),
+            generation: 0,
+        }
+    }
+
+    pub(crate) fn instance(&self) -> &str {
+        &self.instance
+    }
+
+    #[cfg(test)]
     pub(crate) fn start(&mut self, player: u32, owner: ConnId, title: &str) {
+        self.start_with_media(player, owner, title, None);
+    }
+
+    pub(crate) fn start_with_media(
+        &mut self,
+        player: u32,
+        owner: ConnId,
+        title: &str,
+        key: Option<&str>,
+    ) {
         let Some(i) = index(player) else { return };
         let Some(next) = self.generation.checked_add(1) else {
             return;
@@ -82,6 +117,7 @@ impl Registry {
             owner,
             generation: next,
             title: title.chars().filter(|c| !c.is_control()).take(96).collect(),
+            media_identity: crate::watch_media_identity(owner, key),
             stopped: Arc::new(AtomicBool::new(false)),
             events,
         });
@@ -146,10 +182,14 @@ impl Registry {
         }
     }
 
-    fn list(&self) -> Vec<Value> {
+    pub(super) fn list(&self) -> Vec<Value> {
         self.players.iter().enumerate().filter_map(|(i, slot)| {
             let source = slot.as_ref()?;
-            Some(json!({"playerId":i+1,"generation":source.generation.to_string(),"title":source.title}))
+            let mut row = json!({"playerId":i+1,"generation":source.generation.to_string(),"title":source.title});
+            if let Some(identity) = &source.media_identity {
+                row["mediaIdentity"] = json!(identity);
+            }
+            Some(row)
         }).collect()
     }
 
@@ -186,9 +226,11 @@ pub(crate) async fn serve(
     mut ws: WebSocketStream<TcpStream>,
     registry: Arc<RwLock<Registry>>,
 ) -> anyhow::Result<()> {
-    let list = registry.read().await.list();
-    let hello =
-        json!({"type":"audio-sources-v1","protocolVersion":PROTOCOL_VERSION,"sources":list});
+    let (list, instance) = {
+        let registry = registry.read().await;
+        (registry.list(), registry.instance().to_owned())
+    };
+    let hello = json!({"type":"audio-sources-v1","protocolVersion":PROTOCOL_VERSION,"instance":instance,"sources":list});
     timeout(SEND, ws.send(Message::Text(hello.to_string().into()))).await??;
     let choice = match timeout(CHOOSE, ws.next()).await {
         Ok(Some(Ok(Message::Text(text)))) if text.len() <= 256 => {
