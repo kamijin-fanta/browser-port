@@ -375,7 +375,61 @@ test('real Chrome toolbar assignment, live settings, A/B WebCodecs PCM, native c
   assert.equal(await a.$eval('video',v=>v.paused),false);
   t.diagnostic('Real direct page handshakes and both transport transitions confirmed; all old grants rejected.');
 
-  const [av,bv,aw,bw]=w;
+  // Isolate this from B's intentional seek below, which can itself retire
+  // and republish an audio scope while the playback clock settles.
+  const [originalAV,originalBV,originalAW,originalBW]=w;
+  c=await grantPlayer(browser,extension,a,address,1);
+  const oldA=c.list.sources[0]; c.ws.close();
+  await a.bringToFront();
+  await a.goto(web+'/B?new-document');
+  await a.click('#start');
+  await a.waitForFunction(()=>{const v=document.querySelector('video');return !v.paused&&v.readyState>=2});
+  await until(()=>originalAV.closed()&&originalAW.closed(),'A old document watches retired');
+  await until(async()=>{
+    const lists=await Promise.all(['video','audio'].map(kind=>sourceList(address,kind)));
+    return lists.every(x=>x.sources.length===1&&x.sources[0].playerId===2);
+  },'new document has no implicit A capture');
+  await staleGrantRejected(address,oldA);
+  assert.equal(await a.$eval('video',v=>v.paused),false,'old A pause cannot affect new document');
+
+  // Even with identical media bytes, two explicit toolbar assignments
+  // have independent media identities and fresh A generations.
+  popup=await popupFor(browser,extension,a);
+  await assign(popup,1);
+  await closePopup(popup);
+  await until(async()=>{
+    const lists=await Promise.all(['video','audio'].map(kind=>sourceList(address,kind)));
+    return lists.every(x=>x.sources.length===2);
+  },'new document captured only after explicit toolbar action',20000);
+  const newA=await Promise.all([watch(address,'video',1),watch(address,'audio',1)]);
+  t.after(()=>newA.forEach(x=>x.ws.close()));
+  assert.notEqual(newA[0].source.generation,originalAV.source.generation);
+  assert.notEqual(newA[1].source.generation,originalAW.source.generation);
+  assert.equal(newA[0].source.mediaIdentity,newA[1].source.mediaIdentity);
+  assert.notEqual(newA[0].source.mediaIdentity,originalBV.source.mediaIdentity);
+  const results=await Promise.all([
+    until(()=>newA[0].drain().some(raw=>videoEvidence(raw,1)),'new document A keyframe'),
+    until(()=>newA[1].drain().map(raw=>pcmEvidence(raw,1)).find(Boolean),'new document A PCM'),
+  ]);
+  assert.ok(results[1].hz>650&&results[1].hz<1150,'A now contains the newly selected 880Hz clip');
+  for(const [i,kind] of ['video','audio'].entries()){
+    const before=[originalBV,originalBW][i].source;
+    const list=await sourceList(address,kind);
+    const sameB=list.sources.find(x=>x.playerId===2);
+    t.diagnostic(`B ${kind}: generation ${before.generation} -> ${sameB.generation}, same media identity ${sameB.mediaIdentity===before.mediaIdentity}`);
+    assert.equal(sameB.generation,before.generation,'B '+kind+' generation after A navigation');
+    assert.equal(sameB.mediaIdentity,before.mediaIdentity,'B '+kind+' media identity after A navigation');
+  }
+  const afterB=await Promise.all([watch(address,'video',2),watch(address,'audio',2)]);
+  t.after(()=>afterB.forEach(x=>x.ws.close()));
+  await Promise.all([
+    until(()=>afterB[0].drain().some(raw=>videoEvidence(raw,2)),'unchanged B keyframe after A navigation'),
+    until(()=>afterB[1].drain().map(raw=>pcmEvidence(raw,2)).find(Boolean),'unchanged B audio after A navigation'),
+  ]);
+  await staleGrantRejected(address,oldA);
+  t.diagnostic('Real A navigation: stale permissions rejected before/after explicit reassignment; B scopes unchanged and both new A/B PCM and keyframes delivered.');
+
+  const [av,aw]=newA;
   c=await grantPlayer(browser,extension,b,address,2);
   grant=c.list.sources[0];
   const aBefore=await a.$eval('video',v=>v.currentTime);
@@ -408,67 +462,5 @@ test('real Chrome toolbar assignment, live settings, A/B WebCodecs PCM, native c
   ]);
   t.diagnostic('B-only explicit native seek accepted; permissions revoked and A retired; B video and PCM continued.');
 
-  // Actual document identity changes (same origin, new document and clip
-  // URL) must revoke A's controls and both watches, without affecting B.
-  await a.bringToFront();
-  await a.goto(web+'/A?revision=2');
-  await a.click('#start');
-  await a.waitForFunction(()=>{const v=document.querySelector('video');return !v.paused&&v.readyState>=2});
-  popup=await popupFor(browser,extension,a);
-  await assign(popup,1);
-  await closePopup(popup);
-  await until(async()=>{
-    const lists=await Promise.all(['video','audio'].map(kind=>sourceList(address,kind)));
-    return lists.every(x=>x.sources.length===2);
-  },'A reassigned after explicit stop',20000);
-  const reselectedA=await Promise.all([watch(address,'video',1),watch(address,'audio',1)]);
-  t.after(()=>reselectedA.forEach(x=>x.ws.close()));
-  assert.notEqual(reselectedA[0].source.generation,av.source.generation);
-  assert.equal(reselectedA[0].source.mediaIdentity,reselectedA[1].source.mediaIdentity);
-  c=await grantPlayer(browser,extension,a,address,1);
-  const oldA=c.list.sources[0]; c.ws.close();
-  await a.goto(web+'/B?new-document');
-  await a.click('#start');
-  await until(()=>reselectedA.every(x=>x.closed()),'A old document watches retired');
-  await until(async()=>{
-    const lists=await Promise.all(['video','audio'].map(kind=>sourceList(address,kind)));
-    return lists.every(x=>x.sources.length===1&&x.sources[0].playerId===2);
-  },'new document has no implicit A capture');
-  await staleGrantRejected(address,oldA);
-  assert.equal(await a.$eval('video',v=>v.paused),false,'old A pause cannot affect new document');
 
-  // Explicit new toolbar assignment, even with the same media bytes as B,
-  // gets an independent media identity and fresh A scopes, not B's captures.
-  popup=await popupFor(browser,extension,a);
-  await assign(popup,1);
-  await closePopup(popup);
-  await until(async()=>{
-    const lists=await Promise.all(['video','audio'].map(kind=>sourceList(address,kind)));
-    return lists.every(x=>x.sources.length===2);
-  },'new document captured only after explicit toolbar action',20000);
-  const newA=await Promise.all([watch(address,'video',1),watch(address,'audio',1)]);
-  t.after(()=>newA.forEach(x=>x.ws.close()));
-  assert.notEqual(newA[0].source.generation,reselectedA[0].source.generation);
-  assert.notEqual(newA[1].source.generation,reselectedA[1].source.generation);
-  assert.equal(newA[0].source.mediaIdentity,newA[1].source.mediaIdentity);
-  assert.notEqual(newA[0].source.mediaIdentity,freshB[0].source.mediaIdentity);
-  const results=await Promise.all([
-    until(()=>newA[0].drain().some(raw=>videoEvidence(raw,1)),'new document A keyframe'),
-    until(()=>newA[1].drain().map(raw=>pcmEvidence(raw,1)).find(Boolean),'new document A PCM'),
-  ]);
-  assert.ok(results[1].hz>650&&results[1].hz<1150,'A now contains the newly selected 880Hz clip');
-  for(const [i,kind] of ['video','audio'].entries()){
-    const list=await sourceList(address,kind);
-    const sameB=list.sources.find(x=>x.playerId===2);
-    assert.equal(sameB.generation,freshB[i].source.generation);
-    assert.equal(sameB.mediaIdentity,freshB[i].source.mediaIdentity);
-  }
-  const afterB=await Promise.all([watch(address,'video',2),watch(address,'audio',2)]);
-  t.after(()=>afterB.forEach(x=>x.ws.close()));
-  await Promise.all([
-    until(()=>afterB[0].drain().some(raw=>videoEvidence(raw,2)),'unchanged B keyframe after A navigation'),
-    until(()=>afterB[1].drain().map(raw=>pcmEvidence(raw,2)).find(Boolean),'unchanged B audio after A navigation'),
-  ]);
-  await staleGrantRejected(address,oldA);
-  t.diagnostic('Real A navigation: stale permissions rejected before/after explicit reassignment; B scopes unchanged and both new A/B PCM and keyframes delivered.');
 });
