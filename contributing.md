@@ -486,7 +486,18 @@ the normal TrackProcessor-first policy; the other skips TrackProcessor
 for audio only and uses the existing WebAudio graph. The production
 extension and manifest are never changed. Both arms verify actual
 non-silent PCM from the two independently assigned fixtures when a
-watch is established and log the capture paths observed. For the
-experimental WebAudio arm only, no A/B audio watch within 12 seconds
-is recorded separately with graph state and callback evidence. Treat continuity as diagnostic, not a pass
+watch is established and log the capture paths observed. In the
+comparison, absence of both watches at startup is reported as a
+separate outcome; at least one normal-path trial must still complete,
+and the separate, unmodified extension control/relay test must pass.
+WebAudio diagnostics also record graph state and callback evidence. Treat continuity as diagnostic, not a pass
 threshold or a reason to concatenate two scopes.
+
+
+In the initial Chrome 160 / Linux trials, the WebAudio graph ran and
+delivered callbacks, but none of three WebAudio-only trials established a
+pair of audio watches. The normal path had one startup timeout and one
+stationary watch retirement after 7.765 seconds, despite later full
+windows. See [the comparison run](https://github.com/kamijin-fanta/browser-port/actions/runs/50912401464).
+The comparison did not test YouTube, macOS or physical audio, and does
+not justify changing the default capture path.

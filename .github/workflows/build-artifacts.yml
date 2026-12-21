@@ -77,11 +77,20 @@ jobs:
           status=0
           xvfb-run -a npm test || status=$?
           # Alternate paths and order across pairs on the same runner.
+          set -o pipefail
+          baseline_completed=0
           for path in default webaudio webaudio default default webaudio; do
             echo "Audio comparison: $path"
             BROWSER_PORT_CHROME_CLOCK_PROBE=1 BROWSER_PORT_CHROME_PROBE_AUDIO_PATH="$path" \
-              xvfb-run -a npm test || status=$?
+              xvfb-run -a npm test | tee "$RUNNER_TEMP/browserport-audio-trial.log" || status=$?
+            if grep -Fq 'Audio probe completed: default' "$RUNNER_TEMP/browserport-audio-trial.log"; then
+              baseline_completed=1
+            fi
           done
+          if [ "$baseline_completed" -ne 1 ]; then
+            echo 'No normal TrackProcessor comparison trial completed.'
+            status=1
+          fi
           exit "$status"
 
   build:

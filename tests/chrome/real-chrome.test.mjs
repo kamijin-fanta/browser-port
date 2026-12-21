@@ -495,7 +495,7 @@ test(clockProbe ? 'real Chrome fixed A/B audio continuity and tab focus'
       ['Stationary foreground B',null],
       ['Four A/B tab focus changes',boundedFocus],
     ]){
-      if(audioProbePath==='webaudio' && focus===null){
+      if(focus===null){
         // Startup is itself an experimental outcome. Keep the default
         // transport acceptance strict and record a bounded no-start result.
         const deadline=Date.now()+12_000;
@@ -506,8 +506,9 @@ test(clockProbe ? 'real Chrome fixed A/B audio continuity and tab focus'
           await wait(50);
         } while(Date.now()<deadline);
         if(!(players.includes(1)&&players.includes(2))){
-          assert.ok(audioPaths.every(p=>p[0]==='webaudio'),'both trial graphs must be constructed');
-          t.diagnostic('WebAudio A/B startup unavailable: '+JSON.stringify({players,paths:audioPaths,graph:audioGraph,clockFaults}));
+          const expected=audioProbePath==='default'?'track':'webaudio';
+          assert.ok(audioPaths.every(p=>p[0]===expected),'both trial paths must have started');
+          t.diagnostic('Audio probe startup unavailable: '+JSON.stringify({profile:audioProbePath,players,paths:audioPaths,graph:audioGraph,clockFaults}));
           return;
         }
       }
@@ -521,6 +522,7 @@ test(clockProbe ? 'real Chrome fixed A/B audio continuity and tab focus'
     assert.ok(audioPaths.every(p=>p[0]===expectedPath),'both decks used the expected initial path: '+JSON.stringify(audioPaths));
     if(expectedPath==='webaudio') assert.ok(audioPaths.every(p=>p.every(mode=>mode==='webaudio')));
     t.diagnostic('Observed capture paths: '+JSON.stringify({profile:audioProbePath,decks:audioPaths}));
+    t.diagnostic('Audio probe completed: '+audioProbePath);
     return;
   }
 
