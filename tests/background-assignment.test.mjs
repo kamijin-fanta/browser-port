@@ -621,16 +621,16 @@ function pcm(player, sample) {
   return bytes;
 }
 
-async function startRealAgent(t) {
+async function startRealAgent(t, { binary = process.env.BROWSER_PORT_RELAY_AGENT, ndiAvailable = "false" } = {}) {
   const reserve = createServer();
   reserve.listen(0, '127.0.0.1');
   await once(reserve, 'listening');
   const port = reserve.address().port;
   await new Promise(resolve => reserve.close(resolve));
   const address = 'ws://127.0.0.1:' + port;
-  const child = spawn(process.env.BROWSER_PORT_RELAY_AGENT, [], {
+  const child = spawn(binary, [], {
     env: { ...process.env, BROWSER_PORT_AGENT_BIND: '127.0.0.1:' + port,
-      BROWSER_PORT_HEADLESS: '1', BROWSER_PORT_NDI_AVAILABLE: 'false' },
+      BROWSER_PORT_HEADLESS: '1', BROWSER_PORT_NDI_AVAILABLE: ndiAvailable },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let log = '';
@@ -667,6 +667,34 @@ async function realPublishers(t, address) {
   }
   return { f, a, b };
 }
+
+test('relay-only actual Agent refuses NDI even with contradictory runtime override', {
+  skip: !process.env.BROWSER_PORT_RELAY_ONLY_AGENT, timeout: 10000,
+}, async t => {
+  const address = await startRealAgent(t, {
+    binary: process.env.BROWSER_PORT_RELAY_ONLY_AGENT, ndiAvailable: 'true',
+  });
+  const client = realSocket(address);
+  t.after(() => client.ws.close());
+  await until(() => client.ws.readyState === WebSocket.OPEN, 'relay-only client open');
+  client.ws.send(JSON.stringify({ type: 'hello', role: 'client', protocolVersion: 1 }));
+  assert.equal(JSON.parse((await client.next()).data).type, 'hello-ack');
+  const readType = async (predicate, label) => until(async () => {
+    const message = await client.next();
+    if (!message.data) throw new Error('relay-only client disconnected');
+    const parsed = JSON.parse(message.data);
+    return predicate(parsed) ? parsed : null;
+  }, label);
+  client.ws.send(JSON.stringify({ type: 'browser-port-control', command: 'get-status' }));
+  const stats = await readType(x => x.event === 'browser-port-stats', 'relay-only status');
+  assert.deepEqual(stats.outputs.ndi, { available: false, enabled: false });
+  client.ws.send(JSON.stringify({ type: 'browser-port-control', command: 'set-output', output: 'ndi', enabled: true }));
+  const denied = await readType(x => x.type === 'error', 'NDI rejection');
+  assert.equal(denied.code, 'E_UNSUPPORTED_MESSAGE');
+  client.ws.send(JSON.stringify({ type: 'browser-port-control', command: 'get-status' }));
+  const after = await readType(x => x.event === 'browser-port-stats', 'status after NDI rejection');
+  assert.deepEqual(after.outputs.ndi, { available: false, enabled: false });
+});
 
 test('extension-owned transport relays independent PCM, video and control through actual loopback Agent', {
   skip: !process.env.BROWSER_PORT_RELAY_AGENT, timeout: 20000,

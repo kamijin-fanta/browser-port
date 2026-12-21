@@ -29,6 +29,22 @@ $env:BROWSER_PORT_AGENT_BIND = "127.0.0.1:1844"
 cargo run
 ```
 
+### Linux Agent without the NDI SDK/runtime
+
+The default build retains existing NDI support. For a Linux relay and
+Audio/Video Watch test client that does not need NDI output:
+
+```sh
+cargo build --locked --no-default-features --bin browser-port
+BROWSER_PORT_HEADLESS=1 BROWSER_PORT_AGENT_BIND=127.0.0.1:1844 target/debug/browser-port
+```
+
+This omits the linked NDI dependency; NDI is unavailable and cannot be
+enabled even via the runtime availability override. WebSocket relay,
+video/audio watch and transport controls remain available. It is not a
+native video output test. Default Windows/Linux packages and macOS
+dynamic loading remain unchanged.
+
 ## Output helper control
 
 `browser-port-control` messages can toggle helper processes:

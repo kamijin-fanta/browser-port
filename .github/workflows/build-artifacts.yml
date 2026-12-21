@@ -26,8 +26,38 @@ jobs:
           node --check extention/popup.js
           node --test tests/*.test.mjs
 
+  relay-only-linux:
+    # Integration-branch smoke only: no proprietary NDI SDK, packaging,
+    # upload, release, or macOS/Windows runner.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/yt-deck-browserport-integration'
+    name: Relay-only Linux smoke
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            agent
+      - name: SDK-free relay
+        run: |
+          cargo build --manifest-path agent/Cargo.toml --locked --no-default-features --bin browser-port
+          cargo test --manifest-path agent/Cargo.toml --locked --no-default-features --bin browser-port
+          ldd agent/target/debug/browser-port > "$RUNNER_TEMP/browser-port-ldd.txt"
+          ! grep -E 'libndi|not found' "$RUNNER_TEMP/browser-port-ldd.txt"
+      - name: Real Agent integration
+        run: |
+          BROWSER_PORT_RELAY_AGENT="$PWD/agent/target/debug/browser-port" \
+            BROWSER_PORT_RELAY_ONLY_AGENT="$PWD/agent/target/debug/browser-port" \
+            node --test tests/background-assignment.test.mjs
+
   build:
-    # Routine pushes to the integration branch only exercise the extension.
+    # Routine pushes to the integration branch only exercise extension and relay smoke.
     # Other refs, pull requests and explicit runs retain their existing path.
     if: github.event_name != 'push' || github.ref != 'refs/heads/yt-deck-browserport-integration'
     needs: extension-tests

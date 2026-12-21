@@ -15,14 +15,24 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, VecDeque};
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 use std::ffi::CStr;
+#[cfg(any(
+    target_os = "windows",
+    target_os = "macos",
+    all(target_os = "linux", feature = "ndi-output")
+))]
 use std::ffi::CString;
 use std::hash::{Hash, Hasher};
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 use std::os::raw::c_char;
 #[cfg(target_os = "windows")]
 use std::os::windows::ffi::OsStrExt;
 #[cfg(target_os = "windows")]
 use std::path::{Path, PathBuf};
-#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+#[cfg(any(
+    target_os = "windows",
+    target_os = "macos",
+    all(target_os = "linux", feature = "ndi-output")
+))]
 use std::ptr;
 #[cfg(target_os = "windows")]
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -109,7 +119,21 @@ const COMPRESSED_VIDEO_QUEUE_CAPACITY: usize = 4;
 const PIPELINE_TICK_INTERVAL_DEFAULT_MS: u64 = 8;
 const PLAYER_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 const PARENT_WATCH_POLL_INTERVAL: Duration = Duration::from_millis(500);
+#[cfg(any(
+    target_os = "macos",
+    all(
+        feature = "ndi-output",
+        any(target_os = "windows", target_os = "linux")
+    )
+))]
 const NDI_RECEIVER_CHECK_INTERVAL: Duration = Duration::from_millis(500);
+#[cfg(any(
+    target_os = "macos",
+    all(
+        feature = "ndi-output",
+        any(target_os = "windows", target_os = "linux")
+    )
+))]
 const NDI_NO_RECEIVER_LOG_INTERVAL: Duration = Duration::from_secs(2);
 #[cfg(target_os = "macos")]
 const VT_PIXEL_FORMAT_ENV: &str = "BROWSER_PORT_VT_PIXEL_FORMAT";
@@ -5000,10 +5024,10 @@ fn extract_annexb_parameter_sets(payload: &[u8]) -> Option<(Vec<Vec<u8>>, usize)
 #[cfg(test)]
 mod tests {
     use super::{
-        annexb_contains_idr, annexb_contains_sps_or_pps, avcc_to_annexb,
-        h264_nal_types, is_annexb, parse_avcc_record, parse_decode_backend_preference,
-        parse_output_helper_cli_args, preferred_backend_order, select_backend_with,
-        DecodeBackendKind, DecodeBackendPreference, H264Context,
+        annexb_contains_idr, annexb_contains_sps_or_pps, avcc_to_annexb, h264_nal_types, is_annexb,
+        parse_avcc_record, parse_decode_backend_preference, parse_output_helper_cli_args,
+        preferred_backend_order, select_backend_with, DecodeBackendKind, DecodeBackendPreference,
+        H264Context,
     };
     #[cfg(target_os = "macos")]
     use super::{annexb_to_avcc, vt_prepare_sample_payload};
@@ -6203,7 +6227,10 @@ impl Drop for OutputBackend {
     }
 }
 
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[cfg(all(
+    feature = "ndi-output",
+    any(target_os = "windows", target_os = "linux")
+))]
 struct NdiRawSender {
     ptr: ndi::internal::bindings::NDIlib_send_instance_t,
     _name: CString,
@@ -6212,12 +6239,18 @@ struct NdiRawSender {
     last_no_receiver_log_at: Option<Instant>,
 }
 
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[cfg(all(
+    feature = "ndi-output",
+    any(target_os = "windows", target_os = "linux")
+))]
 struct NdiState {
     senders: HashMap<u32, NdiRawSender>,
 }
 
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[cfg(all(
+    feature = "ndi-output",
+    any(target_os = "windows", target_os = "linux")
+))]
 impl NdiState {
     fn new() -> anyhow::Result<Self> {
         #[cfg(target_os = "windows")]
@@ -6388,7 +6421,10 @@ impl NdiState {
     }
 }
 
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[cfg(all(
+    feature = "ndi-output",
+    any(target_os = "windows", target_os = "linux")
+))]
 impl Drop for NdiState {
     fn drop(&mut self) {
         for sender in self.senders.values() {
@@ -6399,7 +6435,7 @@ impl Drop for NdiState {
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "ndi-output"))]
 fn load_ndi_runtime_module_windows() -> anyhow::Result<()> {
     let mut missing_checked = 0_u32;
     let mut load_errors = Vec::new();
@@ -6438,7 +6474,7 @@ fn load_ndi_runtime_module_windows() -> anyhow::Result<()> {
     )
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "ndi-output"))]
 fn ndi_library_candidates_windows() -> Vec<PathBuf> {
     let mut candidates = Vec::new();
     if let Ok(raw) = std::env::var("BROWSER_PORT_NDI_LIBRARY_PATH") {
@@ -7422,14 +7458,26 @@ impl Drop for NdiState {
     }
 }
 
-#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(
+    target_os = "macos",
+    all(
+        feature = "ndi-output",
+        any(target_os = "windows", target_os = "linux")
+    )
+)))]
 struct NdiState;
 
-#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(
+    target_os = "macos",
+    all(
+        feature = "ndi-output",
+        any(target_os = "windows", target_os = "linux")
+    )
+)))]
 impl NdiState {
     #[allow(dead_code)]
     fn new() -> anyhow::Result<Self> {
-        bail!("NDI is not available on this platform")
+        bail!("NDI is not available in this build")
     }
 
     fn ensure_sender(&mut self, _player_id: u32) -> bool {

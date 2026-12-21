@@ -93,8 +93,17 @@ BROWSER_PORT_RELAY_AGENT="$PWD/agent/target/debug/browser-port" \
   tests/background-assignment.test.mjs
 ```
 
-Ensure the built Agent can locate its bundled runtime library. The test
-checks synthetic packets (not video decoding or built-in browser capture).
+On Linux a relay-only build avoids the proprietary NDI dependency:
+```sh
+cargo build --manifest-path agent/Cargo.toml --locked --no-default-features --bin browser-port
+BROWSER_PORT_RELAY_AGENT="$PWD/agent/target/debug/browser-port" \
+  BROWSER_PORT_RELAY_ONLY_AGENT="$PWD/agent/target/debug/browser-port" \
+  node --test tests/background-assignment.test.mjs
+```
+The second variable specifically tests an NDI-disabled build, including
+refusal to turn on NDI even if availability is overridden. For normal
+builds ensure the runtime libraries are reachable. These tests check
+synthetic packets, not browser capture or native video output.
 For a paced two-deck synthetic load comparison (real Agent, simulated Chrome
 Port; no encoder or decoder), opt in separately:
 

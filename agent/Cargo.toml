@@ -6,6 +6,9 @@ authors = ["browser-port contributors"]
 license = "AGPL-3.0-only"
 
 [features]
+default = ["ndi-output"]
+# Preserve normal packages; relay-only Linux/Windows can omit the proprietary SDK.
+ndi-output = ["dep:ndi"]
 cargo-clippy = []
 
 [dependencies]
@@ -29,7 +32,7 @@ objc = "0.2"
 libc = "0.2"
 
 [target.'cfg(any(target_os = "windows", target_os = "linux"))'.dependencies]
-ndi = "0.1.2"
+ndi = { version = "0.1.2", optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 image = { version = "0.25", default-features = false, features = ["png"] }

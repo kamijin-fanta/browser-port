@@ -2013,6 +2013,19 @@ fn role_name(role: Role) -> &'static str {
     }
 }
 
+// No proprietary library is linked by the Linux/Windows relay-only
+// build. Environment overrides cannot advertise a missing output.
+#[cfg(all(
+    not(feature = "ndi-output"),
+    any(target_os = "windows", target_os = "linux")
+))]
+fn detect_ndi_runtime() -> bool {
+    false
+}
+#[cfg(not(all(
+    not(feature = "ndi-output"),
+    any(target_os = "windows", target_os = "linux")
+)))]
 fn detect_ndi_runtime() -> bool {
     if let Ok(raw) = env::var("BROWSER_PORT_NDI_AVAILABLE") {
         let normalized = raw.trim().to_ascii_lowercase();
@@ -2056,7 +2069,7 @@ fn detect_ndi_runtime() -> bool {
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "ndi-output"))]
 fn ndi_library_candidates_windows() -> Vec<String> {
     let mut candidates = Vec::new();
     if let Ok(raw) = env::var("BROWSER_PORT_NDI_LIBRARY_PATH") {
