@@ -463,3 +463,11 @@ profile and leaves the Chrome sandbox enabled by default. The disposable
 GitHub-hosted runner explicitly opts out of the Chrome sandbox for this
 local synthetic fixture only; do not opt out on a normal workstation.
 This is a functional test, not a benchmark, DRM test, or YouTube ad test.
+CI repeats with `BROWSER_PORT_CHROME_CLOCK_PROBE=1` in a fresh profile,
+separate from the control/navigation test so the extra observation
+time cannot change its media positions. This mode records two bounded
+17-second fixed PCM scopes, stationary and with four tab activations.
+It reports adjacent sample-clock gaps over 2 ms, longest observed
+runs, and scoped retirement reasons; it does not concatenate distinct
+generations, guarantee a full Rust alignment result, or measure a
+physical audio output.

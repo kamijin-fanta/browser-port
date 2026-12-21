@@ -73,7 +73,11 @@ jobs:
           PUPPETEER_CACHE_DIR: ${{ runner.temp }}/browserport-chrome
           BROWSER_PORT_REAL_CHROME_AGENT: ${{ github.workspace }}/agent/target/debug/browser-port
           BROWSER_PORT_CHROME_NO_SANDBOX: '1'
-        run: xvfb-run -a npm test
+        run: |
+          status=0
+          xvfb-run -a npm test || status=$?
+          BROWSER_PORT_CHROME_CLOCK_PROBE=1 xvfb-run -a npm test || status=$?
+          exit "$status"
 
   build:
     # Routine pushes to the integration branch only exercise extension and relay smoke.

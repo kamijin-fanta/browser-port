@@ -15,6 +15,7 @@ import puppeteer from 'puppeteer';
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const extensionDir = join(root, 'extention');
 const binary = process.env.BROWSER_PORT_REAL_CHROME_AGENT;
+const clockProbe = process.env.BROWSER_PORT_CHROME_CLOCK_PROBE === '1';
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 async function until(read, label, ms = 12_000) {
@@ -325,7 +326,8 @@ async function staleGrantRejected(address,grant) {
   } finally {c.ws.close();}
 }
 
-test('real Chrome toolbar assignment, live settings, A/B WebCodecs PCM, native controls and resource/document replacement', {
+test(clockProbe ? 'real Chrome fixed A/B audio continuity and tab focus'
+  : 'real Chrome toolbar assignment, live settings, A/B WebCodecs PCM, native controls and resource/document replacement', {
   skip: !binary, timeout: 150000,
 }, async t => {
   const dir=await mkdtemp(join(tmpdir(),'browserport-chrome-fixture-'));
@@ -395,31 +397,34 @@ test('real Chrome toolbar assignment, live settings, A/B WebCodecs PCM, native c
   popup=await popupFor(browser,extension,b);
   await assign(popup,2);
   await closePopup(popup);
-  // Measure the original two playing documents before any settings,
-  // seek, replacement or navigation. The only action in phase two is
-  // activation, and no new browser document is required for the probe.
-  const retirements=[[],[]];
-  for(const [i,page] of [a,b].entries()){
-    page.on('console',m=>{
-      const match=/^\[BrowserPort\] Audio watch retired: ([a-z-]+)$/.exec(m.text());
-      if(match && retirements[i].length<32) retirements[i].push(match[1]);
-    });
-  }
-  const boundedFocus=async i=>{
-    let timeout;
-    try {
-      await Promise.race([(i%2===0?a:b).bringToFront(),
-        new Promise((_,reject)=>{timeout=setTimeout(()=>reject(new Error('Tab activation timed out')),4000);})]);
-    } finally {clearTimeout(timeout);}
-  };
-  for(const [label,focus] of [
-    ['Stationary foreground B',null],
-    ['Four A/B tab focus changes',boundedFocus],
-  ]){
-    await until(async()=> (await sourceList(address,'audio')).sources.length===2,label+' A/B audio sources');
-    retirements.forEach(x=>x.length=0);
-    await measureFixedAudio(t,address,label,focus);
-    t.diagnostic(label+' retirements (A/B): '+JSON.stringify(retirements));
+  if(clockProbe){
+    // Measure the original two playing documents before any settings,
+    // seek, replacement or navigation. The only action in phase two is
+    // activation, and no new browser document is required for the probe.
+    const retirements=[[],[]];
+    for(const [i,page] of [a,b].entries()){
+      page.on('console',m=>{
+        const match=/^\[BrowserPort\] Audio watch retired: ([a-z-]+)$/.exec(m.text());
+        if(match && retirements[i].length<32) retirements[i].push(match[1]);
+      });
+    }
+    const boundedFocus=async i=>{
+      let timeout;
+      try {
+        await Promise.race([(i%2===0?a:b).bringToFront(),
+          new Promise((_,reject)=>{timeout=setTimeout(()=>reject(new Error('Tab activation timed out')),4000);})]);
+      } finally {clearTimeout(timeout);}
+    };
+    for(const [label,focus] of [
+      ['Stationary foreground B',null],
+      ['Four A/B tab focus changes',boundedFocus],
+    ]){
+      await until(async()=> (await sourceList(address,'audio')).sources.length===2,label+' A/B audio sources');
+      retirements.forEach(x=>x.length=0);
+      await measureFixedAudio(t,address,label,focus);
+      t.diagnostic(label+' retirements (A/B): '+JSON.stringify(retirements));
+    }
+    return;
   }
 
   let w=await dualEvidence(t,address,null,'extension-owned');
