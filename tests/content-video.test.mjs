@@ -9,6 +9,7 @@ assert.ok(source.endsWith(entry));
 
 function fixture() {
   const accepted = [];
+  let clockMs = 0;
   class Frame {
     constructor(_video, { timestamp }) { this.timestamp = timestamp; }
     close() {}
@@ -21,7 +22,7 @@ function fixture() {
     chrome: { runtime: { onMessage: { addListener() {} }, sendMessage: () => Promise.resolve() } },
     VideoFrame: Frame,
     WebSocket: { OPEN: 1 },
-    performance: { now: () => 1 },
+    performance: { now: () => clockMs },
     setTimeout: () => 1,
     clearTimeout() {},
     accepted: (pts, key) => accepted.push([pts, key]),
@@ -37,10 +38,11 @@ function fixture() {
     track: timestamp => encodeVideoFrame(new VideoFrame(null, { timestamp })),
     seeking: value => { videoElement.seeking = value; onPlaybackEvent({ type: value ? 'seeking' : 'seeked' }); },
     queue: size => { encoder.encodeQueueSize = size; },
+    interval: frames => { ENCODE.keyframeInterval = frames; },
   };
 }`;
   runInNewContext(source.slice(0, -entry.length) + inject, ctx);
-  return { ...ctx.video, accepted };
+  return { ...ctx.video, accepted, clock: ms => { clockMs = ms; } };
 }
 
 test('callback clock restarts on a natural wrap without changing the other player', () => {
@@ -67,6 +69,46 @@ test('explicit seek skips intermediate frames and keeps the new key frame throug
   a.callback(4.08);
   a.callback(4.09);
   assert.deepEqual(a.accepted, [[3_000_000, true], [4_080_000, true]]);
+});
+
+test('5 fps source gets independent keyframes within two seconds despite a 120-frame setting', () => {
+  const a = fixture(), b = fixture();
+  for (let i = 0; i <= 22; i++) {
+    a.clock(i * 200);
+    a.callback(i / 5);
+  }
+  b.clock(4000);
+  b.callback(0);
+  assert.deepEqual(a.accepted.filter(([, key]) => key), [[0, true], [2_000_000, true], [4_000_000, true]]);
+  assert.deepEqual(b.accepted, [[0, true]]);
+});
+
+test('short frame interval remains honored and resets after a forced keyframe', () => {
+  const a = fixture();
+  a.interval(3);
+  a.callback(0);
+  a.callback(0.04);
+  a.callback(0.08);
+  a.callback(0.12);
+  a.seeking(true);
+  a.seeking(false);
+  a.callback(5);
+  a.callback(5.04);
+  a.callback(5.08);
+  a.callback(5.12);
+  assert.deepEqual(a.accepted.filter(([, key]) => key), [[0,true],[120_000,true],[5_000_000,true],[5_120_000,true]]);
+});
+
+test('overdue time survives queue pressure and slow playback uses wall time', () => {
+  const a = fixture();
+  a.callback(0);
+  a.clock(2000);
+  a.queue(3);
+  a.callback(0.2);
+  a.clock(2200);
+  a.queue(0);
+  a.callback(0.24);
+  assert.deepEqual(a.accepted, [[0,true],[240_000,true]]);
 });
 
 test('changing the callback clock does not throttle against the previous clock', () => {
@@ -194,6 +236,7 @@ test('a late track frame is closed but never fed to a replacement encoder', asyn
   }
   const ctx = {
     console, MediaStreamTrackProcessor,
+    performance: { now: () => 1 },
     window: { MediaStreamTrackProcessor, addEventListener() {} },
     document: { body: {}, addEventListener() {} },
     MutationObserver: class { observe() {} },

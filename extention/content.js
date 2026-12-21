@@ -75,7 +75,10 @@ if (!window.__BrowserPort_listener) {
   let lastEncodedTimestampUs = null;
   let callbackClockIsMedia = null;
   let callbackSeekCompleted = false;
-  let frameCounter = 0;
+  // A count-only GOP can starve a newly attached viewer on low-FPS tabs.
+  const MAX_KEYFRAME_GAP_MS = 2000;
+  let framesSinceKeyframe = 0;
+  let lastKeyframeAtMs = null;
   let lastDecoderConfigSig = null;
   let pendingDecoderConfig = null;
   let activeEncoderConfig = null;
@@ -1090,7 +1093,8 @@ if (!window.__BrowserPort_listener) {
     lastEncodedTimestampUs = null;
     callbackClockIsMedia = null;
     callbackSeekCompleted = false;
-    frameCounter = 0;
+    framesSinceKeyframe = 0;
+    lastKeyframeAtMs = null;
     lastDecoderConfigSig = null;
     pendingDecoderConfig = {
       codec: config.codec,
@@ -1786,10 +1790,22 @@ if (!window.__BrowserPort_listener) {
       && (timestampUs - lastEncodedTimestampUs) < minIntervalUs;
     if (shouldThrottle) return;
 
-    const keyFrame = forceNextKeyframe || (frameCounter % ENCODE.keyframeInterval === 0);
+    // Keep the user-selected frame interval as an upper bound, but also
+    // cap elapsed time. A 5 fps source with the default 120-frame GOP
+    // would otherwise take up to 24 s to join, longer than a scoped watch.
+    // Use monotonic time: media clocks can seek, loop or play at other rates.
+    const nowMs = performance.now();
+    const keyFrame = forceNextKeyframe || lastKeyframeAtMs === null
+      || framesSinceKeyframe >= ENCODE.keyframeInterval
+      || nowMs - lastKeyframeAtMs >= MAX_KEYFRAME_GAP_MS;
     encoder.encode(frame, { keyFrame });
     forceNextKeyframe = false;
-    frameCounter += 1;
+    if (keyFrame) {
+      lastKeyframeAtMs = nowMs;
+      framesSinceKeyframe = 1;
+    } else {
+      framesSinceKeyframe += 1;
+    }
     lastEncodedTimestampUs = timestampUs;
   }
 
@@ -2096,7 +2112,8 @@ if (!window.__BrowserPort_listener) {
     lastEncodedTimestampUs = null;
     callbackClockIsMedia = null;
     callbackSeekCompleted = false;
-    frameCounter = 0;
+    framesSinceKeyframe = 0;
+    lastKeyframeAtMs = null;
     forceNextKeyframe = false;
 
     if (!keepPlayerId) {

@@ -317,3 +317,13 @@ is not a playback grant; local playback control continues to require
 an explicit separate, current video permission. Do not include it in
 copied user summaries or telemetry. Only the local connection gets
 correlation labels; no URL, title or media payload is encoded in the label.
+
+### Live keyframe cadence
+
+The content encoder keeps the configured keyframe interval as a frame-count
+ceiling, but requests an independent keyframe after at most two seconds of
+monotonic elapsed time on the next accepted frame. This prevents a 5 fps tab
+from waiting 24 seconds with the default 120-frame interval. Backpressure,
+a stalled frame source, or an encoder error can delay actual delivery; this
+is not a promise of a new picture while the source is stalled. Seek and
+source replacement still force their own keyframes.
