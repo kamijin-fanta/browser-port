@@ -374,3 +374,38 @@ then +2.02 / -2.97 after 30→5 Mbps encoder reconfiguration; and
 +2.00 / -2.96 after relay→direct. Each step decoded 16 frames per deck.
 No account, real keychain, ordinary extension or Agent was used.
 This checks the local fixture, not 60 fps load or YouTube advertising.
+
+### YouTube advertisement boundary (native Chrome, 2026-12-21)
+
+In dedicated Chrome for Testing on Apple Silicon, a public YouTube MV
+was decoded at 1920x1080 (16 fresh H.264 frames) and matched to a local
+reference at -0.13 s (score 0.985); after a toolbar seek, -0.10 s
+(score 0.834). The extension-owned loopback relay worked with page local
+network access denied. A capture begun around preroll initially returned
+silent PCM; a fresh Watch during content restored it. A subsequent
+normal-content run of the ad-aware candidate matched after seek at
+-0.09 s (score 0.976). The actual site's advertising schedule could not
+be deterministically repeated.
+
+For deterministic native Chrome acceptance, a loopback synthetic video
+fixture simulated the YouTube player class transitions (test-only host
+override). Assignment during a simulated advertisement reports
+"広告終了待ち", creates no source/control grant, and waits without
+publishing ad media. On end, it binds new scopes; during a midroll,
+retire both sources and the control token but retain an unchanged live
+MediaStream/audio graph. A fresh captureStream of the same still-playing
+element reproduced silent PCM; keeping the graph resolved it. If the
+element, source, stream or live track identity changed, use a fresh bind.
+No ad data is sent while held; a different page or explicit stop cannot
+resurrect an old capture or grant.
+
+Native synthetic test: initial hold 0/0 source counts; after end, same
+media video/audio pair, 16 decoded frames, +2.02 s vs +2.00 (score
+0.918). Midroll 0/0 sources; after end, logged reuse of live graph,
+new Video Watch generation 2 (16 decoded frames), +2.02 s (score 0.970).
+No repeated selection or page-local network access required. This is a
+controlled actual-Chrome class-boundary test, not proof that every real
+YouTube ad variant has the same behavior. Mock tests cover initial and
+transient ads, previous media/permission retirement, navigation to a new
+ad, unrelated deck preservation and an explicit stop. 62 Node tests
+passed, two optional load/live-agent cases skipped.

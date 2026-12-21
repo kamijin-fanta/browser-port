@@ -6,7 +6,7 @@ import { runInNewContext } from 'node:vm';
 const source = readFileSync(new URL('../extention/content.js', import.meta.url), 'utf8');
 const entry = '  consumePendingSearchRequest();\n}';
 
-function fixture() {
+function fixture(youtube = false) {
   const events = new Map();
   const messages = [];
   const frames = [];
@@ -15,6 +15,9 @@ function fixture() {
   const videoTracks = [];
   const timers = new Map();
   const intervals = new Map();
+  const observers = [];
+  let classes = "html5-video-player";
+  const moviePlayer = { getAttribute: () => classes };
   class RelaySocket {
     static OPEN = 1;
     static CONNECTING = 0;
@@ -28,6 +31,7 @@ function fixture() {
   let listener, starts = 0, closes = 0, tracksStopped = 0;
   const video = {
     readyState: 4, currentSrc: 'a.mp4',
+    closest: () => youtube ? moviePlayer : null,
     addEventListener(type, handler) { if (type === 'loadeddata') delayed.push(handler); },
     removeEventListener() {},
     captureStream() {
@@ -51,11 +55,11 @@ function fixture() {
     setInterval(fn) { const id = Symbol(); intervals.set(id, fn); return id; },
     clearInterval(id) { intervals.delete(id); },
     fireInterval(id) { intervals.get(id)?.(); },
-    location: { href: 'https://example.test/video' },
+    location: { href: youtube ? 'https://www.youtube.com/watch?v=fixture' : 'https://example.test/video' },
     started() { starts++; },
     window: { addEventListener(name, handler) { events.set(name, handler); } },
-    document: { body: {}, querySelector: () => selectedVideo, addEventListener() {} },
-    MutationObserver: class { observe() {} },
+    document: { body: {}, querySelector: () => selectedVideo, addEventListener(name, handler) { events.set(name, handler); } },
+    MutationObserver: class { constructor(callback) { this.callback=callback; observers.push(this); } observe(target) {this.target=target;} disconnect() {this.disconnected=true;} },
     chrome: { runtime: {
       onMessage: { addListener(fn) { listener = fn; } },
       async sendMessage(msg) { messages.push(msg); },
@@ -108,6 +112,11 @@ function fixture() {
     globalThis.reconnect = () => connectWebSocket();
     globalThis.statusHeartbeat = () => fireInterval(statusTimer);
     globalThis.stubEncoder = () => { maybeStartEncoding = () => {}; };
+    globalThis.bindAd = () => observeYouTubeAdCapture(videoElement, currentCaptureId);
+    globalThis.mediaCurrent = () => capturedVideoIsCurrent(videoElement);
+    globalThis.recapturePending = () => recaptureTimer;
+    globalThis.videoEvent = () => onPlaybackEvent({type:'timeupdate',currentTarget:video});
+    globalThis.adHeld = () => youtubeAdHold;
   }`, ctx);
   const request = (message) => {
     let response;
@@ -115,6 +124,7 @@ function fixture() {
     return response;
   };
   return { ctx, events, messages, frames, delayed, video, request, sockets, timers, intervals, videoTracks,
+    observers, classes: value => { classes = value; },
     select: value => { selectedVideo = value; },
     starts: () => starts, closes: () => closes, tracksStopped: () => tracksStopped };
 }
@@ -377,4 +387,133 @@ test('the status heartbeat cannot turn a disconnected relay back to capturing', 
   assert.equal(f.messages.at(-1).status, 'capturing');
   assert.equal(replacement.sent.at(-1).type, 'status');
   assert.equal(replacement.sent.at(-1).playerId, 1);
+});
+
+test('YouTube assignment made during pre-roll waits without opening a media path, then binds the content', () => {
+  const f=fixture(true);
+  f.classes('html5-video-player ad-showing');
+  f.ctx.stubEncoder();
+  assert.equal(f.request({type:'PREPARE_CAPTURE',captureId:'ad'}).ok,true);
+  const started=f.request({type:'START_CAPTURE',captureId:'ad',playerId:1});
+  assert.equal(started.ok,true);
+  assert.equal(started.waitingForAd,true);
+  assert.equal(started.mediaId,null);
+  assert.equal(f.videoTracks.length,0);
+  assert.equal(f.sockets.length,0);
+  assert.equal(f.ctx.mediaCurrent(),false);
+  assert.equal(f.messages.at(-1).status,'waiting-ad');
+  const obs=f.observers.at(-1);
+  f.classes('html5-video-player');
+  obs.callback([{oldValue:'html5-video-player ad-showing'}]);
+  const timer=f.ctx.recapturePending();
+  assert.ok(timer);
+  f.ctx.videoEvent();
+  obs.callback([{oldValue:'html5-video-player'}]);
+  assert.equal(f.ctx.recapturePending(),timer,'video/class events do not indefinitely postpone the fresh binding');
+  f.timers.get(timer)();
+  assert.equal(obs.disconnected,true);
+  assert.equal(f.videoTracks.length,1);
+  assert.equal(f.sockets.length,1);
+  assert.equal(f.ctx.adHeld(),false);
+  assert.equal(f.ctx.mediaCurrent(),true);
+  assert.equal(typeof f.ctx.retained().media,'string');
+});
+
+test('YouTube mid-roll retires all prior scopes, then recaptures once or never after stop', () => {
+  for (const transient of [false,true]) {
+    const f=fixture(true);
+    f.ctx.attachCapture('old');
+    f.ctx.configuredCapture();
+    f.ctx.stubEncoder();
+    f.ctx.bindAd();
+    const obs=f.observers.at(-1);
+    if (!transient) {
+      f.classes('html5-video-player ad-interrupting');
+      assert.equal(f.ctx.mediaCurrent(),false,'ad boundary checked before observer delivery');
+      obs.callback([{oldValue:'html5-video-player'}]);
+      assert.equal(f.ctx.recapturePending(),null);
+      f.classes('html5-video-player');
+    }
+    obs.callback([{oldValue:'html5-video-player ad-interrupting'}]);
+    assert.equal(f.ctx.adHeld(),true);
+    assert.equal(f.ctx.mediaCurrent(),false);
+    const old=f.ctx.retained();
+    assert.equal(old.media,null);
+    assert.equal(old.key,null);
+    assert.equal(old.audio,true, "hold keeps the live graph, not its old scope");
+    assert.equal(old.grant,false);
+    assert.equal(old.scopes,false);
+    assert.equal(old.encoderCloses,1);
+    assert.ok(f.frames.some(m=>m.type==='video-source-v1'&&m.state==='stop'));
+    const timer=f.ctx.recapturePending();
+    assert.ok(timer);
+    if (transient) {
+      assert.equal(f.request({type:'STOP_CAPTURE',captureId:'old'}).ok,true);
+      assert.equal(f.ctx.recapturePending(),null);
+      obs.callback([{oldValue:'html5-video-player ad-showing'}]);
+      assert.equal(f.ctx.recapturePending(),null,'stale observer cannot resurrect a stopped assignment');
+    } else {
+      f.ctx.instrumentStart();
+      f.timers.get(timer)();
+      assert.equal(f.starts(),1);
+      assert.equal(obs.disconnected,true);
+      obs.callback([{oldValue:'html5-video-player ad-showing'}]);
+      assert.equal(f.ctx.recapturePending(),null,'stale observer cannot recapture a fresh assignment');
+    }
+  }
+});
+
+test('same live video and audio stream are retained across a mid-roll with new scopes', () => {
+  const f=fixture(true);
+  f.ctx.stubEncoder();
+  assert.equal(f.request({type:'PREPARE_CAPTURE',captureId:'live'}).ok,true);
+  assert.equal(f.request({type:'START_CAPTURE',captureId:'live',playerId:1}).ok,true);
+  f.sockets[0].readyState=1;
+  f.ctx.configuredCapture();
+  const old=f.ctx.retained().media;
+  const obs=f.observers.at(-1);
+  f.classes('html5-video-player ad-showing');
+  obs.callback([{oldValue:'html5-video-player'}]);
+  assert.equal(f.ctx.retained().audio,true);
+  assert.equal(f.ctx.retained().media,null);
+  f.classes('html5-video-player');
+  obs.callback([{oldValue:'html5-video-player ad-showing'}]);
+  const timer=f.ctx.recapturePending();
+  assert.ok(timer);
+  f.timers.get(timer)();
+  assert.equal(f.videoTracks.length,1,'no repeated captureStream call');
+  assert.equal(f.tracksStopped(),0);
+  assert.equal(f.ctx.retained().audio,true);
+  assert.notEqual(f.ctx.retained().media,old);
+  assert.equal(f.ctx.retained().grant,false);
+  assert.equal(f.ctx.mediaCurrent(),true);
+});
+
+test('navigation to another ad replaces the retired hold observer and does not inherit media', () => {
+  const f=fixture(true);
+  f.classes('html5-video-player ad-showing');
+  f.ctx.stubEncoder();
+  assert.equal(f.request({type:'PREPARE_CAPTURE',captureId:'nav'}).ok,true);
+  assert.equal(f.request({type:'START_CAPTURE',captureId:'nav',playerId:1}).waitingForAd,true);
+  const old=f.observers.at(-1);
+  f.events.get('yt-navigate-start')();
+  assert.equal(old.disconnected,true);
+  f.ctx.location.href='https://www.youtube.com/watch?v=newfixture';
+  f.events.get('yt-navigate-finish')();
+  const timer=f.ctx.recapturePending();
+  assert.ok(timer,'new ad captures its own state instead of waiting on an old observer');
+  f.timers.get(timer)();
+  assert.equal(f.ctx.adHeld(),true);
+  assert.equal(f.videoTracks.length,0);
+  assert.equal(f.ctx.retained().media,null);
+  const next=f.observers.at(-1);
+  assert.notEqual(next,old);
+  f.classes('html5-video-player');
+  next.callback([{oldValue:'html5-video-player ad-showing'}]);
+  const resume=f.ctx.recapturePending();
+  assert.ok(resume);
+  f.timers.get(resume)();
+  assert.equal(f.ctx.adHeld(),false);
+  assert.equal(f.videoTracks.length,1);
+  assert.ok(f.ctx.retained().media);
 });

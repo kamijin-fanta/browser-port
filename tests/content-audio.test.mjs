@@ -269,7 +269,7 @@ test('repeated faulty track clocks retire old scope and switch once to WebAudio'
   assert.equal(f.graphSwitches(),1);
 });
 
-test('a transient YouTube ad closes scoped PCM but does not change legacy playback', () => {
+test('a transient YouTube ad closes scoped PCM and an active ad sends no legacy PCM', () => {
   const f = scopedFixture(true);
   f.enable();
   f.packet();
@@ -282,8 +282,9 @@ test('a transient YouTube ad closes scoped PCM but does not change legacy playba
   assert.equal(states(f.count).at(-1), 'pcm');
   f.tick(201);
   f.classes('html5-video-player ad-interrupting');
+  const before = f.count.length;
   f.packet();
-  assert.deepEqual(states(f.count).slice(-2), ['pcm', 'pcm']);
+  assert.equal(f.count.length, before, 'even legacy audio must not publish the ad');
 });
 
 

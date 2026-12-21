@@ -65,6 +65,8 @@ if (!window.__BrowserPort_listener) {
   let nativePlaybackSupported = false;
   let nativeGrant = null;
   let youtubeNavigationPending = false;
+  let youtubeAdCaptureObserver = null;
+  let youtubeAdHold = false;
   let nativePlaybackPending = null;
   let announcedVideoEncoder = null;
   let currentPlayerId = null;
@@ -163,7 +165,7 @@ if (!window.__BrowserPort_listener) {
           cleanup();
           currentCaptureId = null;
         }
-        sendResponse({ ok: started, mediaId: started ? controlMediaId : null });
+        sendResponse({ ok: started, mediaId: started ? controlMediaId : null, ...(started && youtubeAdHold ? { waitingForAd: true } : {}) });
         return false;
       }
       case 'GRANT_NATIVE_PLAYBACK':
@@ -235,12 +237,13 @@ if (!window.__BrowserPort_listener) {
 
   function scheduleRecapture() {
     const captureId = currentCaptureId;
-    if (!isCurrentCapture(captureId) || youtubeNavigationPending) return;
+    if (!isCurrentCapture(captureId) || youtubeNavigationPending || (youtubeAdHold && findVideo() === videoElement && youtubeAdShowing(findVideo()))) return;
     cancelScheduledRecapture();
     const timer = setTimeout(() => {
       if (recaptureTimer !== timer) return;
       recaptureTimer = null;
-      if (!isCurrentCapture(captureId) || youtubeNavigationPending) return;
+      if (!isCurrentCapture(captureId) || youtubeNavigationPending || (youtubeAdHold && findVideo() === videoElement && youtubeAdShowing(findVideo()))) return;
+      if (youtubeAdHold && resumeCurrentMediaAfterAd()) return;
       console.log('[BrowserPort] Recapturing after video change');
       cleanup(true, true); // keepPlayerId = true, keepWebSocket = true
       startCapture();
@@ -263,6 +266,7 @@ if (!window.__BrowserPort_listener) {
   document.addEventListener('yt-navigate-start', () => {
     if (!isYouTube()) return;
     youtubeNavigationPending = true;
+    stopYouTubeAdCaptureObserver();
     preparedCapture = null;
     cancelScheduledRecapture();
     // YouTube may keep the old URL, video and MediaSource during a route
@@ -456,7 +460,7 @@ if (!window.__BrowserPort_listener) {
   }
 
   function ensureCaptureForPlayback(reason) {
-    if (!captureActive || !currentPlayerId || youtubeNavigationPending) return;
+    if (!captureActive || !currentPlayerId || youtubeNavigationPending || youtubeAdHold || youtubeAdShowing(videoElement)) return;
     if (!videoElement) {
       scheduleRecapture();
       return;
@@ -494,7 +498,7 @@ if (!window.__BrowserPort_listener) {
   }
 
   function capturedVideoIsCurrent(video) {
-    return documentActive && !youtubeNavigationPending
+    return documentActive && !youtubeNavigationPending && !youtubeAdHold && !youtubeAdShowing(video)
       && video && video === videoElement && findVideo() === video
       && getVideoSrc(video) === lastVideoSrc && video.srcObject === lastVideoStream;
   }
@@ -546,6 +550,101 @@ if (!window.__BrowserPort_listener) {
 
   function youtubeControlPlayer(video) {
     return video?.closest?.('#movie_player') ?? null;
+  }
+
+  function youtubeAdShowing(video) {
+    return isYouTube() && youtubeAdClass(youtubeControlPlayer(video)?.getAttribute?.('class'));
+  }
+
+  function stopYouTubeAdCaptureObserver() {
+    youtubeAdCaptureObserver?.disconnect();
+    youtubeAdCaptureObserver = null;
+    youtubeAdHold = false;
+  }
+
+  // Ads can reuse the same video element, URL and MediaSource. A captured
+  // audio track can stay silent after the ad even though video is valid.
+  // Do not send the ad or retain any control permission: wait for the
+  // class to clear and bind a fresh capture of the now-playing content.
+  function observeYouTubeAdCapture(video, captureId) {
+    stopYouTubeAdCaptureObserver();
+    const player = isYouTube() ? youtubeControlPlayer(video) : null;
+    if (!player) return;
+    const page = location.href;
+    youtubeAdHold = youtubeAdShowing(video);
+    if (youtubeAdHold) console.log('[BrowserPort] Waiting for YouTube ad to end');
+    const observer = new MutationObserver(records => {
+      if (youtubeAdCaptureObserver !== observer || !isCurrentCapture(captureId)
+        || youtubeNavigationPending || videoElement !== video || location.href !== page) return;
+      const showing = youtubeAdShowing(video);
+      const crossed = records.some(record => youtubeAdClass(record.oldValue));
+      if (!showing && !crossed && !youtubeAdHold) return;
+      if (!youtubeAdHold) {
+        youtubeAdHold = true;
+        console.log('[BrowserPort] YouTube ad boundary: retiring capture');
+        controlMediaId = null;
+        watchMediaKey = null;
+        retireVideoSource();
+        stopTrackProcessor();
+        // The current stream/graph may survive a mid-roll. Stopping and
+        // recapturing a still-playing element can starve the new audio
+        // track on real Chrome. Suppress every outgoing ad packet, but
+        // keep the live graph until the exact post-ad source is checked.
+        retireAudioSource();
+        if (audioFallbackTimer) {
+          clearTimeout(audioFallbackTimer);
+          audioFallbackTimer = null;
+        }
+        if (frameCallbackHandle !== null) {
+          if (typeof video.cancelVideoFrameCallback === 'function') video.cancelVideoFrameCallback(frameCallbackHandle);
+          else clearTimeout(frameCallbackHandle);
+          frameCallbackHandle = null;
+        }
+        const old = encoder;
+        encoder = null;
+        if (old && old.state !== 'closed') old.close();
+        reportStatus('waiting-ad');
+      }
+      if (showing) cancelScheduledRecapture();
+      else if (recaptureTimer === null) {
+        console.log('[BrowserPort] YouTube ad ended: binding fresh content');
+        scheduleRecapture();
+      }
+    });
+    youtubeAdCaptureObserver = observer;
+    observer.observe(player, { attributes: true, attributeFilter: ['class'], attributeOldValue: true });
+  }
+
+  function bindFreshWatchMedia() {
+    controlMediaId = String(++controlMediaRevision);
+    try { watchMediaKey = globalThis.crypto?.randomUUID?.() ?? null; }
+    catch { watchMediaKey = null; }
+  }
+
+  function resumeCurrentMediaAfterAd() {
+    const video = findVideo();
+    // Initial pre-roll has no tracks. Changes in video/source, ended
+    // tracks or a replaced audio track require the ordinary fresh bind.
+    if (!youtubeAdHold || !video || video !== videoElement || youtubeAdShowing(video)
+      || video.readyState < 2 || video.ended || scopedAudioCapturePage !== location.href
+      || getVideoSrc(video) !== lastVideoSrc || video.srcObject !== lastVideoStream
+      || !mediaStream || !videoTrack || videoTrack.readyState === 'ended'
+      || !mediaStream.getVideoTracks().includes(videoTrack)
+      || (mediaStream.getAudioTracks()[0] ?? null) !== audioTrack
+      || audioTrack?.readyState === 'ended') return false;
+    console.log('[BrowserPort] YouTube ad ended: reusing live media graph');
+    youtubeAdHold = false;
+    bindFreshWatchMedia();
+    retireAudioSource();
+    forceNextKeyframe = true;
+    startPlaybackReporter();
+    if (audioCaptureMode === 'track') {
+      lastAudioChunkWallMs = performance.now();
+      scheduleAudioFallbackCheck();
+    }
+    connectWebSocket();
+    maybeStartEncoding();
+    return true;
   }
 
   function youtubeControlBlocked(player) {
@@ -674,7 +773,13 @@ if (!window.__BrowserPort_listener) {
       scopedAudioCapturePage = location.href;
       audioTrack = null;
       attachVideoListeners(videoElement);
+      observeYouTubeAdCapture(video, captureId);
       startStatusReporter();
+      if (youtubeAdHold) {
+        // The assignment is reserved but no ad streams or grants exist.
+        reportStatus('waiting-ad');
+        return true;
+      }
       if (captureStreamSupported) {
         mediaStream = video.captureStream?.(ENCODE.targetFps) || video.captureStream();
         const sourceStream = mediaStream;
@@ -713,11 +818,8 @@ if (!window.__BrowserPort_listener) {
 
       connectWebSocket();
       maybeStartEncoding();
-      controlMediaId = String(++controlMediaRevision);
-      // Independent opaque identity for the concrete media revision. If
-      // unavailable, old clients keep working without cross-watch linkage.
-      try { watchMediaKey = globalThis.crypto?.randomUUID?.() ?? null; }
-      catch { watchMediaKey = null; }
+      // Independent opaque identity for the concrete media revision.
+      bindFreshWatchMedia();
       startPlaybackReporter();
       return true;
     } catch (err) {
@@ -948,7 +1050,7 @@ if (!window.__BrowserPort_listener) {
   }
 
   function maybeStartEncoding() {
-    if (!videoElement || !webSocket || webSocket.readyState !== WebSocket.OPEN) return;
+    if (!videoElement || youtubeAdHold || youtubeAdShowing(videoElement) || !webSocket || webSocket.readyState !== WebSocket.OPEN) return;
     startAudioCapture();
     if (encoder && encoder.state !== 'closed') {
       sendDecoderConfig();
@@ -1120,7 +1222,7 @@ if (!window.__BrowserPort_listener) {
     const player = currentPlayerId;
     const capture = currentCaptureId;
     const current = () => encoder === instance && videoElement === video
-      && player === currentPlayerId && capture === currentCaptureId;
+      && player === currentPlayerId && capture === currentCaptureId && !youtubeAdHold && !youtubeAdShowing(video);
     const instance = new VideoEncoder({
       output: (chunk, metadata) => {
         if (current() && instance.state !== 'closed') handleEncodedChunk(chunk, metadata);
@@ -1771,6 +1873,7 @@ if (!window.__BrowserPort_listener) {
   }
 
   function sendAudioChunk(samples, sampleRate, currentTimeSec, sourceClockUs) {
+    if (youtubeAdHold || youtubeAdShowing(videoElement)) { retireAudioSource(); return; }
     if (!webSocket || webSocket.readyState !== WebSocket.OPEN) return;
     if (!currentPlayerId || !samples || samples.length === 0) return;
     if (!Number.isFinite(sampleRate) || sampleRate <= 0) return;
@@ -1818,7 +1921,7 @@ if (!window.__BrowserPort_listener) {
     }
     audioFallbackTimer = setTimeout(() => {
       audioFallbackTimer = null;
-      if (!videoElement || !captureActive) {
+      if (!videoElement || !captureActive || youtubeAdHold || youtubeAdShowing(videoElement)) {
         return;
       }
       if (videoElement.paused) {
@@ -1906,6 +2009,7 @@ if (!window.__BrowserPort_listener) {
   }
 
   function encodeVideoFrame(frame, forcedTimestampUs) {
+    if (youtubeAdHold || youtubeAdShowing(videoElement)) return;
     if (!encoder || encoder.state === 'closed') return;
     if (encoder.encodeQueueSize > 2) return;
 
@@ -1988,7 +2092,7 @@ if (!window.__BrowserPort_listener) {
     statusTimer = setInterval(() => {
       // Preserve connection errors while no socket can carry the stream.
       if (!captureActive || currentPlayerId === null || webSocket?.readyState !== WebSocket.OPEN) return;
-      reportStatus('capturing');
+      reportStatus(youtubeAdHold || youtubeAdShowing(videoElement) ? 'waiting-ad' : 'capturing');
     }, STATUS_REPORT_INTERVAL_MS);
   }
 
@@ -2062,6 +2166,10 @@ if (!window.__BrowserPort_listener) {
 
   function onPlaybackEvent(event) {
     if (event?.currentTarget && event.currentTarget !== videoElement) return;
+    if (youtubeAdHold || youtubeAdShowing(videoElement)) {
+      if (youtubeAdHold && !youtubeAdShowing(videoElement) && recaptureTimer === null) scheduleRecapture();
+      return;
+    }
     if (event?.type === 'emptied') clearNativeGrant();
     if (['pause', 'seeking', 'seeked', 'ratechange', 'ended', 'loadedmetadata', 'emptied'].includes(event?.type)) {
       retireAudioSource();
@@ -2180,6 +2288,7 @@ if (!window.__BrowserPort_listener) {
   }
 
   function cleanup(keepPlayerId = false, keepWebSocket = false) {
+    stopYouTubeAdCaptureObserver();
     cancelScheduledRecapture();
     stopReconnectTimer();
     if (connectTimeoutTimer && !keepWebSocket) {
@@ -2285,7 +2394,7 @@ if (!window.__BrowserPort_listener) {
 
   function reportStatus(status, error) {
     if (currentPlayerId === null) return;
-    const stats = buildStreamStats();
+    const stats = status === 'waiting-ad' ? null : buildStreamStats();
     chrome.runtime.sendMessage({
       type: 'STREAM_STATUS',
       playerId: currentPlayerId,

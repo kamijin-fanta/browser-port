@@ -369,6 +369,7 @@ async function handleAssignPlayer(tabId, playerId, pageUrl) {
     }
 
     candidate.mediaId = typeof started.mediaId === 'string' ? started.mediaId : null;
+    if (started.waitingForAd === true) candidate.status = 'waiting-ad';
     const displaced = [];
     for (const [id, assignment] of Object.entries(state.assignments)) {
       if (assignment.tabId === null || (Number(id) !== playerId && assignment.tabId !== tabId)) continue;
@@ -519,7 +520,10 @@ function handleStreamStatus(message, sender) {
     assignment.stats = normalizeStats(stats);
   }
 
-  if (status === 'error' || status === 'ended') {
+  if (status === 'waiting-ad') {
+    assignment.stats = null;
+    assignment.status = 'waiting-ad';
+  } else if (status === 'error' || status === 'ended') {
     console.log(`Player ${playerId} stream ${status}:`, error || '');
     state.assignments[playerId].status = status === 'error' ? 'error' : 'idle';
   } else if (status === 'capturing') {

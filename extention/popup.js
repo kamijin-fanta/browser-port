@@ -326,6 +326,9 @@ function getPlayerStatusLabel(status, isActive, isCurrentTab) {
   if (!isActive) {
     return { dotClass: 'is-idle', statusClass: '', text: '待機中' };
   }
+  if (status === 'waiting-ad') {
+    return { dotClass: 'is-idle', statusClass: '', text: '広告終了待ち' };
+  }
   if (status === 'error') {
     return { dotClass: 'is-error', statusClass: 'is-error', text: 'エラー' };
   }

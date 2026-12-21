@@ -830,3 +830,27 @@ test('extension relay two-deck sustained packet benchmark', {
     sendMs: p(sendCost), latencyMs: latency.map(p),
   }));
 });
+
+test('advertisement hold reserves only its assignment and refuses old playback until a new media is bound', async () => {
+  const f = await seeded();
+  const b = (await f.assignments())[2];
+  f.hook.message = (_tab, m) => m.type === 'START_CAPTURE'
+    ? { ok: true, mediaId: null, waitingForAd: true } : undefined;
+  assert.equal((await f.assign(13, 1)).success, true);
+  const held = (await f.assignments())[1];
+  assert.equal(held.status, 'waiting-ad');
+  assert.equal(held.mediaId, null);
+  assert.equal((await f.assignments())[2].captureId, b.captureId);
+  const cmd = {type:'CONTROL_PLAYER', playerId:1, tabId:13, pageUrl:page(13),
+    captureId:held.captureId, mediaId:'old', action:'pause'};
+  assert.equal((await f.request(cmd)).success,false);
+  const sender = {tab:{id:13}, documentId:'doc-13'};
+  await f.request({type:'STREAM_STATUS',playerId:1,captureId:held.captureId,
+    status:'capturing',mediaId:'new'},sender);
+  assert.equal((await f.request({...cmd,mediaId:'new'})).success,true);
+  await f.request({type:'STREAM_STATUS',playerId:1,captureId:held.captureId,
+    status:'waiting-ad',mediaId:null},sender);
+  assert.equal((await f.request({...cmd,mediaId:'new'})).success,false);
+  assert.equal((await f.assignments())[1].status,'waiting-ad');
+  assert.equal((await f.assignments())[2].captureId,b.captureId);
+});
