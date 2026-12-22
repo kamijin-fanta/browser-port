@@ -1093,7 +1093,7 @@ async fn handle_connection(
             "role": role_name(role),
             "connectionId": conn_id,
             "server": "browser-port",
-            "capabilities": { "videoWatchV1": true, "audioWatchV1": local && role == Role::BrowserPortExtension, "videoControlV1": local && role == Role::BrowserPortExtension },
+            "capabilities": { "videoWatchV1": true, "audioWatchV1": local && role == Role::BrowserPortExtension,  "videoControlV1": local && role == Role::BrowserPortExtension, "videoControlStateV1": local && role == Role::BrowserPortExtension },
         }),
     );
     if role == Role::BrowserPortExtension {
@@ -1313,7 +1313,7 @@ async fn handle_text_message(
         Role::BrowserPortExtension => {
             if matches!(
                 msg_type,
-                "video-control-grant-v1" | "video-control-result-v1"
+                "video-control-grant-v1" | "video-control-result-v1" | "video-control-state-v1"
             ) {
                 if local {
                     if let Some(player) = value["playerId"]
@@ -1324,8 +1324,10 @@ async fn handle_text_message(
                         let mut sources = sources.write().await;
                         if msg_type == "video-control-grant-v1" {
                             sources.grant(player, conn_id, value["token"].as_str(), conn_tx);
-                        } else {
+                        } else if msg_type == "video-control-result-v1" {
                             sources.resolve(player, conn_id, &value);
+                        } else {
+                            sources.observe_playback(player, conn_id, &value);
                         }
                     }
                 }

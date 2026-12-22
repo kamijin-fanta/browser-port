@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::{
     net::TcpStream,
     sync::{broadcast, mpsc, oneshot, RwLock},
-    time::{timeout, Duration},
+    time::{timeout, Duration, Instant},
 };
 use tokio_tungstenite::{
     tungstenite::{Bytes, Message},
@@ -19,6 +19,7 @@ use tokio_tungstenite::{
 pub(crate) const PATH: &str = "/video-watch-v1";
 pub(crate) const CONTROL_PATH: &str = "/video-control-v1";
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
+const PLAYBACK_FRESH: Duration = Duration::from_millis(750);
 const PLAYER_COUNT: usize = 4;
 const CAPACITY: usize = 4;
 const MAX_FRAME: usize = 4 * 1024 * 1024 + 20;
@@ -66,6 +67,54 @@ struct Controls {
     token: String,
     sender: mpsc::UnboundedSender<Message>,
     pending: Option<(String, oneshot::Sender<&'static str>)>,
+    playback: Option<PlaybackState>,
+}
+
+/// A receipt clock is local to this Agent. The extension's wall clock or
+/// capture PTS is not a trustworthy age estimate for browser media time.
+struct PlaybackState {
+    at: Instant,
+    current_time: f64,
+    duration: f64,
+    rate: f64,
+    paused: bool,
+    seeking: bool,
+    ended: bool,
+}
+
+impl PlaybackState {
+    fn parse(value: &Value, at: Instant) -> Option<Self> {
+        let duration = value["duration"]
+            .as_f64()
+            .filter(|d| *d > 0.0 && *d <= 604_800.0)?;
+        let current_time = value["currentTime"]
+            .as_f64()
+            .filter(|t| (0.0..=duration).contains(t))?;
+        let rate = value["playbackRate"]
+            .as_f64()
+            .filter(|r| (0.25..=4.0).contains(r))?;
+        Some(Self {
+            at,
+            current_time,
+            duration,
+            rate,
+            paused: value["paused"].as_bool()?,
+            seeking: value["seeking"].as_bool()?,
+            ended: value["ended"].as_bool()?,
+        })
+    }
+
+    fn fresh(&self, now: Instant) -> Option<Value> {
+        let age = now.checked_duration_since(self.at)?;
+        if age >= PLAYBACK_FRESH {
+            return None;
+        }
+        Some(json!({
+            "currentTime":self.current_time, "duration":self.duration, "playbackRate":self.rate,
+            "paused":self.paused, "seeking":self.seeking, "ended":self.ended,
+            "ageMs":u64::try_from(age.as_millis()).ok()?,
+        }))
+    }
 }
 
 struct Command {
@@ -242,7 +291,35 @@ impl Registry {
                 token: token.into(),
                 sender: sender.clone(),
                 pending: None,
+                playback: None,
             });
+    }
+
+    pub(crate) fn observe_playback(&mut self, player: u32, owner: ConnId, value: &Value) {
+        self.observe_playback_at(player, owner, value, Instant::now());
+    }
+
+    fn observe_playback_at(&mut self, player: u32, owner: ConnId, value: &Value, now: Instant) {
+        let Some(source) = index(player).and_then(|i| self.players[i].as_mut()) else {
+            return;
+        };
+        if source.owner != owner {
+            return;
+        }
+        let Some(grant) = source.controls.as_mut() else {
+            return;
+        };
+        if value["token"] != grant.token
+            || grant
+                .pending
+                .as_ref()
+                .is_some_and(|(_, tx)| !tx.is_closed())
+        {
+            return;
+        }
+        // An invalid sample from the current grant makes it unavailable,
+        // rather than extending the previous position across unknown media.
+        grant.playback = PlaybackState::parse(value, now);
     }
 
     pub(crate) fn resolve(&mut self, player: u32, owner: ConnId, value: &Value) {
@@ -275,16 +352,34 @@ impl Registry {
     }
 
     fn list_controls(&self) -> Vec<Value> {
+        self.list_controls_at(Instant::now())
+    }
+
+    fn list_controls_at(&self, now: Instant) -> Vec<Value> {
         self.players
             .iter()
             .enumerate()
             .filter_map(|(i, s)| {
                 let source = s.as_ref()?;
                 let grant = source.controls.as_ref()?;
-                Some(json!({
+                let mut row = json!({
                     "playerId": i + 1, "generation": source.generation.to_string(),
                     "title": source.title, "token": grant.token
-                }))
+                });
+                if let Some(playback) = grant
+                    .playback
+                    .as_ref()
+                    .filter(|_| {
+                        !grant
+                            .pending
+                            .as_ref()
+                            .is_some_and(|(_, tx)| !tx.is_closed())
+                    })
+                    .and_then(|sample| sample.fresh(now))
+                {
+                    row["playback"] = playback;
+                }
+                Some(row)
             })
             .collect()
     }
@@ -327,6 +422,8 @@ impl Registry {
         if let Some(time) = cmd.time {
             payload["time"] = json!(time);
         }
+        // A command can change media time/state even if its reply is lost.
+        grant.playback = None;
         grant
             .sender
             .send(Message::Text(payload.to_string().into()))
@@ -536,6 +633,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn playback_clock_is_fresh_current_grant_only_and_cleared_by_commands() {
+        let mut registry = Registry::default();
+        let (tx, mut wire) = mpsc::unbounded_channel();
+        let a = "10000000-0000-4000-8000-000000000001";
+        let b = "10000000-0000-4000-8000-000000000002";
+        let now = Instant::now();
+        let sample = |token: &str, at: f64| {
+            json!({
+                "type":"video-control-state-v1","playerId":1,"token":token,
+                "currentTime":at,"duration":90.0,"playbackRate":1.0,
+                "paused":true,"seeking":false,"ended":false
+            })
+        };
+        registry.start(1, 10, "A");
+        registry.start(2, 20, "B");
+        registry.observe_playback_at(1, 10, &sample(a, 12.0), now);
+        assert!(registry.list_controls_at(now).is_empty());
+        registry.grant(1, 10, Some(a), &tx);
+        registry.grant(2, 20, Some(b), &tx);
+        registry.observe_playback_at(1, 20, &sample(a, 20.0), now);
+        registry.observe_playback_at(1, 10, &sample(b, 20.0), now);
+        assert!(registry.list_controls_at(now)[0]["playback"].is_null());
+        registry.observe_playback_at(1, 10, &sample(a, 12.0), now);
+        let list = registry.list_controls_at(now + Duration::from_millis(100));
+        assert_eq!(list[0]["playback"]["currentTime"], 12.0);
+        assert_eq!(list[0]["playback"]["ageMs"], 100);
+        assert!(list[1]["playback"].is_null());
+        assert!(registry.list_controls_at(now + PLAYBACK_FRESH)[0]["playback"].is_null());
+        registry.observe_playback_at(1, 10, &sample(a, 100.0), now);
+        assert!(registry.list_controls_at(now)[0]["playback"].is_null());
+        registry.observe_playback_at(1, 10, &sample(a, 12.0), now);
+        let request = registry
+            .dispatch(Command {
+                kind: "video-control-v1".into(),
+                player_id: 1,
+                generation: "1".into(),
+                token: a.into(),
+                action: "seek".into(),
+                time: Some(45.0),
+            })
+            .unwrap();
+        assert!(registry.list_controls_at(now)[0]["playback"].is_null());
+        registry.observe_playback_at(1, 10, &sample(a, 12.0), now);
+        assert!(registry.list_controls_at(now)[0]["playback"].is_null());
+        let sent: Value =
+            serde_json::from_str(wire.try_recv().unwrap().to_text().unwrap()).unwrap();
+        registry.resolve(
+            1,
+            10,
+            &json!({"token":a,"requestId":sent["requestId"],"status":"accepted"}),
+        );
+        assert_eq!(request.await.unwrap(), "accepted");
+        registry.observe_playback_at(1, 10, &sample(a, 45.0), now);
+        assert_eq!(
+            registry.list_controls_at(now)[0]["playback"]["currentTime"],
+            45.0
+        );
+        registry.grant(1, 10, Some(b), &tx);
+        registry.observe_playback_at(1, 10, &sample(a, 45.0), now);
+        assert!(registry.list_controls_at(now)[0]["playback"].is_null());
+        registry.start(1, 10, "Replacement");
+        registry.observe_playback_at(1, 10, &sample(b, 45.0), now);
+        assert_eq!(registry.list_controls_at(now).len(), 1);
+        assert_eq!(registry.list_controls_at(now)[0]["playerId"], 2);
+    }
+
+    #[tokio::test]
     async fn real_local_socket_binds_one_capture_and_disconnects_on_replacement() {
         use crate::{handle_connection, OutputProcessManager, SharedState};
         use std::sync::{atomic::AtomicU64, Mutex};
@@ -609,6 +773,7 @@ mod tests {
         let hello = read(&mut publisher).await.into_text().unwrap();
         let hello: Value = serde_json::from_str(&hello).unwrap();
         assert_eq!(hello["capabilities"]["videoWatchV1"], true);
+        assert_eq!(hello["capabilities"]["videoControlStateV1"], true);
         for player in [1, 2] {
             send(
                 &mut publisher,
@@ -640,6 +805,8 @@ mod tests {
             json!({"type":"video-control-grant-v1","playerId":1,"token":token}),
         )
         .await;
+        send(&mut publisher,json!({"type":"video-control-state-v1","playerId":1,"token":token,
+            "currentTime":12.0,"duration":90.0,"playbackRate":1.0,"paused":true,"seeking":false,"ended":false})).await;
         ack(&mut publisher).await;
         send(&mut native, json!({"type":"video-control-v1","playerId":1,"generation":"1","token":token,"action":"pause"})).await;
         let refusal: Value =
@@ -654,6 +821,8 @@ mod tests {
         assert_eq!(list["sources"].as_array().unwrap().len(), 1);
         let source = &list["sources"][0];
         assert_eq!(source["token"], token);
+        assert_eq!(source["playback"]["currentTime"], 12.0);
+        assert!(source["playback"]["ageMs"].as_u64().unwrap() < 750);
         send(
             &mut native,
             json!({"type":"video-control-v1","playerId":1,

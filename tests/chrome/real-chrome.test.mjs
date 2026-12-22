@@ -412,9 +412,14 @@ async function grantPlayer(browser,extension,page,address,player) {
   await closePopup(popup);
   const c=await until(async()=>{
     const candidate=await controls(address);
-    if(!candidate.list.sources.length){candidate.ws.close();return null;}
+    if(!candidate.list.sources.length || !candidate.list.sources[0].playback){candidate.ws.close();return null;}
     return candidate;
-  },'native permission for '+player);
+  },'native permission and fresh playback clock for '+player);
+  const clock=c.list.sources[0].playback;
+  assert.ok(clock.ageMs>=0&&clock.ageMs<750);
+  assert.ok(clock.currentTime>=0&&clock.currentTime<=clock.duration);
+  assert.equal(clock.playbackRate,1);
+  assert.equal(typeof clock.paused,'boolean');
   assert.deepEqual(c.list.sources.map(x=>x.playerId),[player]);
   return c;
 }
@@ -809,6 +814,13 @@ test(readerProbe ? 'real Chrome audio reader replacement keeps the other deck li
   c.ws.send(JSON.stringify({type:'video-control-v1',playerId:2,generation:grant.generation,token:grant.token,action:'seek',time:60}));
   assert.equal(JSON.parse((await c.next()).data).status,'accepted'); c.ws.close();
   await b.waitForFunction(()=>document.querySelector('video').currentTime>=59.5,{timeout:6000});
+  await until(async()=>{
+    const read=await controls(address);
+    try {
+      const row=read.list.sources.find(x=>x.playerId===2&&x.generation===grant.generation&&x.token===grant.token);
+      return row?.playback && !row.playback.seeking && row.playback.currentTime>=59.5;
+    } finally { read.ws.close(); }
+  },'fresh exact B playback clock after seek');
   const aAfter=await a.$eval('video',v=>v.currentTime);
   const drift=Math.abs(aAfter-aBefore);
   assert.ok(Math.min(drift,90-drift)<6,'A must not follow B seek');

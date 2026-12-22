@@ -72,16 +72,16 @@ test('native transport requires opt-in, exact tab media and fresh commands', asy
   const entry = '  consumePendingSearchRequest();\n}';
   const location = { href: 'https://video.example/a' };
   const frames = [];
-  let plays = 0, pauses = 0, finishPlay;
+  let plays = 0, pauses = 0, finishPlay, clock = 0;
   const tab = {
-    currentTime: 5, currentSrc: 'x.mp4', duration: 90,
+    currentTime: 5, currentSrc: 'x.mp4', duration: 90, playbackRate: 1, paused: true, seeking: false, ended: false,
     seekable: { length: 1, start: () => 1, end: () => 85 },
     play: () => { plays++; return new Promise(resolve => { finishPlay = resolve; }); },
     pause: () => { pauses++; },
   };
   const socket = { readyState: 1, send: data => frames.push(JSON.parse(data)) };
   const ctx = {
-    tab, socket, location, URL, WebSocket: { OPEN: 1 },
+    tab, socket, location, URL, WebSocket: { OPEN: 1 }, performance: { now: () => clock },
     crypto: { randomUUID: () => '10000000-0000-4000-8000-000000000001' },
     window: { addEventListener() {} },
     document: { body: {}, addEventListener() {}, querySelector: () => tab },
@@ -98,10 +98,12 @@ test('native transport requires opt-in, exact tab media and fresh commands', asy
     webSocket = socket;
     announcedVideoEncoder = {};
     nativePlaybackSupported = true;
+    nativePlaybackStateSupported = true;
     globalThis.grant = setNativeGrant;
     globalThis.command = receiveNativePlayback;
     globalThis.pollPlayback = () => reportPlayback(false);
     globalThis.useRelay = url => CONFIG.WS_URL = url;
+    globalThis.stateCapability = enabled => nativePlaybackStateSupported = enabled;
   }`, ctx);
   const target = { captureId: 'cap-a', mediaId: 'media-a', pageUrl: location.href };
   const command = { playerId: 1, token: ctx.crypto.randomUUID(), requestId: '1',
@@ -111,22 +113,43 @@ test('native transport requires opt-in, exact tab media and fresh commands', asy
   ctx.useRelay('ws://192.168.1.1:1844');
   assert.equal(ctx.grant({ ...target, allow: true }).ok, false, 'remote relay is ineligible');
   ctx.useRelay('ws://127.0.0.1:1844');
+  ctx.stateCapability(false);
+  assert.equal(ctx.grant({ ...target, allow: true }).ok, true);
+  assert.ok(!frames.some(frame=>frame.type==='video-control-state-v1'),'older Agent still supports commands, no unadvertised state messages');
+  assert.equal(ctx.grant({ ...target, allow: false }).ok,true);
+  frames.length=0;
+  ctx.stateCapability(true);
   assert.equal(ctx.grant({ ...target, allow: true }).ok, true);
   assert.equal(frames[0].type, 'video-control-grant-v1');
+  const states = () => frames.filter(m => m.type === 'video-control-state-v1');
+  const results = () => frames.filter(m => m.type === 'video-control-result-v1');
+  assert.deepEqual(states(), [{ type: 'video-control-state-v1', playerId: 1,
+    token: command.token, currentTime: 5, duration: 90, playbackRate: 1,
+    paused: true, seeking: false, ended: false }]);
+  ctx.pollPlayback();
+  assert.equal(states().length, 1, 'bounded reporting');
+  clock += 250;
+  ctx.pollPlayback();
+  assert.equal(states().length, 2, 'stationary pause heartbeats even when basic playback is unchanged');
+  assert.equal(states().at(-1).currentTime, 5);
   await ctx.command({ ...command, playerId: 2 }, socket);
   await ctx.command({ ...command, expiresMs: Date.now() - 1 }, socket);
   await ctx.command(command, { ...socket });
   assert.equal(pauses, 0);
   await ctx.command(command, socket);
   assert.equal(pauses, 1);
-  assert.equal(frames.at(-1).status, 'accepted');
+  assert.equal(results().at(-1).status, 'accepted');
   await ctx.command({ ...command, action: 'seek', time: 89 }, socket);
-  assert.equal(frames.at(-1).status, 'not-seekable');
+  assert.equal(results().at(-1).status, 'not-seekable');
   await ctx.command({ ...command, action: 'seek', time: 62.5 }, socket);
   assert.equal(tab.currentTime, 62.5);
+  assert.equal(states().at(-1).currentTime, 62.5);
   assert.equal(plays, 0);
   const pending = ctx.command({ ...command, action: 'play' }, socket);
   assert.equal(plays, 1);
+  const inFlight = states().length;
+  clock += 500; ctx.pollPlayback();
+  assert.equal(states().length, inFlight, 'do not sample a pending native command');
   await ctx.command(command, socket);
   assert.equal(pauses, 1, 'second command cannot overlap a pending play');
   const count = frames.length;
@@ -144,7 +167,9 @@ test('native transport requires opt-in, exact tab media and fresh commands', asy
   await ctx.command(command, socket);
   assert.equal(pauses, 1, 'an old native grant cannot pause the replacement stream');
   assert.equal(ctx.grant({ ...target, allow: true }).ok, false, 'cannot extend before recapture');
-  ctx.pollPlayback();
+  const revoked = states().length;
+  clock += 500; ctx.pollPlayback();
+  assert.equal(states().length, revoked, 'resource replacement cannot report old permission');
   assert.ok(frames.some(m => m.type === 'video-control-grant-v1' && m.token === null));
   assert.equal(frames.filter(m => m.type === 'video-control-grant-v1').at(-1).token, null);
 });
@@ -167,7 +192,7 @@ test('YouTube native grants are revoked even for a transient ad on the same medi
   const socket = { readyState: 1, send: raw => transcript.push(JSON.parse(raw)) };
   const ctx = {
     tab, socket, URL, location,
-    WebSocket: { OPEN: 1 },
+    WebSocket: { OPEN: 1 }, performance: { now: () => 0 },
     crypto: { randomUUID: () => '10000000-0000-4000-8000-' + String(transcript.length).padStart(12, '0') },
     MutationObserver: class {
       constructor(callback) { this.callback = callback; observers.push(this); }
@@ -191,6 +216,7 @@ test('YouTube native grants are revoked even for a transient ad on the same medi
     webSocket = socket;
     announcedVideoEncoder = {};
     nativePlaybackSupported = true;
+    nativePlaybackStateSupported = true;
     globalThis.grant = setNativeGrant;
     globalThis.command = receiveNativePlayback;
   }`, ctx);

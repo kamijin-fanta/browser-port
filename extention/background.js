@@ -599,7 +599,7 @@ function relayPacket(message, playerId) {
       if (packet.role !== 'browser-port-extension' || packet.protocolVersion !== 1) return null;
     } else if (packet.playerId !== playerId || ![
       'register', 'config', 'video-source-v1', 'audio-source-v1',
-      'video-control-grant-v1', 'video-control-result-v1', 'status', 'playback',
+      'video-control-grant-v1', 'video-control-result-v1', 'video-control-state-v1', 'status', 'playback',
       'search-results', 'search-selected',
     ].includes(packet.type)) return null;
     return message.data;

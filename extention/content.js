@@ -64,6 +64,7 @@ if (!window.__BrowserPort_listener) {
   let scopedAudioNotBefore = 0;
   let scopedAudioCapturePage = null;
   let nativePlaybackSupported = false;
+  let nativePlaybackStateSupported = false;
   let nativeGrant = null;
   let youtubeNavigationPending = false;
   let youtubeAdCaptureObserver = null;
@@ -715,6 +716,7 @@ if (!window.__BrowserPort_listener) {
       src: lastVideoSrc, stream: lastVideoStream, captureId, mediaId, pageUrl, youtubePlayer };
     if (youtubePlayer) observeYouTubeGrant(nativeGrant);
     sendJsonMessage({ type: 'video-control-grant-v1', playerId: currentPlayerId, token: nativeGrant.token });
+    reportNativePlaybackState(true);
     return { ok: true };
   }
 
@@ -740,6 +742,9 @@ if (!window.__BrowserPort_listener) {
     sendJsonMessage({ type: 'video-control-result-v1', playerId: currentPlayerId,
       token: grant.token, requestId: message.requestId,
       status: result.ok ? 'accepted' : result.notSeekable ? 'not-seekable' : 'rejected' });
+    // The agent cleared its last sample at dispatch. Publish only after the
+    // result, with seeking/ended flags intact; acceptance isn't completion.
+    reportNativePlaybackState(true);
   }
 
   function captureReady(video) {
@@ -944,6 +949,7 @@ if (!window.__BrowserPort_listener) {
     retireAudioSource();
     audioWatchSupported = false;
     nativePlaybackSupported = false;
+    nativePlaybackStateSupported = false;
     clearNativeGrant();
     announcedVideoEncoder = null;
     const captureId = currentCaptureId;
@@ -1012,6 +1018,7 @@ if (!window.__BrowserPort_listener) {
         videoWatchSupported = message.capabilities?.videoWatchV1 === true;
         audioWatchSupported = message.capabilities?.audioWatchV1 === true && isNativeRelayUrl();
         nativePlaybackSupported = message.capabilities?.videoControlV1 === true;
+        nativePlaybackStateSupported = message.capabilities?.videoControlStateV1 === true;
         announceVideoSource();
       } else if (message.type === 'video-control-command-v1') {
         void receiveNativePlayback(message, socket);
@@ -2298,12 +2305,33 @@ if (!window.__BrowserPort_listener) {
     reportPlayback(force);
   }
 
+  // Read-only status is scoped to the exact permission token; never infer
+  // media time from captured frame timestamps or generic player messages.
+  // Even stationary paused media needs a bounded heartbeat.
+  function reportNativePlaybackState(force) {
+    const grant = nativeGrant;
+    if (!nativePlaybackStateSupported || !grant || !isNativeGrantCurrent(grant) || nativePlaybackPending === grant) return;
+    const now = performance.now();
+    if (!force && Number.isFinite(grant.lastStateMs) && now >= grant.lastStateMs
+        && now - grant.lastStateMs < PLAYBACK_REPORT_INTERVAL_MS) return;
+    grant.lastStateMs = now;
+    const video = grant.video;
+    sendJsonMessage({
+      type: 'video-control-state-v1', playerId: currentPlayerId, token: grant.token,
+      currentTime: Number.isFinite(video.currentTime) ? video.currentTime : null,
+      duration: Number.isFinite(video.duration) ? video.duration : null,
+      playbackRate: Number.isFinite(video.playbackRate) ? video.playbackRate : null,
+      paused: !!video.paused, seeking: !!video.seeking, ended: !!video.ended,
+    });
+  }
+
   function reportPlayback(force) {
     if (nativeGrant && !isNativeGrantCurrent(nativeGrant)) clearNativeGrant();
     if (audioScope && !scopedAudioMediaIsCurrent(audioScope)) retireAudioSource('scope-no-longer-current');
     if (!currentPlayerId || !controlMediaId || !capturedVideoIsCurrent(videoElement)
       || !webSocket || webSocket.readyState !== WebSocket.OPEN) return;
 
+    reportNativePlaybackState(force);
     const duration = Number.isFinite(videoElement.duration) ? videoElement.duration : null;
     const currentTime = Number.isFinite(videoElement.currentTime)
       ? videoElement.currentTime

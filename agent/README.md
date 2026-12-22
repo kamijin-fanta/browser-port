@@ -45,6 +45,23 @@ video/audio watch and transport controls remain available. It is not a
 native video output test. Default Windows/Linux packages and macOS
 dynamic loading remain unchanged.
 
+### Read-only video control playback observation
+
+For a currently granted local video-control permission, the Agent may
+include a `playback` object on the exact source row of the existing
+`/video-control-v1` list: currentTime/duration (seconds), playbackRate,
+paused/seeking/ended, and ageMs (Agent monotonic receipt age). Samples
+are sent only by an extension with `videoControlStateV1` capability
+advertised by this Agent, and only for the current grant token and
+captured media owner. Observations expire at 750 ms; unknown duration,
+invalid time, source replacement, revoke or disconnect cannot supply a
+usable sample. Sending a command invalidates the previous observation;
+nothing is reported during a pending operation. This is telemetry only,
+not proof a seek has completed, not a new grant, and not a new way to
+start playback. Older extension/Agent combinations keep existing controls
+without this optional state. Do not use video capture timestamps as media
+playhead time.
+
 ## Output helper control
 
 `browser-port-control` messages can toggle helper processes:
