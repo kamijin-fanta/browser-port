@@ -12,8 +12,9 @@ function fixture() {
   const packets = [];
   const messages = [];
   let now = 1000;
+  let playbackTick;
   const location = { href: "http://127.0.0.1/fixture" };
-  const tab = { currentSrc: "fixture.mp4", duration: 120, paused: false, playbackRate: 1, currentTime: 3, captureStream() {} };
+  const tab = { currentSrc: "fixture.mp4", duration: 120, readyState: 4, paused: false, playbackRate: 1, currentTime: 3, captureStream() {} };
   const audioNode = { connect() {}, disconnect() {} };
   class AudioContext {
     state = 'running';
@@ -48,6 +49,8 @@ function fixture() {
     performance: { now: () => now },
     setTimeout: () => 1,
     clearTimeout() {},
+    setInterval: cb => { playbackTick = cb; return 1; },
+    clearInterval: () => { playbackTick = null; },
     socket: { readyState: 1, send: packet => {
       if(typeof packet === 'string') { const value = JSON.parse(packet); if(value.type==='audio-source-v1') messages.push(value.state); }
       else { packets.push(new DataView(packet).getUint16(26, true)); messages.push('pcm'); }
@@ -67,17 +70,26 @@ function fixture() {
   globalThis.audio = {
     available: () => { audioTrack = { readyState: 'live' }; },
     start: startAudioCapture,
+    startPlayback: startPlaybackReporter,
     enableScoped: () => audioWatchSupported = true,
     endTrack: () => { audioTrack.readyState = 'ended'; },
     withdraw: () => { captureActive = false; },
     changedTrack: () => { audioTrack = {readyState:'live'}; },
+    muteTrack: () => { audioTrack.muted = true; },
     stop: stopAudioCapture,
     activeNode: () => audioProcessorNode,
     callback: onAudioProcess,
   };
 }`;
   runInNewContext(source.slice(0, -entry.length - 1) + inject, ctx);
-  return { ...ctx.audio, packets, readers, messages, tab, location, tick: ms => {now += ms;} };
+  return { ...ctx.audio, packets, readers, messages, tab, location, socket: ctx.socket,
+    tick: ms => {now += ms;},
+    observe(ms, advance = ms / 1000) {
+      now += ms;
+      tab.currentTime += advance;
+      playbackTick();
+    },
+  };
 }
 
 test('a late track cannot start alongside the active Web Audio graph', () => {
@@ -161,6 +173,55 @@ test('reader EOF cannot recapture a revoked, ended, changed or navigated source'
     await new Promise(setImmediate);
     assert.equal(f.readers.length,1);
     assert.deepEqual(f.messages,['start','pcm','stop']);
+  }
+});
+
+test('a pending reader gets one same-source retry only after advancing playback without PCM', async () => {
+  const f=fixture(); f.enableScoped(); f.available(); f.start(); f.startPlayback(); f.tick(201);
+  f.readers[0].deliver(liveAudioFrame(1_000_000));
+  await new Promise(setImmediate);
+  for (let i=0;i<11;i++) f.observe(250);
+  assert.equal(f.readers.length,1,'partial quiet window does not trigger recovery');
+  f.observe(250);
+  assert.equal(f.readers.length,2,'real progress with a quiet reader triggers recovery');
+  assert.deepEqual(f.messages,['start','pcm','stop']);
+  f.observe(250);
+  let oldClosed=false;
+  f.readers[0].deliver({...liveAudioFrame(1_010_666),close(){oldClosed=true;}});
+  f.readers[1].deliver(liveAudioFrame(2_000_000));
+  await new Promise(setImmediate);
+  assert.ok(oldClosed);
+  assert.deepEqual(f.messages,['start','pcm','stop','start','pcm']);
+  for(let i=0;i<12;i++) f.observe(250);
+  f.start();
+  assert.equal(f.readers.length,2,'second quiet reader retires; no further retry');
+  assert.equal(f.activeNode(),null,'no fallback graph starts');
+  assert.deepEqual(f.messages,['start','pcm','stop','start','pcm','stop']);
+});
+
+test('pause, buffering, attempts to move time, and source changes do not trigger quiet-reader recovery', async () => {
+  for(const [mode, modify, advance] of [
+    ['pause',f=>{f.tab.paused=true;},0],
+    ['buffering',f=>{f.tab.readyState=2;},0],
+    ['frozen',()=>{},0],
+    ['rate',f=>{f.tab.playbackRate=2;},0.5],
+    ['mute',f=>f.muteTrack(),0.25],
+    ['scrub',f=>{f.tab.seeking=true;},1],
+    ['clock jumps',()=>{},2],
+    ['poor timer cadence',()=>{},2],
+    ['disconnected',f=>{f.socket.readyState=3;},0.25],
+    ['revoked',f=>f.withdraw(),0.25],
+    ['navigation',f=>{f.location.href+='/next';},0.25],
+    ['source replaced',f=>{f.tab.currentSrc='next.mp4';},0.25],
+    ['duration unknown',()=>{},0.25],
+  ]) {
+    const f=fixture(); f.enableScoped(); f.available(); f.start(); f.startPlayback(); f.tick(201);
+    if(mode==='duration unknown') f.tab.duration=Infinity;
+    f.readers[0].deliver(liveAudioFrame(1_000_000));
+    await new Promise(setImmediate);
+    modify(f);
+    for(let i=0;i<24;i++) f.observe(mode==='poor timer cadence'?2000:250,advance);
+    assert.equal(f.readers.length,1,mode);
   }
 });
 

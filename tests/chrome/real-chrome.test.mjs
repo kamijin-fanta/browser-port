@@ -16,7 +16,10 @@ const root = fileURLToPath(new URL('../../', import.meta.url));
 const extensionDir = join(root, 'extention');
 const binary = process.env.BROWSER_PORT_REAL_CHROME_AGENT;
 const clockProbe = process.env.BROWSER_PORT_CHROME_CLOCK_PROBE === '1';
-const readerProbe = process.env.BROWSER_PORT_CHROME_READER_PROBE === '1';
+const readerArm = process.env.BROWSER_PORT_CHROME_READER_PROBE || '';
+assert.ok(['','1','stall'].includes(readerArm));
+const readerProbe = readerArm !== '';
+const readerStall = readerArm === 'stall';
 assert.ok(!(clockProbe&&readerProbe),'test arms use independent profiles');
 const audioProbePath = process.env.BROWSER_PORT_CHROME_PROBE_AUDIO_PATH || 'default';
 assert.ok(['default','webaudio'].includes(audioProbePath));
@@ -54,14 +57,35 @@ async function stageProbeExtension(dir) {
     // Cancel a real reader while retaining its live source track.
     const entry='  consumePendingSearchRequest();\n}';
     assert.ok(code.endsWith(entry+'\n'));
-    code=code.slice(0,-entry.length-1)+`
+    const hold=readerStall ? `
+      let fixtureHeldReader = null;
+      let fixtureReleaseAudio = null;
+      document.addEventListener('browserport-fixture-end-reader', () => {
+        if(audioCaptureMode==='track' && audioTrack?.readyState==='live' && audioTrackReader){
+          fixtureHeldReader = audioTrackReader;
+        }
+      }, {once:true});
+      document.addEventListener('browserport-fixture-release-reader', () => {
+        fixtureReleaseAudio?.();
+      }, {once:true});
+    ` : `
       document.addEventListener('browserport-fixture-end-reader', () => {
         if(audioCaptureMode==='track' && audioTrack?.readyState==='live' && audioTrackReader){
           console.debug('[BrowserPort fixture] Canceling live PCM reader');
           void audioTrackReader.cancel();
         }
       }, {once:true});
-    `+entry+'\n';
+    `;
+    code=code.slice(0,-entry.length-1)+hold+entry+'\n';
+    if(readerStall){
+      replaceOnce('const result = await reader.read();', `
+        const result = await reader.read();
+        if(reader === fixtureHeldReader){
+          console.debug('[BrowserPort fixture] Real PCM read held');
+          await new Promise(resolve => fixtureReleaseAudio = resolve);
+        }
+      `);
+    }
   }
   await writeFile(path,code);
   return staged;
@@ -489,15 +513,19 @@ test(readerProbe ? 'real Chrome audio reader replacement keeps the other deck li
   await assign(popup,2);
   await closePopup(popup);
   if(readerProbe){
-    const before=await dualEvidence(t,address,null,'before reader cancellation');
+    const label=readerStall?'stall':'cancellation';
+    const before=await dualEvidence(t,address,null,'before reader '+label);
     const [av,bv,aw,bw]=before;
     let requested=false, retired=false;
     a.on('console',m=>{
-      if(m.text()==='[BrowserPort fixture] Canceling live PCM reader') requested=true;
-      if(m.text()==='[BrowserPort] Audio watch retired: track-reader-ended') retired=true;
+      const marker=readerStall?'Real PCM read held':'Canceling live PCM reader';
+      const reason=readerStall?'track-reader-stalled':'track-reader-ended';
+      if(m.text()==='[BrowserPort fixture] '+marker) requested=true;
+      if(m.text()==='[BrowserPort] Audio watch retired: '+reason) retired=true;
     });
     await a.evaluate(()=>document.dispatchEvent(new Event('browserport-fixture-end-reader')));
-    await until(()=>requested&&retired&&aw.closed(),'A reader ended and its previous watch closed');
+    await until(()=>requested&&retired&&aw.closed(),'A reader '+label+' retired its previous watch');
+    if(readerStall) await a.evaluate(()=>document.dispatchEvent(new Event('browserport-fixture-release-reader')));
     await until(async()=>{
       const list=await sourceList(address,'audio');
       return list.sources.some(x=>x.playerId===1 && x.generation!==aw.source.generation);
@@ -519,7 +547,7 @@ test(readerProbe ? 'real Chrome audio reader replacement keeps the other deck li
     bw.drain();
     const bPcm=await until(()=>bw.drain().map(raw=>pcmEvidence(raw,2)).find(Boolean),'continuing original B PCM');
     assert.ok(bPcm.hz>650&&bPcm.hz<1150);
-    t.diagnostic('Real reader cancellation: A fresh PCM watch on the same media, A/B original video and B original PCM continued.');
+    t.diagnostic('Real reader '+label+': A fresh PCM watch on the same media, A/B original video and B original PCM continued.');
     return;
   }
   if(clockProbe){

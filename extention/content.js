@@ -32,6 +32,7 @@ if (!window.__BrowserPort_listener) {
   };
 
   const PLAYBACK_REPORT_INTERVAL_MS = 250;
+  const AUDIO_READER_QUIET_MS = 2000;
   const STATUS_REPORT_INTERVAL_MS = 1000;
   const RECONNECT_INTERVAL_MS = 1000;
   const CONNECT_TIMEOUT_MS = 5000;
@@ -109,6 +110,7 @@ if (!window.__BrowserPort_listener) {
   let audioTrackReader = null;
   let audioTrackProcessorRunning = false;
   let audioReaderRestartUsed = false;
+  let audioReaderHealth = null;
   let audioCaptureMode = null;
   let audioFallbackTimer = null;
   let lastAudioChunkWallMs = null;
@@ -1575,6 +1577,8 @@ if (!window.__BrowserPort_listener) {
       const identity = { video: videoElement, track: audioTrack, stream: mediaStream,
         player: currentPlayerId, capture: currentCaptureId, page: location.href,
         src: lastVideoSrc, sourceObject: lastVideoStream };
+      audioReaderHealth = { reader: audioTrackReader, identity, scoped: false,
+        lastFrameAt: null, progress: null };
       processAudioFrames(audioTrackReader, identity).catch((err) => {
         console.error('[BrowserPort] Audio track processor error:', err);
       });
@@ -1595,7 +1599,10 @@ if (!window.__BrowserPort_listener) {
         const audioData = result.value;
         try {
           if (!active() || result.done) break;
-          if (audioData) handleAudioData(audioData);
+          if (audioData) {
+            if (audioReaderHealth?.reader === reader) audioReaderHealth.lastFrameAt = performance.now();
+            handleAudioData(audioData);
+          }
         } finally {
           audioData?.close();
         }
@@ -1607,20 +1614,59 @@ if (!window.__BrowserPort_listener) {
     }
   }
 
-  function finishAudioTrackReader(identity) {
+  function sameAudioReaderMedia(identity) {
+    return captureActive && currentCaptureId && currentCaptureId === identity.capture
+      && currentPlayerId === identity.player && scopedAudioCapturePage === identity.page
+      && location.href === identity.page && lastVideoSrc === identity.src
+      && lastVideoStream === identity.sourceObject && audioTrack === identity.track
+      && audioTrack.readyState === 'live' && mediaStream && mediaStream === identity.stream
+      && mediaStream.getAudioTracks()[0] === audioTrack
+      && capturedVideoIsCurrent(identity.video) && !identity.video.ended;
+  }
+
+  function checkAudioReaderProgress() {
+    const health = audioReaderHealth;
+    if (!health || health.reader !== audioTrackReader || audioCaptureMode !== 'track') return;
+    const now = performance.now();
+    // Initial startup retains the existing check. A PCM reader may stop
+    // delivering later without ever settling read(). Do not conflate this
+    // with a live reader that is delivering samples with an invalid clock.
+    if (!audioWatchSupported || !health.scoped || health.lastFrameAt === null
+      || now - health.lastFrameAt < AUDIO_READER_QUIET_MS
+      || webSocket?.readyState !== WebSocket.OPEN || !controlMediaId
+      || !sameAudioReaderMedia(health.identity) || audioTrack.muted) {
+      health.progress = null;
+      return;
+    }
+    const video = health.identity.video;
+    const at = video.currentTime;
+    if (video.paused || video.seeking || video.readyState < 3
+      || !Number.isFinite(video.playbackRate) || Math.abs(video.playbackRate - 1) > 0.001
+      || !Number.isFinite(at)) {
+      health.progress = null;
+      return;
+    }
+    const before = health.progress;
+    const wall = before ? (now - before.wall) / 1000 : 0;
+    const advance = before ? at - before.at : 0;
+    // Require evidence of continuous playback after the silence was
+    // noticed. A scrub, loop wrap, stall or heavily delayed timer starts
+    // a new observation, never a recovery on its own.
+    const continued = before && before.media === controlMediaId
+      && before.socket === webSocket && wall > 0 && wall <= 1.5
+      && advance > 0 && Math.abs(advance - wall) <= 0.5;
+    const from = continued ? before.from : at;
+    health.progress = { at, wall: now, from, media: controlMediaId, socket: webSocket };
+    if (at - from >= 1) finishAudioTrackReader(health.identity, 'track-reader-stalled');
+  }
+
+  function finishAudioTrackReader(identity, reason = 'track-reader-ended') {
     // End the broken watch before exposing any replacement PCM. A
     // canceled/stale reader never reaches here. Retry once for the same
     // already-consented live track, without recapturing the page or video.
-    stopAudioTrackProcessor('track-reader-ended');
+    stopAudioTrackProcessor(reason);
     audioCaptureMode = null;
-    if (audioReaderRestartUsed || !captureActive || !currentCaptureId
-      || currentCaptureId !== identity.capture || currentPlayerId !== identity.player
-      || scopedAudioCapturePage !== identity.page || location.href !== identity.page
-      || lastVideoSrc !== identity.src || lastVideoStream !== identity.sourceObject
-      || audioTrack !== identity.track || audioTrack.readyState !== 'live'
-      || !mediaStream || mediaStream !== identity.stream
-      || mediaStream.getAudioTracks()[0] !== audioTrack
-      || !capturedVideoIsCurrent(identity.video) || identity.video.ended) return;
+    if (audioReaderRestartUsed || !sameAudioReaderMedia(identity)) return;
     audioReaderRestartUsed = true;
     startAudioTrackProcessor();
   }
@@ -1831,6 +1877,7 @@ if (!window.__BrowserPort_listener) {
       mode: audioCaptureMode, rate: sampleRate, youtubePlayer,
       initialTrackDiscards: readAudioTrackDiscardCount() };
     audioScope = scope;
+    if (scope.mode === 'track' && audioReaderHealth) audioReaderHealth.scoped = true;
     if (youtubePlayer) {
       scope.observer = new MutationObserver(records => {
         if (audioScope === scope && (!scopedAudioMediaIsCurrent(scope)
@@ -1979,6 +2026,7 @@ if (!window.__BrowserPort_listener) {
         scheduleAudioFallbackCheck();
         return;
       }
+      if (audioWatchSupported && (audioReaderRestartUsed || audioReaderHealth?.scoped)) return;
       const now = performance.now();
       if (lastAudioChunkWallMs === null || (now - lastAudioChunkWallMs) > 1500) {
         if (audioCaptureMode === 'track') {
@@ -2125,7 +2173,10 @@ if (!window.__BrowserPort_listener) {
 
   function startPlaybackReporter() {
     stopPlaybackReporter();
-    playbackTimer = setInterval(() => reportPlayback(false), PLAYBACK_REPORT_INTERVAL_MS);
+    playbackTimer = setInterval(() => {
+      checkAudioReaderProgress();
+      reportPlayback(false);
+    }, PLAYBACK_REPORT_INTERVAL_MS);
     reportPlayback(true);
   }
 
@@ -2224,6 +2275,7 @@ if (!window.__BrowserPort_listener) {
     if (event?.type === 'emptied') clearNativeGrant();
     if (['pause', 'seeking', 'seeked', 'ratechange', 'ended', 'loadedmetadata', 'emptied'].includes(event?.type)) {
       retireAudioSource('playback-' + event.type);
+      if (audioReaderHealth) audioReaderHealth.progress = null;
     }
     const force = event?.type && event.type !== 'timeupdate';
     if (event?.type === 'play' || event?.type === 'playing') {
@@ -2290,10 +2342,6 @@ if (!window.__BrowserPort_listener) {
   function stopAudioCapture() {
     retireAudioSource();
     stopAudioTrackProcessor();
-    if (audioFallbackTimer) {
-      clearTimeout(audioFallbackTimer);
-      audioFallbackTimer = null;
-    }
     if (audioCaptureSourceNode && audioProcessorNode) {
       try {
         audioCaptureSourceNode.disconnect(audioProcessorNode);
@@ -2331,6 +2379,11 @@ if (!window.__BrowserPort_listener) {
   function stopAudioTrackProcessor(reason = 'source-state') {
     retireAudioSource(reason);
     audioTrackProcessorRunning = false;
+    audioReaderHealth = null;
+    if (audioFallbackTimer !== null) {
+      clearTimeout(audioFallbackTimer);
+      audioFallbackTimer = null;
+    }
     if (audioTrackReader) {
       audioTrackReader.cancel().catch(() => { });
       audioTrackReader.releaseLock();

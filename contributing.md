@@ -514,3 +514,20 @@ explicit test-only action to cancel a real A reader, leaving the track
 live. It requires a fresh A PCM generation with the same media identity
 and tone, and verifies that both old video watches and the original B
 audio watch continue. The cancellation hook does not ship.
+
+The same single retry also covers a TrackProcessor that previously
+delivered audio but then leaves a read pending without EOF or an error.
+For an already-active scoped capture, it requires two seconds without
+a frame and at least one further second of observed ordinary playback
+on the same source. Paused, seeking, buffering, replaced or revoked
+sources, and a discontinuous timeline or heavily throttled reporter
+do not qualify. Recovery restarts only that deck's reader on the same
+track. It never joins two PCM watches or creates new permissions.
+This does not relax timestamp or sample-continuity checks.
+
+The isolated Chrome test also has a `stall` arm. It holds a pending
+result from a real A reader in the copied fixture extension and releases
+it after retirement. The same A media identity and tone return under a
+new generation while the other three original watches continue. Use
+`BROWSER_PORT_CHROME_READER_PROBE=stall` with the ordinary Chrome fixture
+environment. The hold hook does not ship.
