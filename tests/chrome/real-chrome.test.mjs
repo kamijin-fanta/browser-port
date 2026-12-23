@@ -22,7 +22,8 @@ const readerArm = process.env.BROWSER_PORT_CHROME_READER_PROBE || '';
 assert.ok(['','1','stall'].includes(readerArm));
 const readerProbe = readerArm !== '';
 const readerStall = readerArm === 'stall';
-assert.ok(!(clockProbe&&readerProbe),'test arms use independent profiles');
+const pauseProbe = process.env.BROWSER_PORT_CHROME_PAUSE_PROBE === '1';
+assert.ok([clockProbe,readerProbe,pauseProbe].filter(Boolean).length <= 1,'test arms use independent profiles');
 const audioProbePath = process.env.BROWSER_PORT_CHROME_PROBE_AUDIO_PATH || 'default';
 assert.ok(['default','webaudio','track-buffer32'].includes(audioProbePath));
 assert.ok(clockProbe || audioProbePath==='default','alternate capture path is fixture-only');
@@ -556,7 +557,8 @@ async function staleGrantRejected(address,grant) {
   } finally {c.ws.close();}
 }
 
-test(readerProbe ? 'real Chrome audio reader replacement keeps the other deck live'
+test(pauseProbe ? 'real Chrome pause and resume preserve video, fresh clock and independent fixed PCM'
+  : readerProbe ? 'real Chrome audio reader replacement keeps the other deck live'
   : clockProbe ? 'real Chrome fixed A/B audio continuity and tab focus'
   : 'real Chrome toolbar assignment, live settings, A/B WebCodecs PCM, native controls and resource/document replacement', {
   skip: !binary, timeout: 150000,
@@ -661,6 +663,113 @@ test(readerProbe ? 'real Chrome audio reader replacement keeps the other deck li
   popup=await popupFor(browser,extension,b);
   await assign(popup,2);
   await closePopup(popup);
+  if(pauseProbe){
+    // Grant only A. Finish toolbar/focus activity before binding the
+    // watches, so the pause is the single deliberate playback change.
+    const granted=await grantPlayer(browser,extension,a,address,1);
+    const grant=granted.list.sources[0];
+    granted.ws.close();
+    await wait(800);
+    const [av,bv,aw,bw]=await dualEvidence(t,address,null,'before A pause');
+    assert.equal(av.source.generation,grant.generation);
+    const fixedClock=async()=>{
+      const c=await controls(address);
+      try {
+        assert.deepEqual(c.list.sources.map(x=>x.playerId),[1]);
+        const row=c.list.sources[0];
+        assert.equal(row.token,grant.token);
+        assert.equal(row.generation,grant.generation);
+        return row.playback;
+      } finally {c.ws.close();}
+    };
+    const command=async action=>{
+      const c=await controls(address);
+      try {
+        c.ws.send(JSON.stringify({type:'video-control-v1',playerId:1,
+          generation:grant.generation,token:grant.token,action}));
+        assert.equal(JSON.parse((await c.next()).data).status,'accepted',action);
+      } finally {c.ws.close();}
+    };
+    const staleAudioBind=async()=>{
+      const socket=nativeSocket(address+'/audio-watch-v1');
+      try {
+        const list=JSON.parse((await socket.next()).data);
+        assert.equal(list.type,'audio-sources-v1');
+        socket.ws.send(JSON.stringify({type:'audio-bind-v1',playerId:1,generation:aw.source.generation}));
+        const end=JSON.parse((await socket.next()).data);
+        assert.equal(end.type,'audio-ended-v1');
+        assert.equal(end.reason,'selection no longer available');
+      } finally {socket.ws.close();}
+    };
+    const assertVideoIdentity=async()=>{
+      const list=await sourceList(address,'video');
+      assert.equal(list.instance,av.instance);
+      for(const [player,tap] of [[1,av],[2,bv]]){
+        const row=list.sources.find(x=>x.playerId===player);
+        assert.equal(row?.generation,tap.source.generation,'video generation '+player);
+        assert.equal(row?.mediaIdentity,tap.source.mediaIdentity,'video media '+player);
+        assert.equal(tap.closed(),false,'bound video '+player);
+      }
+    };
+    const assertB=async()=>{
+      const list=await sourceList(address,'audio');
+      const row=list.sources.find(x=>x.playerId===2);
+      assert.equal(row?.generation,bw.source.generation,'B independent audio generation');
+      assert.equal(row?.mediaIdentity,bw.source.mediaIdentity);
+      assert.equal(bw.closed(),false);
+      await until(()=>bw.drain().some(raw=>pcmEvidence(raw,2)),'B continuing actual PCM',2000);
+      assert.equal(await b.$eval('video',v=>v.paused),false);
+    };
+    assert.equal((await fixedClock())?.paused,false);
+    await command('pause');
+    await until(()=>a.$eval('video',v=>v.paused),'actual A paused');
+    const position=await a.$eval('video',v=>v.currentTime);
+    await until(()=>aw.closed(),'old A fixed PCM Watch ended');
+    await staleAudioBind();
+    // Sample over >2s, longer than the Agent's 750ms clock freshness
+    // cutoff. Each report must be stationary at the actual DOM position
+    // and fresh. A stale remembered playing status would fail.
+    for(let i=0;i<4;i++){
+      await wait(600);
+      const clock=await until(async()=>{const x=await fixedClock();return x?.paused&&!x.seeking&&x;},'fresh paused A clock '+i,1500);
+      assert.ok(clock.ageMs>=0&&clock.ageMs<750);
+      assert.ok(Math.abs(clock.currentTime-position)<0.08,'stationary pause clock');
+      assert.ok(Math.abs(await a.$eval('video',v=>v.currentTime)-position)<0.08);
+      const list=await sourceList(address,'audio');
+      assert.equal(list.sources.some(x=>x.playerId===1),false,'no fixed PCM while paused');
+      await assertVideoIdentity();
+      await assertB();
+    }
+    t.diagnostic('A stationary fresh playback clock for >2.4s; old audio rejected, both video and B PCM generations unchanged.');
+    av.drain();
+    await command('play');
+    await until(()=>a.$eval('video',v=>!v.paused),'actual A resumed');
+    const moving=await until(async()=>{const x=await fixedClock();return x&&!x.paused&&!x.seeking&&x.currentTime>position+0.12&&x;},
+      'fresh advancing A clock',5000);
+    assert.ok(moving.currentTime>=position&&moving.ageMs<750);
+    await until(async()=> (await sourceList(address,'audio')).sources.some(x=>x.playerId===1&&x.generation!==aw.source.generation),
+      'new A fixed PCM scope',6000);
+    const resumed=await watch(address,'audio',1);
+    t.after(()=>resumed.ws.close());
+    assert.notEqual(resumed.source.generation,aw.source.generation);
+    assert.equal(resumed.source.mediaIdentity,aw.source.mediaIdentity);
+    assert.equal(resumed.instance,aw.instance);
+    await staleAudioBind();
+    const pcm=await until(()=>resumed.drain().find(raw=>{
+      const evidence=pcmEvidence(raw,1);
+      if(!evidence) return false;
+      const at=Number(Buffer.from(raw).readBigUInt64LE(8))/1e6;
+      return evidence.hz>200&&evidence.hz<650&&at>=position-0.1&&at<position+8;
+    }),'actual A PCM near resumed position',6000);
+    assert.ok(pcm);
+    await until(()=>av.drain().some(raw=>videoEvidence(raw,1)),'A original video Watch receives resumed keyframe',6000);
+    await assertVideoIdentity();
+    await assertB();
+    assert.equal(netA.created.size,0);
+    assert.equal(netB.created.size,0);
+    t.diagnostic('Actual A pause/resume passed: same grant/video/media, new scoped PCM at resumed time; B untouched.');
+    return;
+  }
   if(readerProbe){
     const label=readerStall?'stall':'cancellation';
     const before=await dualEvidence(t,address,null,'before reader '+label);
