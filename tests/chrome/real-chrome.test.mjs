@@ -22,7 +22,7 @@ const readerProbe = readerArm !== '';
 const readerStall = readerArm === 'stall';
 assert.ok(!(clockProbe&&readerProbe),'test arms use independent profiles');
 const audioProbePath = process.env.BROWSER_PORT_CHROME_PROBE_AUDIO_PATH || 'default';
-assert.ok(['default','webaudio'].includes(audioProbePath));
+assert.ok(['default','webaudio','track-buffer32'].includes(audioProbePath));
 assert.ok(clockProbe || audioProbePath==='default','alternate capture path is fixture-only');
 async function stageProbeExtension(dir) {
   const staged=join(dir,'extension');
@@ -36,6 +36,13 @@ async function stageProbeExtension(dir) {
   for(const mode of ['track','webaudio']){
     const setting=`audioCaptureMode = '${mode}';`;
     replaceOnce(setting,setting+` console.debug('[BrowserPort fixture] Audio path: ${mode}');`);
+  }
+  // The Chromium audio processor defaults to ten queued frames.
+  // Compare a bounded larger queue only inside the disposable fixture.
+  // Neither the 2ms continuity tolerance nor the media-clock anchor changes.
+  if(audioProbePath==='track-buffer32'){
+    const create='new MediaStreamTrackProcessor({ track: audioTrack })';
+    replaceOnce(create,'new MediaStreamTrackProcessor({ track: audioTrack, maxBufferSize: 32 })');
   }
   if(audioProbePath==='webaudio'){
     const choose="if (audioTrack && 'MediaStreamTrackProcessor' in window) {";
@@ -90,6 +97,22 @@ async function stageProbeExtension(dir) {
   await writeFile(path,code);
   return staged;
 }
+
+// Exercise the actual staging hook even without a locally available Chrome.
+test('fixture-only audio variant preserves product source and clock guard', {
+  skip: !clockProbe,
+}, async t => {
+  const dir=await mkdtemp(join(tmpdir(),'browserport-probe-stage-'));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const source=await readFile(join(extensionDir,'content.js'),'utf8');
+  const staged=await stageProbeExtension(dir);
+  const code=await readFile(join(staged,'content.js'),'utf8');
+  assert.equal(await readFile(join(extensionDir,'content.js'),'utf8'),source);
+  assert.equal(code.includes('maxBufferSize: 32'), audioProbePath==='track-buffer32');
+  assert.ok(code.includes('Math.abs(sourceClockUs - c.sourceUs - elapsed) > 2000'));
+  assert.ok(code.includes('Math.abs(observedUs - predicted) > 200000'));
+  execFileSync(process.execPath,['--check',join(staged,'content.js')]);
+});
 
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -590,7 +613,7 @@ test(readerProbe ? 'real Chrome audio reader replacement keeps the other deck li
           await wait(50);
         } while(Date.now()<deadline);
         if(!(players.includes(1)&&players.includes(2))){
-          const expected=audioProbePath==='default'?'track':'webaudio';
+          const expected=audioProbePath==='webaudio'?'webaudio':'track';
           assert.ok(audioPaths.every(p=>p[0]===expected),'both trial paths must have started');
           t.diagnostic('Audio probe startup unavailable: '+JSON.stringify({profile:audioProbePath,players,paths:audioPaths,graph:audioGraph,clockFaults}));
           return;
@@ -602,7 +625,7 @@ test(readerProbe ? 'real Chrome audio reader replacement keeps the other deck li
       t.diagnostic(label+' retirements (A/B): '+JSON.stringify(retirements));
       t.diagnostic(label+' clock fault path/category/discard evidence (A/B): '+JSON.stringify(clockFaults));
     }
-    const expectedPath=audioProbePath==='default' ? 'track' : 'webaudio';
+    const expectedPath=audioProbePath==='webaudio' ? 'webaudio' : 'track';
     assert.ok(audioPaths.every(p=>p[0]===expectedPath),'both decks used the expected initial path: '+JSON.stringify(audioPaths));
     if(expectedPath==='webaudio') assert.ok(audioPaths.every(p=>p.every(mode=>mode==='webaudio')));
     t.diagnostic('Observed capture paths: '+JSON.stringify({profile:audioProbePath,decks:audioPaths}));
