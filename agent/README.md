@@ -45,6 +45,17 @@ video/audio watch and transport controls remain available. It is not a
 native video output test. Default Windows/Linux packages and macOS
 dynamic loading remain unchanged.
 
+### Explicit video rate permission
+
+The local Agent advertises `videoControlRateV1` to the extension. Only an
+explicit, freshly pinned rate grant includes `rateAllowed:true` on its
+control-list row. One native request may set `action:"rate",rate:1.04`
+(0.5–2.0 finite; no time). Ordinary/older grants, wrong generations,
+retired tokens, overlapping requests or non-loopback clients cannot
+change rate. A rate request invalidates telemetry until a fresh
+post-result observation; the extension retires fixed-rate PCM before
+changing speed and only announces audio again at 1x.
+
 ### Read-only video control playback observation
 
 For a currently granted local video-control permission, the Agent may

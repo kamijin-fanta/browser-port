@@ -174,6 +174,65 @@ test('native transport requires opt-in, exact tab media and fresh commands', asy
   assert.equal(frames.filter(m => m.type === 'video-control-grant-v1').at(-1).token, null);
 });
 
+test('native rate is a separately advertised explicit grant and never starts or seeks video', async () => {
+  const source = read('../extention/content.js');
+  const entry = '  consumePendingSearchRequest();\n}';
+  const location = { href: 'https://video.example/a' };
+  const frames = [];
+  let plays=0, pauses=0, token=0;
+  const tab={currentTime:5,currentSrc:'x.mp4',duration:90,playbackRate:1,paused:true,seeking:false,ended:false,
+    seekable:{length:1,start:()=>0,end:()=>90},
+    play:async()=>{plays++;},pause:()=>{pauses++;}};
+  const socket={readyState:1,send:data=>frames.push(JSON.parse(data))};
+  const ctx={tab,socket,location,URL,WebSocket:{OPEN:1},performance:{now:()=>0},
+    crypto:{randomUUID:()=>`10000000-0000-4000-8000-${String(++token).padStart(12,'0')}`},
+    window:{addEventListener(){}}, document:{body:{},addEventListener(){},querySelector:()=>tab},
+    MutationObserver:class{observe(){}},chrome:{runtime:{onMessage:{addListener(){}}}}};
+  runInNewContext(source.slice(0,-entry.length-1)+`
+    captureActive=true; currentCaptureId='cap-a'; controlMediaId='media-a';
+    videoElement=tab; currentPlayerId=1; lastVideoSrc=tab.currentSrc; webSocket=socket;
+    announcedVideoEncoder={}; nativePlaybackSupported=true; nativePlaybackStateSupported=true;
+    globalThis.grant=setNativeGrant; globalThis.command=receiveNativePlayback;
+    globalThis.rateCapability=enabled=>nativePlaybackRateSupported=enabled;
+  }`,ctx);
+  const target={captureId:'cap-a',mediaId:'media-a',pageUrl:location.href,allow:true};
+  assert.equal(ctx.grant({...target,allowRate:true}).ok,false,'old Agent cannot grant rate');
+  assert.equal(ctx.grant(target).ok,true);
+  const old=frames.findLast(m=>m.type==='video-control-grant-v1');
+  assert.equal(old.rateAllowed,undefined);
+  const cmd={playerId:1,token:old.token,requestId:'1',expiresMs:Date.now()+2000,action:'rate',rate:1.04};
+  await ctx.command(cmd,socket);
+  assert.equal(tab.playbackRate,1);
+  ctx.rateCapability(true);
+  assert.equal(ctx.grant({...target,allowRate:true}).ok,true);
+  const grant=frames.findLast(m=>m.type==='video-control-grant-v1');
+  assert.equal(grant.rateAllowed,true);
+  assert.notEqual(grant.token,old.token);
+  await ctx.command(cmd,socket); // retired grant
+  const exact={...cmd,token:grant.token};
+  for (const wrong of [{playerId:2},{expiresMs:Date.now()-1},{rate:'1.04'},{rate:0.49},{rate:2.01},{time:6}]) {
+    await ctx.command({...exact,...wrong},socket);
+  }
+  assert.equal(tab.playbackRate,1);
+  await ctx.command(exact,{...socket}); // wrong connection
+  assert.equal(tab.playbackRate,1);
+  await ctx.command(exact,socket);
+  assert.equal(tab.playbackRate,1.04);
+  assert.equal(tab.currentTime,5);
+  assert.equal(plays,0); assert.equal(pauses,0);
+  assert.equal(frames.findLast(m=>m.type==='video-control-result-v1').status,'accepted');
+  assert.equal(frames.findLast(m=>m.type==='video-control-state-v1').playbackRate,1.04);
+  tab.seeking=true;
+  await ctx.command({...exact,rate:1.08},socket);
+  assert.equal(tab.playbackRate,1.04);
+  tab.seeking=false;
+  tab.srcObject={};
+  await ctx.command({...exact,rate:1.08},socket);
+  assert.equal(tab.playbackRate,1.04,'replacement stream must not inherit rate authority');
+  assert.equal(ctx.grant({...target,allow:false}).ok,true);
+  assert.equal(frames.findLast(m=>m.type==='video-control-grant-v1').token,null);
+});
+
 test('YouTube native grants are revoked even for a transient ad on the same media and URL', async () => {
   const source = read('../extention/content.js');
   const entry = '  consumePendingSearchRequest();\n}';

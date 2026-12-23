@@ -1068,3 +1068,125 @@ test(readerProbe ? 'real Chrome audio reader replacement keeps the other deck li
 
 
 });
+
+// Separate short fixture: speed authorization must not widen old grants or
+// affect the other real Chrome player (including the fixed-rate PCM watch).
+test('real Chrome explicit playback rate permission and independent A/B', {
+  skip: !binary || clockProbe || readerProbe, timeout: 80000,
+}, async t => {
+  const dir=await mkdtemp(join(tmpdir(),'browserport-rate-fixture-'));
+  let browser,server;
+  t.after(async()=>{
+    try { if(browser) await browser.close(); }
+    finally {
+      if(server) {server.closeAllConnections();await new Promise(r=>server.close(r));}
+      await rm(dir,{recursive:true,force:true});
+    }
+  });
+  const media={};
+  for(const [deck,hz] of [['A',440],['B',880]]) {
+    const path=join(dir,deck+'.mp4');
+    execFileSync('ffmpeg',['-nostdin','-v','error','-f','lavfi','-i','testsrc2=s=320x180:r=30:d=60',
+      '-f','lavfi','-i',`sine=f=${hz}:r=48000:d=60`,'-c:v','libx264','-preset','ultrafast',
+      '-g','15','-threads:v','1','-pix_fmt','yuv420p','-c:a','aac','-movflags','+faststart',path],
+    {stdio:'pipe',timeout:30000});
+    media[deck]=await readFile(path);
+  }
+  server=createServer((req,res)=>responseFor(req,res,media));
+  server.listen(0,'127.0.0.1');await once(server,'listening');
+  const web='http://127.0.0.1:'+server.address().port;
+  const address=await startAgent(t);
+  const args=['--no-first-run','--disable-background-networking','--disable-sync','--no-proxy-server',
+    '--disable-background-timer-throttling','--disable-renderer-backgrounding','--disable-backgrounding-occluded-windows'];
+  if(process.env.BROWSER_PORT_CHROME_NO_SANDBOX==='1') args.push('--no-sandbox','--disable-setuid-sandbox');
+  browser=await puppeteer.launch({
+    executablePath:process.env.BROWSER_PORT_CHROME_BINARY||undefined,
+    headless:process.env.BROWSER_PORT_CHROME_RATE_HEADLESS==='1',enableExtensions:true,
+    userDataDir:join(dir,'profile'),args
+  });
+  t.diagnostic(await browser.version());
+  const extension=await browser.installExtension(extensionDir);
+  const [a]=await browser.pages();
+  const b=await browser.newPage();
+  for(const [i,page] of [[1,a],[2,b]]) {
+    await page.goto(web+(i===1?'/A':'/B'));
+    await page.click('#start');
+    await page.waitForFunction(()=>{const v=document.querySelector('video');return !v.paused&&v.readyState>=2;});
+    const popup=await popupFor(browser,extension,page);
+    if(i===1)await configure(popup,address);
+    await assign(popup,i);
+    await closePopup(popup);
+  }
+  const videos=await until(async()=>{
+    const list=await sourceList(address,'video');
+    return list.sources.length===2?list.sources:null;
+  },'two video sources');
+  const grant=async(page,rate=false)=>{
+    const popup=await popupFor(browser,extension,page);
+    await popup.click(rate?'#allow-native-rate':'#allow-native-playback');
+    await popup.waitForFunction(()=>document.querySelector('#playback-result').textContent.includes('許可しました'));
+    await closePopup(popup);
+  };
+  const rows=async()=>{const c=await controls(address);try{return c.list.sources;}finally{c.ws.close();}};
+  const sendRate=async(row,rate)=>{
+    const c=await controls(address);
+    try {
+      c.ws.send(JSON.stringify({type:'video-control-v1',playerId:row.playerId,generation:row.generation,token:row.token,action:'rate',rate}));
+      return JSON.parse((await c.next()).data).status;
+    } finally {c.ws.close();}
+  };
+  await grant(a);
+  await grant(b);
+  const old=await until(async()=>{const list=await rows();return list.length===2&&list.every(r=>r.playback)?list:null;},'two old grants');
+  assert.equal(old[0].rateAllowed,undefined);
+  assert.equal(old[1].rateAllowed,undefined);
+  assert.notEqual(await sendRate(old[0],1.04),'accepted','old grant denies rate');
+  await grant(a,true);
+  const armed=await until(async()=>{const list=await rows();return list.length===2&&list[0].rateAllowed&&list[0].playback?list:null;},'A explicit rate grant');
+  assert.notEqual(armed[0].token,old[0].token);
+  assert.equal(armed[1].token,old[1].token);
+  assert.equal(armed[1].rateAllowed,undefined);
+  assert.notEqual(await sendRate(old[0],1.04),'accepted','retired token denies rate');
+  assert.notEqual(await sendRate(armed[1],1.04),'accepted','B old grant denies rate');
+  const audioBefore=await until(async()=>{
+    const list=await sourceList(address,'audio');
+    return list.sources.length===2?list.sources:null;
+  },'two 1x audio sources');
+  const aw=await watch(address,'audio',1);
+  const bw=await watch(address,'audio',2);
+  t.after(()=>{aw.ws.close();bw.ws.close();});
+  await until(()=>aw.drain().some(p=>pcmEvidence(p,1)),'A pre-rate PCM');
+  await until(()=>bw.drain().some(p=>pcmEvidence(p,2)),'B pre-rate PCM');
+  assert.equal(aw.closed(),false);
+  assert.equal(bw.closed(),false);
+  const timeBefore=await a.$eval('video',v=>v.currentTime);
+  assert.equal(await sendRate(armed[0],1.04),'accepted');
+  await until(async()=>{const list=await rows();return list[0]?.token===armed[0].token&&list[0]?.playback?.playbackRate===1.04;},'fresh measured A rate');
+  assert.equal(await a.$eval('video',v=>v.playbackRate),1.04);
+  assert.equal(await b.$eval('video',v=>v.playbackRate),1);
+  assert.equal(await a.$eval('video',v=>v.paused),false);
+  assert.ok(Math.abs(await a.$eval('video',v=>v.currentTime)-timeBefore)<5,'no rate-triggered seek');
+  await until(()=>aw.closed(),'A fixed-rate PCM retires');
+  assert.equal((await sourceList(address,'audio')).sources.some(x=>x.playerId===1),false);
+  assert.equal(bw.closed(),false,'B audio scope remains');
+  await until(()=>bw.drain().some(p=>pcmEvidence(p,2)),'B continues PCM');
+  const afterVideo=(await sourceList(address,'video')).sources;
+  assert.deepEqual(afterVideo.map(x=>x.generation),videos.map(x=>x.generation));
+  assert.equal(await sendRate(armed[0],1),'accepted');
+  await until(async()=>{
+    const list=await sourceList(address,'audio');
+    return list.sources.some(x=>x.playerId===1&&x.generation!==audioBefore[0].generation);
+  },'A new 1x audio scope');
+  const back=await watch(address,'audio',1);
+  t.after(()=>back.ws.close());
+  await until(()=>back.drain().some(p=>pcmEvidence(p,1)),'A fresh PCM');
+  const popup=await popupFor(browser,extension,a);
+  await popup.click('#revoke-native-playback');
+  await closePopup(popup);
+  await until(async()=>!(await rows()).some(r=>r.playerId===1),'A rate revoked');
+  assert.notEqual(await sendRate(armed[0],1.08),'accepted');
+  await a.goto(web+'/B?replacement=1');
+  assert.notEqual(await sendRate(armed[0],1.08),'accepted','new document rejects old grant');
+  assert.equal(await b.$eval('video',v=>v.playbackRate),1);
+  t.diagnostic('Actual A 1→1.04→1, old and stale grants denied; B rate/video/PCM unchanged; A PCM retired and rebound at 1x.');
+});

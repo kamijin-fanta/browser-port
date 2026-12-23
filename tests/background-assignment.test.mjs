@@ -227,6 +227,16 @@ test('native playback permission only comes from popup for the current exact ass
   assert.equal(grants().length, 0);
   assert.equal((await f.request(permit)).success, true);
   assert.deepEqual(grants()[0], ['GRANT_NATIVE_PLAYBACK', 11, 'doc-11', row.captureId]);
+  assert.equal((await f.request({...permit, allowRate:'true'})).success,false);
+  assert.equal((await f.request({...permit, allow:false, allowRate:true})).success,false);
+  let forwarded;
+  f.hook.message=(_tab,m)=>{if(m.type==='GRANT_NATIVE_PLAYBACK') forwarded=m;return {ok:true};};
+  assert.equal((await f.request({...permit,allowRate:true})).success,true);
+  assert.equal(forwarded.allowRate,true);
+  assert.equal(forwarded.mediaId,row.mediaId);
+  assert.equal((await f.request({...permit,allowRate:false})).success,true);
+  assert.equal(forwarded.allowRate,false);
+
 });
 
 test('only the matching pagehide retires a live assignment, leaving the other deck untouched', async () => {

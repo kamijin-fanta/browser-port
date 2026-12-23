@@ -64,6 +64,7 @@ if (!window.__BrowserPort_listener) {
   let scopedAudioNotBefore = 0;
   let scopedAudioCapturePage = null;
   let nativePlaybackSupported = false;
+  let nativePlaybackRateSupported = false;
   let nativePlaybackStateSupported = false;
   let nativeGrant = null;
   let youtubeNavigationPending = false;
@@ -507,7 +508,7 @@ if (!window.__BrowserPort_listener) {
       && getVideoSrc(video) === lastVideoSrc && video.srcObject === lastVideoStream;
   }
 
-  async function toolbarPlayback({ action, time, captureId, mediaId, pageUrl }, valid = () => true) {
+  async function toolbarPlayback({ action, time, rate, rateAllowed, captureId, mediaId, pageUrl }, valid = () => true) {
     const video = videoElement;
     const current = () => valid() && captureActive && capturedVideoIsCurrent(video)
       && pageUrl === location.href
@@ -530,6 +531,19 @@ if (!window.__BrowserPort_listener) {
       }
       if (!seekable) return { ok: false, notSeekable: true };
       video.currentTime = time;
+    } else if (action === 'rate') {
+      if (rateAllowed !== true || !nativePlaybackRateSupported || !Number.isFinite(rate)
+          || rate < 0.5 || rate > 2 || video.seeking || video.ended) return { ok: false };
+      if (Math.abs(video.playbackRate - rate) > 0.0001) {
+        // Retire the fixed-rate PCM source before changing the element,
+        // not only on the later asynchronous ratechange event.
+        retireAudioSource('playback-rate-command');
+        if (audioReaderHealth) audioReaderHealth.progress = null;
+        video.playbackRate = rate;
+      }
+      if (!Number.isFinite(video.playbackRate) || Math.abs(video.playbackRate - rate) > 0.001) {
+        return { ok: false };
+      }
     } else {
       return { ok: false };
     }
@@ -672,6 +686,7 @@ if (!window.__BrowserPort_listener) {
 
   function isNativeGrantCurrent(grant) {
     return grant && grant === nativeGrant && nativePlaybackSupported
+      && (!grant.rateAllowed || nativePlaybackRateSupported)
       && grant.socket === webSocket && webSocket?.readyState === WebSocket.OPEN
       && announcedVideoEncoder && captureActive && capturedVideoIsCurrent(grant.video)
       && grant.src === lastVideoSrc && grant.stream === lastVideoStream
@@ -698,13 +713,15 @@ if (!window.__BrowserPort_listener) {
     }
   }
 
-  function setNativeGrant({ captureId, mediaId, pageUrl, allow }) {
+  function setNativeGrant({ captureId, mediaId, pageUrl, allow, allowRate }) {
     if (!captureActive || captureId !== currentCaptureId || mediaId !== controlMediaId
       || !controlMediaId || pageUrl !== location.href) return { ok: false };
     if (allow === false) {
       clearNativeGrant();
       return { ok: true };
     }
+    if (allowRate !== undefined && typeof allowRate !== 'boolean') return { ok: false };
+    if (allowRate === true && !nativePlaybackRateSupported) return { ok: false };
     if (allow !== true || !isNativeRelayUrl() || !nativePlaybackSupported || !announcedVideoEncoder
       || !webSocket || webSocket.readyState !== WebSocket.OPEN
       || !capturedVideoIsCurrent(videoElement)) return { ok: false };
@@ -713,9 +730,11 @@ if (!window.__BrowserPort_listener) {
     if (youtube && youtubeControlBlocked(youtubePlayer)) return { ok: false };
     clearNativeGrant();
     nativeGrant = { token: crypto.randomUUID(), socket: webSocket, video: videoElement,
-      src: lastVideoSrc, stream: lastVideoStream, captureId, mediaId, pageUrl, youtubePlayer };
+      src: lastVideoSrc, stream: lastVideoStream, captureId, mediaId, pageUrl, youtubePlayer,
+      rateAllowed: allowRate === true };
     if (youtubePlayer) observeYouTubeGrant(nativeGrant);
-    sendJsonMessage({ type: 'video-control-grant-v1', playerId: currentPlayerId, token: nativeGrant.token });
+    sendJsonMessage({ type: 'video-control-grant-v1', playerId: currentPlayerId, token: nativeGrant.token,
+      ...(nativeGrant.rateAllowed ? {rateAllowed:true} : {}) });
     reportNativePlaybackState(true);
     return { ok: true };
   }
@@ -727,11 +746,14 @@ if (!window.__BrowserPort_listener) {
     if (socket !== webSocket || !/^\d{1,20}$/.test(message.requestId ?? '')
       || !Number.isSafeInteger(message.expiresMs) || message.expiresMs <= Date.now()
       || message.expiresMs > Date.now() + 2500 || !current() || nativePlaybackPending === grant
-      || !['play', 'pause', 'seek'].includes(message.action)) return;
+      || !['play', 'pause', 'seek', 'rate'].includes(message.action)
+      || (message.action === 'rate' && (!grant.rateAllowed || !nativePlaybackRateSupported
+        || message.time !== undefined || !Number.isFinite(message.rate) || message.rate < 0.5 || message.rate > 2))
+      || (message.action !== 'rate' && message.rate !== undefined)) return;
     nativePlaybackPending = grant;
     let result;
     try {
-      result = await toolbarPlayback({ ...grant, action: message.action, time: message.time },
+      result = await toolbarPlayback({ ...grant, action: message.action, time: message.time, rate: message.rate },
         () => current() && message.expiresMs > Date.now());
     } catch {
       result = { ok: false };
@@ -949,6 +971,7 @@ if (!window.__BrowserPort_listener) {
     retireAudioSource();
     audioWatchSupported = false;
     nativePlaybackSupported = false;
+    nativePlaybackRateSupported = false;
     nativePlaybackStateSupported = false;
     clearNativeGrant();
     announcedVideoEncoder = null;
@@ -1018,6 +1041,7 @@ if (!window.__BrowserPort_listener) {
         videoWatchSupported = message.capabilities?.videoWatchV1 === true;
         audioWatchSupported = message.capabilities?.audioWatchV1 === true && isNativeRelayUrl();
         nativePlaybackSupported = message.capabilities?.videoControlV1 === true;
+        nativePlaybackRateSupported = nativePlaybackSupported && message.capabilities?.videoControlRateV1 === true;
         nativePlaybackStateSupported = message.capabilities?.videoControlStateV1 === true;
         announceVideoSource();
       } else if (message.type === 'video-control-command-v1') {
