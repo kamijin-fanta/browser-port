@@ -79,14 +79,15 @@ jobs:
           BROWSER_PORT_CHROME_READER_PROBE=1 xvfb-run -a npm test || status=$?
           BROWSER_PORT_CHROME_READER_PROBE=stall xvfb-run -a npm test || status=$?
           # The 32-frame queue did not improve fixed-generation continuity.
-          # Retain the default product path; measure whether both streams
-          # sustain the longer 31-second paired-check workflow.
+          # Retain the default product path. The isolated noise fixture
+          # compares actual neighboring PCM to its known decoded waveform
+          # while also measuring 31-second paired-check readiness.
           set -o pipefail
           baseline_completed=0
           for trial in 1 2 3; do
             echo "Default audio pair-ready trial: $trial"
             BROWSER_PORT_CHROME_CLOCK_PROBE=1 BROWSER_PORT_CHROME_PROBE_AUDIO_PATH=default \
-              BROWSER_PORT_CHROME_PROBE_SECONDS=35 xvfb-run -a npm test | tee "$RUNNER_TEMP/browserport-audio-trial.log" || status=$?
+              BROWSER_PORT_CHROME_PROBE_SECONDS=35 BROWSER_PORT_CHROME_FINGERPRINT_PROBE=1 xvfb-run -a npm test | tee "$RUNNER_TEMP/browserport-audio-trial.log" || status=$?
             if grep -Fq 'Audio probe completed: default' "$RUNNER_TEMP/browserport-audio-trial.log"; then
               baseline_completed=1
             fi
