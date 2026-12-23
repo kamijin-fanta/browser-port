@@ -21,6 +21,9 @@ const CAPACITY: usize = 16;
 const CHOOSE: Duration = Duration::from_secs(30);
 const SEND: Duration = Duration::from_millis(250);
 const MAX_WATCH: Duration = Duration::from_secs(22);
+// An explicit paired 31-second capture may need a short startup margin.
+// Never extend legacy binds, accept arbitrary durations, or renew a watch.
+const MAX_PAIR_WATCH: Duration = Duration::from_secs(38);
 const PCM_GAP: Duration = Duration::from_millis(1500);
 
 pub(crate) struct Registry {
@@ -222,6 +225,40 @@ fn valid_pcm(bytes: &[u8]) -> bool {
         && bytes.len() == 20 + payload
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum WatchMode {
+    Single,
+    Pair,
+}
+
+impl WatchMode {
+    fn limit(self) -> Duration {
+        match self {
+            Self::Single => MAX_WATCH,
+            Self::Pair => MAX_PAIR_WATCH,
+        }
+    }
+}
+
+fn reviewed_request<'a>(choice: &'a Value, list: &[Value]) -> Option<(u32, &'a str, WatchMode)> {
+    if choice["type"] != "audio-bind-v1" {
+        return None;
+    }
+    let player = u32::try_from(choice["playerId"].as_u64()?).ok()?;
+    let generation = choice["generation"].as_str()?;
+    let row = list
+        .iter()
+        .find(|row| row["playerId"] == player && row["generation"] == generation)?;
+    let mode = match choice.get("captureSeconds") {
+        None => WatchMode::Single,
+        Some(value) if value.as_u64() == Some(31) && row["mediaIdentity"].is_string() => {
+            WatchMode::Pair
+        }
+        _ => return None,
+    };
+    Some((player, generation, mode))
+}
+
 pub(crate) async fn serve(
     mut ws: WebSocketStream<TcpStream>,
     registry: Arc<RwLock<Registry>>,
@@ -230,7 +267,7 @@ pub(crate) async fn serve(
         let registry = registry.read().await;
         (registry.list(), registry.instance().to_owned())
     };
-    let hello = json!({"type":"audio-sources-v1","protocolVersion":PROTOCOL_VERSION,"instance":instance,"sources":list});
+    let hello = json!({"type":"audio-sources-v1","protocolVersion":PROTOCOL_VERSION,"instance":instance,"pairedCaptureV1":true,"sources":list});
     timeout(SEND, ws.send(Message::Text(hello.to_string().into()))).await??;
     let choice = match timeout(CHOOSE, ws.next()).await {
         Ok(Some(Ok(Message::Text(text)))) if text.len() <= 256 => {
@@ -238,33 +275,29 @@ pub(crate) async fn serve(
         }
         _ => None,
     };
-    let request = choice.as_ref().and_then(|choice| {
-        if choice["type"] != "audio-bind-v1" {
-            return None;
-        }
-        let player = u32::try_from(choice["playerId"].as_u64()?).ok()?;
-        let generation = choice["generation"].as_str()?;
-        list.iter()
-            .any(|row| row["playerId"] == player && row["generation"] == generation)
-            .then_some((player, generation))
-    });
+    let request = choice
+        .as_ref()
+        .and_then(|choice| reviewed_request(choice, &list));
     let selected = match request {
-        Some((player, generation)) => registry
+        Some((player, generation, mode)) => registry
             .read()
             .await
             .select(player, generation)
-            .map(|selected| (selected, player, generation)),
+            .map(|selected| (selected, player, generation, mode)),
         None => None,
     };
-    let Some((mut selected, player, generation)) = selected else {
+    let Some((mut selected, player, generation, mode)) = selected else {
         let end = json!({"type":"audio-ended-v1","reason":"selection no longer available"});
         let _ = timeout(SEND, ws.send(Message::Text(end.to_string().into()))).await;
         let _ = timeout(SEND, ws.close(None)).await;
         return Ok(());
     };
-    let bound = json!({"type":"audio-bound-v1","playerId":player,"generation":generation});
+    let mut bound = json!({"type":"audio-bound-v1","playerId":player,"generation":generation});
+    if mode == WatchMode::Pair {
+        bound["captureSeconds"] = json!(31);
+    }
     timeout(SEND, ws.send(Message::Text(bound.to_string().into()))).await??;
-    let end = Instant::now() + MAX_WATCH;
+    let end = Instant::now() + mode.limit();
     let mut last_pcm = Instant::now();
     loop {
         let deadline = end.min(last_pcm + PCM_GAP);
@@ -313,6 +346,41 @@ mod tests {
         bytes.extend(1_u16.to_le_bytes());
         bytes.extend(tag.to_le_bytes());
         bytes
+    }
+
+    #[test]
+    fn watch_duration_is_explicit_bounded_and_requires_correlated_media() {
+        let mut choice = json!({"type":"audio-bind-v1","playerId":1,"generation":"1"});
+        let row = json!({"playerId":1,"generation":"1","mediaIdentity":"1:reviewed"});
+        let list = [row.clone()];
+        assert_eq!(
+            reviewed_request(&choice, &list),
+            Some((1, "1", WatchMode::Single))
+        );
+        assert_eq!(WatchMode::Single.limit(), Duration::from_secs(22));
+        choice["captureSeconds"] = json!(31);
+        assert_eq!(
+            reviewed_request(&choice, &list),
+            Some((1, "1", WatchMode::Pair))
+        );
+        assert_eq!(WatchMode::Pair.limit(), Duration::from_secs(38));
+        assert!(reviewed_request(&choice, &[json!({"playerId":1,"generation":"1"})]).is_none());
+        for invalid in [
+            json!(0),
+            json!(15),
+            json!(30),
+            json!(32),
+            json!(9999),
+            json!("31"),
+            json!(null),
+            json!(31.5),
+        ] {
+            choice["captureSeconds"] = invalid;
+            assert!(reviewed_request(&choice, &list).is_none());
+        }
+        choice["captureSeconds"] = json!(31);
+        choice["generation"] = json!("2");
+        assert!(reviewed_request(&choice, &list).is_none());
     }
 
     #[tokio::test]
@@ -433,7 +501,10 @@ mod tests {
             tokio_tungstenite::tungstenite::Error::Http(resp) if resp.status().as_u16() == 403));
         let mut a = publisher(&base).await;
         let mut b = publisher(&base).await;
-        let announce = |player| json!({"type":"audio-source-v1","state":"start","playerId":player,"title":"same"});
+        let announce = |player| {
+            json!({"type":"audio-source-v1","state":"start","playerId":player,"title":"same",
+            "mediaKey":"aabbccdd-1111-4444-8888-123456789abc"})
+        };
         send(&mut a, announce(1)).await;
         pong(&mut a).await;
         send(&mut b, announce(2)).await;
@@ -442,12 +513,24 @@ mod tests {
         let list: Value =
             serde_json::from_str(receive(&mut listen).await.to_text().unwrap()).unwrap();
         assert_eq!(list["type"], "audio-sources-v1");
+        assert_eq!(list["pairedCaptureV1"], true);
         assert_eq!(list["sources"].as_array().unwrap().len(), 2);
         let choice = json!({"type":"audio-bind-v1","playerId":1,"generation":list["sources"][0]["generation"]});
         send(&mut listen, choice.clone()).await;
         let bound: Value =
             serde_json::from_str(receive(&mut listen).await.to_text().unwrap()).unwrap();
         assert_eq!(bound["type"], "audio-bound-v1");
+        assert!(bound.get("captureSeconds").is_none());
+        let (mut paired, _) = connect_async(&endpoint).await.unwrap();
+        let _: Value = serde_json::from_str(receive(&mut paired).await.to_text().unwrap()).unwrap();
+        let mut pair_choice = choice.clone();
+        pair_choice["captureSeconds"] = json!(31);
+        send(&mut paired, pair_choice).await;
+        let pair_bound: Value =
+            serde_json::from_str(receive(&mut paired).await.to_text().unwrap()).unwrap();
+        assert_eq!(pair_bound["type"], "audio-bound-v1");
+        assert_eq!(pair_bound["captureSeconds"], 31);
+        assert_eq!(pair_bound["generation"], bound["generation"]);
         b.send(Message::Binary(pcm(1, 1.0).into())).await.unwrap();
         b.send(Message::Binary(pcm(2, 1.0).into())).await.unwrap();
         pong(&mut b).await;
@@ -464,12 +547,18 @@ mod tests {
             receive(&mut listen).await.into_data().as_ref(),
             pcm(1, 0.25)
         );
+        assert_eq!(receive(&mut paired).await, clock);
+        assert_eq!(
+            receive(&mut paired).await.into_data().as_ref(),
+            pcm(1, 0.25)
+        );
         let (mut stale, _) = connect_async(&endpoint).await.unwrap();
         let _ = receive(&mut stale).await;
         send(&mut a, announce(1)).await;
         pong(&mut a).await;
         a.send(Message::Binary(pcm(1, -0.25).into())).await.unwrap();
         assert!(receive(&mut listen).await.is_close());
+        assert!(receive(&mut paired).await.is_close());
         send(&mut stale, choice).await;
         let ended: Value =
             serde_json::from_str(receive(&mut stale).await.to_text().unwrap()).unwrap();

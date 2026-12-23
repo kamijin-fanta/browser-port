@@ -216,7 +216,7 @@ async function sourceList(address, kind) {
     return list;
   } finally { socket.ws.close(); }
 }
-async function watch(address, kind, player, {allowRebind=false}={}) {
+async function watch(address, kind, player, {allowRebind=false,pair=false}={}) {
   const socket = nativeSocket(address + '/' + kind + '-watch-v1');
   let keep=false;
   try {
@@ -225,11 +225,19 @@ async function watch(address, kind, player, {allowRebind=false}={}) {
     const source = list.sources.find(x=>x.playerId===player);
     if(!source && allowRebind) return null;
     assert.ok(source, kind + ' source missing for ' + player);
-    socket.ws.send(JSON.stringify({type:kind+'-bind-v1',playerId:player,generation:source.generation}));
+    if(pair){
+      assert.equal(kind,'audio');
+      assert.equal(list.pairedCaptureV1,true,'Agent must explicitly support paired capture');
+      assert.ok(source.mediaIdentity,'paired capture requires correlated media');
+    }
+    socket.ws.send(JSON.stringify({type:kind+'-bind-v1',playerId:player,generation:source.generation,
+      ...(pair?{captureSeconds:31}:{})}));
     const bound = JSON.parse((await socket.next()).data);
     if(allowRebind && bound.type===kind+'-ended-v1' && bound.reason==='selection no longer available') return null;
     assert.equal(bound.type, kind+'-bound-v1');
     assert.equal(bound.generation,source.generation);
+    if(pair) assert.equal(bound.captureSeconds,31,'Agent must confirm the requested bounded watch');
+    else assert.equal(bound.captureSeconds,undefined);
     keep=true;
     return {...socket, source, instance:list.instance};
   } finally {
@@ -295,7 +303,7 @@ async function measureFixedAudio(t,address,label,changeFocus){
   const taps=[];
   try {
     for(const player of [1,2]){
-      const tap=await until(()=>watch(address,'audio',player,{allowRebind:true}),
+      const tap=await until(()=>watch(address,'audio',player,{allowRebind:true,pair:audioProbeSeconds===35}),
         label+' initial PCM bind for deck '+player);
       taps.push(tap);
     }
