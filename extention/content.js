@@ -1826,7 +1826,8 @@ if (!window.__BrowserPort_listener) {
   }
 
   // Chromium can expose discarded-frame stats for TrackProcessor. Read
-  // only at watch start and sample-clock retirement, never on the PCM hot path.
+  // at watch start, sample-clock retirement, and on rare bounded clock
+  // jitter candidates. Never read it for a normal PCM callback.
   function readAudioTrackDiscardCount() {
     if (audioCaptureMode !== 'track') return null;
     const count = audioTrackProcessor?.discardedFrames;
@@ -1922,6 +1923,23 @@ if (!window.__BrowserPort_listener) {
     if (audioCaptureMode !== 'webaudio') startAudioTrackProcessor();
   }
 
+  // A small timestamp wobble can leave the PCM itself contiguous. Allow
+  // only limited uncertainty on an already-reviewed TrackProcessor scope
+  // with usable, unchanged discard stats. The source/sample anchor remains
+  // fixed; the minimum observed whole-buffer period can only narrow the
+  // allowance. A hidden partial loss below this bound is not provably
+  // distinguishable from timestamp jitter; never claim sample-exact timing.
+  function allowBoundedTrackClockJitter(c, intervalError, residualUs, minStepUs) {
+    const boundedClockUs = Math.min(5000, Math.max(20, minStepUs * 0.25));
+    if (c.mode !== 'track' || Math.abs(intervalError) > boundedClockUs
+      || Math.abs(residualUs) > boundedClockUs) return false;
+    if (!audioWatchSupported || !audioScope || audioScope.mode !== 'track'
+      || !scopedAudioMediaIsCurrent(audioScope)) return false;
+    const count = readAudioTrackDiscardCount();
+    return count !== null && audioScope.initialTrackDiscards !== null
+      && count === audioScope.initialTrackDiscards;
+  }
+
   // Map the source's actual audio clock onto the video timeline once. Raw
   // video.currentTime can be identical for two callbacks delivered together
   // (e.g. 512-frame WebAudio buffers on macOS), followed by a double step.
@@ -1944,7 +1962,7 @@ if (!window.__BrowserPort_listener) {
       audioMediaClock = { rate: sampleRate, mode: audioCaptureMode, socket: webSocket,
         capture: currentCaptureId, media: controlMediaId, key: watchMediaKey,
         mediaUs: observedUs, sourceUs: sourceClockUs, previousUs: sourceClockUs,
-        previousFrames: frames, inputFrames: frames };
+        previousFrames: frames, inputFrames: frames, minStepUs: frames * 1e6 / sampleRate };
       return observedUs;
     }
     const step = c.previousFrames * 1_000_000 / c.rate;
@@ -1961,16 +1979,22 @@ if (!window.__BrowserPort_listener) {
     }
     const interval = sourceClockUs - c.previousUs;
     const intervalError = interval - step;
-    const cause = interval === 0 ? 'duplicate'
+    const residualUs = sourceClockUs - c.sourceUs - elapsed;
+    const strictCause = interval === 0 ? 'duplicate'
       : interval < 0 ? 'backward'
       : intervalError > tolerance ? 'long-interval'
       : intervalError < -tolerance ? 'short-interval'
-      : Math.abs(sourceClockUs - c.sourceUs - elapsed) > 2000 ? 'cumulative-drift'
+      : Math.abs(residualUs) > 2000 ? 'cumulative-drift'
       : null;
-    if (cause !== null) {
-      handleAudioClockFault(cause);
+    const minStepUs = Math.min(c.minStepUs, step, frames * 1e6 / sampleRate);
+    const mayBeJitter = strictCause === 'long-interval' || strictCause === 'short-interval'
+      || strictCause === 'cumulative-drift';
+    if (strictCause !== null
+      && !(mayBeJitter && allowBoundedTrackClockJitter(c, intervalError, residualUs, minStepUs))) {
+      handleAudioClockFault(strictCause);
       return null;
     }
+    c.minStepUs = minStepUs;
     c.previousUs = sourceClockUs;
     c.previousFrames = frames;
     c.inputFrames += frames;

@@ -32,10 +32,10 @@ assert.ok(clockProbe || audioProbeSeconds===17,'long capture is fixture-only');
 const fingerprintProbe=process.env.BROWSER_PORT_CHROME_FINGERPRINT_PROBE==='1';
 assert.ok(!fingerprintProbe||(clockProbe&&audioProbePath==='default'),'waveform diagnostics use the isolated normal track path');
 const clockVariant=process.env.BROWSER_PORT_CHROME_CLOCK_VARIANT || 'default';
-assert.ok(['default','bounded'].includes(clockVariant));
+assert.ok(['default','bounded','strict'].includes(clockVariant));
 assert.ok(clockVariant==='default'||fingerprintProbe,'clock alternative is isolated fixture-only');
 const dropProbe=process.env.BROWSER_PORT_CHROME_DROP_PROBE==='1';
-assert.ok(!dropProbe||(fingerprintProbe&&clockVariant==='bounded'&&audioProbeSeconds===17),'deliberate loss uses a separate short fixture');
+assert.ok(!dropProbe||(fingerprintProbe&&clockVariant==='default'&&audioProbeSeconds===17),'deliberate loss uses the product path in a separate short fixture');
 async function stageProbeExtension(dir) {
   const staged=join(dir,'extension');
   await cp(extensionDir,staged,{recursive:true});
@@ -136,11 +136,10 @@ async function stageProbeExtension(dir) {
       'if(fixtureDropPcm(mono, audioData.sampleRate)) return;\n    fixtureObservePcm(mono, audioData.sampleRate, currentTime, audioData.timestamp);\n    sendAudioChunk(mono, audioData.sampleRate, currentTime, audioData.timestamp);');
     replaceOnce("  function handleAudioClockFault(cause) {",
       "  function handleAudioClockFault(cause) {\n    if(fixtureFaults<8&&fixtureLogPcmPair(cause)) fixtureFaults++;");
-    if(clockVariant==='bounded'){
+    if(code.includes('function allowBoundedTrackClockJitter(')){
       replaceOnce('c.minStepUs = minStepUs;',`
-        if(c.mode==='track'&&fixtureAccepted<8&&(Math.abs(intervalError)>2000
-          ||Math.abs(sourceClockUs-c.sourceUs-elapsed)>2000)
-          &&fixtureLogPcmPair('candidate-accepted'))fixtureAccepted++;
+        if(c.mode==='track'&&fixtureAccepted<8&&strictCause!==null
+          &&fixtureLogPcmPair('product-jitter-accepted'))fixtureAccepted++;
         c.minStepUs = minStepUs;`);
     }
   }
@@ -196,10 +195,10 @@ test('fixture-only audio variant preserves product source and clock guard', {
   assert.equal(code.includes('maxBufferSize: 32'), audioProbePath==='track-buffer32');
   assert.equal(code.includes('fixtureObservePcm'),fingerprintProbe);
   assert.ok(!source.includes('fixtureObservePcm'));
-  assert.equal(code.includes('Math.abs(sourceClockUs - c.sourceUs - elapsed) > cumulativeTolerance'),clockVariant==='bounded');
-  if(clockVariant==='default')assert.ok(code.includes('Math.abs(sourceClockUs - c.sourceUs - elapsed) > 2000'));
+  assert.ok(code.includes('Math.abs(residualUs) > 2000'));
   assert.ok(code.includes('Math.abs(observedUs - predicted) > 200000'));
-  assert.ok(!source.includes('boundedClockUs'));
+  assert.ok(!source.includes('fixtureLogPcmPair'));
+  assert.ok(source.includes('audioScope.initialTrackDiscards'));
   execFileSync(process.execPath,['--check',join(staged,'content.js')]);
 });
 
@@ -743,6 +742,11 @@ test(readerProbe ? 'real Chrome audio reader replacement keeps the other deck li
         for(const [i,tap] of [aw,bw].entries()){
           await until(()=>tap.drain().some(raw=>pcmEvidence(raw,i+1)), 'drop non-silent PCM '+(i+1));
         }
+        const initial=await sourceList(address,'audio');
+        assert.equal(aw.closed(),false,'A exact fixed watch live before the deliberate drop');
+        assert.equal(bw.closed(),false,'B exact fixed watch live before the deliberate drop');
+        assert.equal(initial.sources.find(row=>row.playerId===1)?.generation,aw.source.generation);
+        assert.equal(initial.sources.find(row=>row.playerId===2)?.generation,bw.source.generation);
         await a.evaluate(()=>document.dispatchEvent(new Event('browserport-fixture-drop-pcm')));
         await until(()=>droppedPcm[0].length===1&&aw.closed(),'dropped whole A buffer retired initial watch');
         const summary=reportFingerprints(true);

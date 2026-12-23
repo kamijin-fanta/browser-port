@@ -447,6 +447,40 @@ test('fixture candidate rejects whole-buffer loss, backward, duplicate, short-fr
   assert.deepEqual(states(w.count).slice(-2),['stop','pcm'],'WebAudio remains unchanged');
 });
 
+test('reviewed TrackProcessor accepts bounded wobble only with unchanged usable discard evidence', () => {
+  const setup=discards=>{
+    const f=scopedFixture();f.enable();f.trackClockFixture();f.trackDiscards(discards);
+    f.packet(48000,1024,1_000_000);return f;
+  };
+  for(const [before,after,allowed] of [[7,7,true],[undefined,undefined,false],[7,8,false],[7,0,false],[7,undefined,false]]){
+    const f=setup(before);f.trackDiscards(after);f.tab.currentTime+=1024/48000;
+    f.packet(48000,1024,1_025_333);
+    assert.equal(f.count.some(m=>m.state==='stop'),!allowed);
+    if(allowed){
+      f.tab.currentTime+=1024/48000;f.packet(48000,1024,1_042_667);
+      assert.deepEqual(f.count.filter(m=>m.type==='pcm').map(m=>m.positionUs),[8000000,8021333,8042667]);
+      assert.deepEqual(f.count.filter(m=>m.state==='start'||m.state==='stop').map(m=>m.state),['start']);
+    }
+  }
+  for(const [delta,cause] of [[42_667,'long-interval'],[26_667,'long-interval'],[0,'duplicate'],[-1,'backward']]){
+    const f=setup(0);f.tab.currentTime+=1024/48000;f.packet(48000,1024,1_000_000+delta);
+    assert.deepEqual(states(f.count).slice(-2),['stop','pcm']);
+    assert.equal(f.diagnostics.at(-1).at(2),cause);
+  }
+  const f=setup(0);
+  for(let i=1;i<=6;i++){f.tab.currentTime+=1024/48000;f.packet(48000,1024,Math.round(1e6+i*1024*1e6/48000+i*1000));}
+  assert.equal(f.diagnostics.at(-1).at(2),'cumulative-drift');
+  const legacy=scopedFixture();legacy.trackClockFixture();legacy.trackDiscards(0);
+  legacy.packet(48000,1024,1_000_000);legacy.tab.currentTime+=1024/48000;
+  legacy.packet(48000,1024,1_025_333);
+  assert.equal(legacy.count.filter(m=>m.state==='start').length,0);
+  // The old clock was retired: next scoped-ready packet starts its own
+  // anchor, rather than borrowing the earlier legacy sample time.
+  legacy.enable();legacy.tick(201);legacy.tab.currentTime=9;
+  legacy.packet(48000,1024,1_042_667);
+  assert.equal(legacy.count.at(-1).positionUs,9e6);
+});
+
 test('clock retirement logs only the capture path and fault category, once per watch', () => {
   const cases = [
     ['track', 'duplicate', [1_000_000]],

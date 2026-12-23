@@ -78,32 +78,28 @@ jobs:
           xvfb-run -a npm test || status=$?
           BROWSER_PORT_CHROME_READER_PROBE=1 xvfb-run -a npm test || status=$?
           BROWSER_PORT_CHROME_READER_PROBE=stall xvfb-run -a npm test || status=$?
-          # Same-runner comparison in isolated copies: normal source-clock
-          # guard versus finite quarter-buffer jitter envelope. Noise
-          # fingerprints diagnose adjacent and anchor-to-current PCM.
+          # Repeat the 35-second actual A/B fixture on the product path.
+          # The guarded timestamp allowance is used only on an exact
+          # active TrackProcessor scope with unchanged discard evidence.
           set -o pipefail
           baseline_completed=0
-          bounded_completed=0
-          for variant in default bounded bounded default; do
-            echo "Audio clock pair-ready variant: $variant"
+          for trial in 1 2 3; do
+            echo "Product guarded PCM trial: $trial"
             BROWSER_PORT_CHROME_CLOCK_PROBE=1 BROWSER_PORT_CHROME_PROBE_AUDIO_PATH=default \
               BROWSER_PORT_CHROME_PROBE_SECONDS=35 BROWSER_PORT_CHROME_FINGERPRINT_PROBE=1 \
-              BROWSER_PORT_CHROME_CLOCK_VARIANT="$variant" xvfb-run -a npm test | tee "$RUNNER_TEMP/browserport-audio-trial.log" || status=$?
+              xvfb-run -a npm test | tee "$RUNNER_TEMP/browserport-audio-trial.log" || status=$?
             if grep -Fq 'Audio probe completed: default clock=default' "$RUNNER_TEMP/browserport-audio-trial.log"; then
               baseline_completed=1
             fi
-            if grep -Fq 'Audio probe completed: default clock=bounded' "$RUNNER_TEMP/browserport-audio-trial.log"; then
-              bounded_completed=1
-            fi
           done
-          if [ "$baseline_completed" -ne 1 ] || [ "$bounded_completed" -ne 1 ]; then
-            echo 'A clock comparison variant never completed.'
+          if [ "$baseline_completed" -ne 1 ]; then
+            echo 'No guarded product comparison trial completed.'
             status=1
           fi
-          # Separate fixture injects one complete raw PCM drop. No
-          # production extension source or clock contract is changed.
+          # Separate fixture drops one whole raw PCM buffer to verify the
+          # product guard still retires the original exact Audio Watch.
           BROWSER_PORT_CHROME_CLOCK_PROBE=1 BROWSER_PORT_CHROME_FINGERPRINT_PROBE=1 \
-            BROWSER_PORT_CHROME_CLOCK_VARIANT=bounded BROWSER_PORT_CHROME_DROP_PROBE=1 xvfb-run -a npm test || status=$?
+            BROWSER_PORT_CHROME_DROP_PROBE=1 xvfb-run -a npm test || status=$?
           exit "$status"
 
   build:
