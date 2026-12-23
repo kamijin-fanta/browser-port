@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
+import { stageClockVariant } from './chrome/pcm-clock-variant.mjs';
 
 const source = readFileSync(new URL('../extention/content.js', import.meta.url), 'utf8');
 const entry = '  consumePendingSearchRequest();\n}';
@@ -225,7 +226,7 @@ test('pause, buffering, attempts to move time, and source changes do not trigger
   }
 });
 
-function scopedFixture(youtube = false) {
+function scopedFixture(youtube = false, code = source) {
   let now = 1000;
   let classes = 'html5-video-player';
   const player = { getAttribute: () => classes };
@@ -258,7 +259,7 @@ function scopedFixture(youtube = false) {
     WebSocket: { OPEN: 1 },
     socket, tab, URL, location,
   };
-  runInNewContext(source.slice(0, -entry.length - 1) + `
+  runInNewContext(code.slice(0, -entry.length - 1) + `
     videoElement = tab;
     captureActive = true;
     currentPlayerId = 1;
@@ -378,6 +379,72 @@ test('missing source buffer, duplicate clock and unreported media jump retire sc
   assert.deepEqual(states(f.count).slice(-2),['stop','pcm']);
   f.tick(201);f.packet(48000,512,4_000_000);f.packet(48000,512,null);
   assert.deepEqual(states(f.count).slice(-2),['stop','pcm']);
+});
+
+test('fixture bounded track clock tolerates a timestamp-only wobble but never renews the anchor', () => {
+  const track=stageClockVariant(source,'bounded');
+  for(const variant of ['default','bounded']){
+    const f=scopedFixture(false,variant==='bounded'?track:source);f.enable();f.trackClockFixture();
+    const rate=48000,frames=1024,step=frames*1e6/rate;
+    f.packet(rate,frames,1_000_000);
+    for(let i=1;i<5;i++){
+      f.tab.currentTime=8+i*frames/rate;
+      f.packet(rate,frames,Math.round(1_000_000+i*step+(i===2?4000:0)));
+    }
+    assert.equal(f.count.filter(m=>m.state==='stop').length,variant==='bounded'?0:1);
+    if(variant==='bounded'){
+      assert.deepEqual(f.count.filter(m=>m.type==='pcm').map(m=>m.positionUs),
+        Array.from({length:5},(_,i)=>Math.round(8e6+i*step)));
+    }
+  }
+  const f=scopedFixture(false,track);f.enable();f.trackClockFixture();
+  f.packet(48000,1024,1_000_000);
+  for(let i=1;i<=6;i++){
+    f.tab.currentTime+=1024/48000;
+    f.packet(48000,1024,Math.round(1_000_000+i*1024*1e6/48000+i*1000));
+  }
+  assert.deepEqual(f.count.filter(m=>m.state==='start'||m.state==='stop').map(m=>m.state),['start','stop']);
+  assert.equal(f.diagnostics.at(-1).at(2),'cumulative-drift');
+});
+
+test('fixture candidate rejects whole-buffer loss, backward, duplicate, short-frame gap and media changes', () => {
+  const code=stageClockVariant(source,'bounded');
+  for(const [frames,rate,delta,expected] of [
+    [1024,48000,42667,'long-interval'],
+    [512,48000,21333,'long-interval'],
+    [256,48000,10667,'long-interval'],
+    [1024,48000,0,'duplicate'],
+    [1024,48000,-1,'backward'],
+  ]){
+    const f=scopedFixture(false,code);f.enable();f.trackClockFixture();
+    f.packet(rate,frames,1_000_000);
+    f.tab.currentTime+=frames/rate;
+    f.packet(rate,frames,1_000_000+delta);
+    assert.deepEqual(states(f.count).slice(-2),['stop','pcm']);
+    assert.equal(f.diagnostics.at(-1).at(2),expected);
+  }
+  // A hidden 256-sample gap even between 1024-sample buffers is
+  // still above the hard 5ms cap. A smaller gap with the same metadata
+  // as clock jitter is fundamentally ambiguous, so this is fixture-only.
+  const hidden=scopedFixture(false,code);hidden.enable();hidden.trackClockFixture();
+  hidden.packet(48000,1024,1_000_000);
+  hidden.tab.currentTime+=1024/48000;
+  hidden.packet(48000,1024,1_026_667);
+  assert.equal(hidden.diagnostics.at(-1).at(2),'long-interval');
+  const f=scopedFixture(false,code);f.enable();f.trackClockFixture();
+  f.packet(48000,256,1_000_000);
+  f.tab.currentTime+=256/48000;
+  f.packet(48000,1024,1_005_333);
+  f.tab.currentTime+=1024/48000;
+  f.packet(48000,1024,1_031_999);
+  assert.equal(f.diagnostics.at(-1).at(2),'long-interval','an earlier small frame keeps the cumulative envelope narrow');
+  const g=scopedFixture(false,code);g.enable();g.trackClockFixture();g.packet(48000,1024,1_000_000);
+  g.tab.currentTime+=3;
+  g.packet(48000,1024,1_021_333);
+  assert.deepEqual(states(g.count).slice(-2),['stop','pcm']);
+  const w=scopedFixture(false,code);w.enable();w.packet(48000,1024,1_000_000);
+  w.tab.currentTime+=1024/48000;w.packet(48000,1024,1_025_333);
+  assert.deepEqual(states(w.count).slice(-2),['stop','pcm'],'WebAudio remains unchanged');
 });
 
 test('clock retirement logs only the capture path and fault category, once per watch', () => {

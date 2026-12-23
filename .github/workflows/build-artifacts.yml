@@ -78,24 +78,32 @@ jobs:
           xvfb-run -a npm test || status=$?
           BROWSER_PORT_CHROME_READER_PROBE=1 xvfb-run -a npm test || status=$?
           BROWSER_PORT_CHROME_READER_PROBE=stall xvfb-run -a npm test || status=$?
-          # The 32-frame queue did not improve fixed-generation continuity.
-          # Retain the default product path. The isolated noise fixture
-          # compares actual neighboring PCM to its known decoded waveform
-          # while also measuring 31-second paired-check readiness.
+          # Same-runner comparison in isolated copies: normal source-clock
+          # guard versus finite quarter-buffer jitter envelope. Noise
+          # fingerprints diagnose adjacent and anchor-to-current PCM.
           set -o pipefail
           baseline_completed=0
-          for trial in 1 2 3; do
-            echo "Default audio pair-ready trial: $trial"
+          bounded_completed=0
+          for variant in default bounded bounded default; do
+            echo "Audio clock pair-ready variant: $variant"
             BROWSER_PORT_CHROME_CLOCK_PROBE=1 BROWSER_PORT_CHROME_PROBE_AUDIO_PATH=default \
-              BROWSER_PORT_CHROME_PROBE_SECONDS=35 BROWSER_PORT_CHROME_FINGERPRINT_PROBE=1 xvfb-run -a npm test | tee "$RUNNER_TEMP/browserport-audio-trial.log" || status=$?
-            if grep -Fq 'Audio probe completed: default' "$RUNNER_TEMP/browserport-audio-trial.log"; then
+              BROWSER_PORT_CHROME_PROBE_SECONDS=35 BROWSER_PORT_CHROME_FINGERPRINT_PROBE=1 \
+              BROWSER_PORT_CHROME_CLOCK_VARIANT="$variant" xvfb-run -a npm test | tee "$RUNNER_TEMP/browserport-audio-trial.log" || status=$?
+            if grep -Fq 'Audio probe completed: default clock=default' "$RUNNER_TEMP/browserport-audio-trial.log"; then
               baseline_completed=1
             fi
+            if grep -Fq 'Audio probe completed: default clock=bounded' "$RUNNER_TEMP/browserport-audio-trial.log"; then
+              bounded_completed=1
+            fi
           done
-          if [ "$baseline_completed" -ne 1 ]; then
-            echo 'No normal TrackProcessor comparison trial completed.'
+          if [ "$baseline_completed" -ne 1 ] || [ "$bounded_completed" -ne 1 ]; then
+            echo 'A clock comparison variant never completed.'
             status=1
           fi
+          # Separate fixture injects one complete raw PCM drop. No
+          # production extension source or clock contract is changed.
+          BROWSER_PORT_CHROME_CLOCK_PROBE=1 BROWSER_PORT_CHROME_FINGERPRINT_PROBE=1 \
+            BROWSER_PORT_CHROME_CLOCK_VARIANT=bounded BROWSER_PORT_CHROME_DROP_PROBE=1 xvfb-run -a npm test || status=$?
           exit "$status"
 
   build:

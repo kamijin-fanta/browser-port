@@ -30,6 +30,16 @@ test('fixture waveform locates exact adjacent and skipped buffers separately fro
   const measured=analyzeFixturePair(ref,{before,after:skipped});
   assert.equal(measured.category,'pcm-clock-gap-agree');
   assert.ok(Math.abs(measured.pcmGapMs-10.667)<0.05);
+  const anchor=frame(ref,38000,900000);
+  const cumulative=analyzeFixturePair(ref,{before,after,anchor,inputFrames:3027});
+  assert.equal(cumulative.cumulative.category,'pcm-contiguous-clock-gap');
+  assert.equal(cumulative.cumulative.pcmGapMs,0);
+  // Neighboring blocks can be contiguous despite an earlier loss.
+  const priorLoss=analyzeFixturePair(ref,{before,after,anchor,inputFrames:2515});
+  assert.equal(priorLoss.category,'contiguous');
+  assert.ok(Math.abs(priorLoss.cumulative.pcmGapMs-10.667)<0.05);
+  assert.ok(locateFixtureFrame(ref,before).margin<=1);
+
 });
 test('fixture diagnostic declines the wrong reference, repeated pattern or malformed PCM',()=>{
   const ref=fixture(123),wrong=fixture(999);

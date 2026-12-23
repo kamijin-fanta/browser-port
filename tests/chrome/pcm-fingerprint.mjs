@@ -54,11 +54,12 @@ export function locateFixtureFrame(reference,frame){
     const v=score(i);
     if(v>best.correlation) best={index:i,correlation:v};
   }
-  let alternative=-1;
+  let alternative=0;
   for(const point of coarse){
     if(Math.abs(point.index-best.index)<SEPARATE) continue;
     // Verify separation using the same sub-bin refinement around each
     // plausible competitor, so one coarse alignment doesn't hide ambiguity.
+    alternative=Math.max(alternative,point.correlation);
     if(point.correlation<MIN_CORRELATION-0.25) continue;
     for(let i=Math.max(lo,point.index-STRIDE+1);i<=Math.min(hi,point.index+STRIDE-1);i++){
       if(Math.abs(i-best.index)>=SEPARATE) alternative=Math.max(alternative,score(i));
@@ -81,7 +82,18 @@ export function analyzeFixturePair(reference,pair){
   } else if(Math.abs(pcmGapMs-clockGapMs)<=2&&Math.abs(clockGapMs)>2){
     category='pcm-clock-gap-agree';
   }
+  const anchor=pair.anchor&&Number.isSafeInteger(pair.inputFrames)&&pair.inputFrames>=pair.before.frames
+    ? locateFixtureFrame(reference,pair.anchor):null;
+  const cumulative=anchor?(()=>{
+    const clock=(pair.after.timestamp-pair.anchor.timestamp)/1000-pair.inputFrames/RATE*1000;
+    const pcm=(after.index-anchor.index-pair.inputFrames)/RATE*1000;
+    let category='inconclusive';
+    if(Math.abs(pcm)<=2) category=Math.abs(clock)<=2?'contiguous':'pcm-contiguous-clock-gap';
+    else if(Math.abs(pcm-clock)<=2&&Math.abs(clock)>2) category='pcm-clock-gap-agree';
+    return {category,clockGapMs:+clock.toFixed(3),pcmGapMs:+pcm.toFixed(3),
+      correlation:+anchor.correlation.toFixed(3),margin:+anchor.margin.toFixed(3)};
+  })():null;
   return {category,clockGapMs:+clockGapMs.toFixed(3),pcmGapMs:+pcmGapMs.toFixed(3),
     minCorrelation:+Math.min(before.correlation,after.correlation).toFixed(3),
-    minMargin:+Math.min(before.margin,after.margin).toFixed(3)};
+    minMargin:+Math.min(before.margin,after.margin).toFixed(3),cumulative};
 }
