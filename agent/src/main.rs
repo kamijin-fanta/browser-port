@@ -1093,7 +1093,7 @@ async fn handle_connection(
             "role": role_name(role),
             "connectionId": conn_id,
             "server": "browser-port",
-            "capabilities": { "videoWatchV1": true, "audioWatchV1": local && role == Role::BrowserPortExtension,  "videoControlV1": local && role == Role::BrowserPortExtension, "videoControlStateV1": local && role == Role::BrowserPortExtension, "videoControlRateV1": local && role == Role::BrowserPortExtension },
+            "capabilities": { "videoWatchV1": true, "audioWatchV1": local && role == Role::BrowserPortExtension,  "videoControlV1": local && role == Role::BrowserPortExtension, "videoControlStateV1": local && role == Role::BrowserPortExtension, "videoControlRateV1": local && role == Role::BrowserPortExtension, "videoControlLoopV1": local && role == Role::BrowserPortExtension },
         }),
     );
     if role == Role::BrowserPortExtension {
@@ -1328,6 +1328,7 @@ async fn handle_text_message(
                                 conn_id,
                                 value["token"].as_str(),
                                 value["rateAllowed"].as_bool() == Some(true),
+                                value["loopAllowed"].as_bool() == Some(true),
                                 conn_tx,
                             );
                         } else if msg_type == "video-control-result-v1" {

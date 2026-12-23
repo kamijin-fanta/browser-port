@@ -236,6 +236,12 @@ test('native playback permission only comes from popup for the current exact ass
   assert.equal(forwarded.mediaId,row.mediaId);
   assert.equal((await f.request({...permit,allowRate:false})).success,true);
   assert.equal(forwarded.allowRate,false);
+  assert.equal((await f.request({...permit,allowLoop:'true'})).success,false);
+  assert.equal((await f.request({...permit,allow:false,allowLoop:true})).success,false);
+  assert.equal((await f.request({...permit,allowRate:true,allowLoop:true})).success,true);
+  assert.equal(forwarded.allowLoop,true);
+  assert.equal(forwarded.allowRate,true);
+  assert.equal(forwarded.mediaId,row.mediaId);
 
 });
 

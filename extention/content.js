@@ -65,6 +65,7 @@ if (!window.__BrowserPort_listener) {
   let scopedAudioCapturePage = null;
   let nativePlaybackSupported = false;
   let nativePlaybackRateSupported = false;
+  let nativePlaybackLoopSupported = false;
   let nativePlaybackStateSupported = false;
   let nativeGrant = null;
   let youtubeNavigationPending = false;
@@ -687,6 +688,7 @@ if (!window.__BrowserPort_listener) {
   function isNativeGrantCurrent(grant) {
     return grant && grant === nativeGrant && nativePlaybackSupported
       && (!grant.rateAllowed || nativePlaybackRateSupported)
+      && (!grant.loopAllowed || nativePlaybackLoopSupported)
       && grant.socket === webSocket && webSocket?.readyState === WebSocket.OPEN
       && announcedVideoEncoder && captureActive && capturedVideoIsCurrent(grant.video)
       && grant.src === lastVideoSrc && grant.stream === lastVideoStream
@@ -696,11 +698,56 @@ if (!window.__BrowserPort_listener) {
         && !youtubeControlBlocked(grant.youtubePlayer)));
   }
 
+  // The loop attribute is element-local and may outlive its media URL.
+  // Undo only our own unchanged attribute on this exact element, never
+  // touch a replacement element and never override an outside mutation.
+  function takeLoopChange(grant) {
+    const change = grant.loopChange;
+    grant.loopChange = null;
+    if (!change) return null;
+    const changed = (change.observer.takeRecords?.() ?? []).length > 0;
+    change.observer.disconnect?.();
+    return !changed && grant.video.loop === change.applied ? change : null;
+  }
+
+  function applyNativeLoop(grant, desired) {
+    if (!isNativeGrantCurrent(grant) || !grant.loopAllowed || !nativePlaybackLoopSupported
+      || typeof desired !== 'boolean' || typeof grant.video.loop !== 'boolean') return false;
+    const video = grant.video;
+    const previous = takeLoopChange(grant);
+    const original = previous ? previous.original : video.loop;
+    if (video.loop !== desired) video.loop = desired;
+    if (video.loop !== desired) return false;
+    if (desired !== original) {
+      const change = { original, applied: desired, observer: null };
+      try {
+        change.observer = new MutationObserver(() => {
+          if (grant.loopChange === change) {
+            // Any later mutation is outside our synchronous write. Let
+            // the site or operator own the attribute from now on.
+            grant.loopChange = null;
+            change.observer.disconnect();
+          }
+        });
+        change.observer.observe(video, { attributes: true, attributeFilter: ['loop'] });
+        grant.loopChange = change;
+      } catch {
+        if (video.loop === desired) video.loop = original;
+        return false;
+      }
+    }
+    return true;
+  }
+
   function clearNativeGrant() {
     if (!nativeGrant) return;
     const old = nativeGrant;
     nativeGrant = null;
     old.observer?.disconnect();
+    const change = takeLoopChange(old);
+    if (change) {
+      try { old.video.loop = change.original; } catch { /* still revoke the exact grant */ }
+    }
     sendJsonMessage({ type: 'video-control-grant-v1', playerId: currentPlayerId, token: null });
   }
 
@@ -713,7 +760,7 @@ if (!window.__BrowserPort_listener) {
     }
   }
 
-  function setNativeGrant({ captureId, mediaId, pageUrl, allow, allowRate }) {
+  function setNativeGrant({ captureId, mediaId, pageUrl, allow, allowRate, allowLoop }) {
     if (!captureActive || captureId !== currentCaptureId || mediaId !== controlMediaId
       || !controlMediaId || pageUrl !== location.href) return { ok: false };
     if (allow === false) {
@@ -722,6 +769,8 @@ if (!window.__BrowserPort_listener) {
     }
     if (allowRate !== undefined && typeof allowRate !== 'boolean') return { ok: false };
     if (allowRate === true && !nativePlaybackRateSupported) return { ok: false };
+    if (allowLoop !== undefined && typeof allowLoop !== 'boolean') return { ok: false };
+    if (allowLoop === true && !nativePlaybackLoopSupported) return { ok: false };
     if (allow !== true || !isNativeRelayUrl() || !nativePlaybackSupported || !announcedVideoEncoder
       || !webSocket || webSocket.readyState !== WebSocket.OPEN
       || !capturedVideoIsCurrent(videoElement)) return { ok: false };
@@ -731,10 +780,11 @@ if (!window.__BrowserPort_listener) {
     clearNativeGrant();
     nativeGrant = { token: crypto.randomUUID(), socket: webSocket, video: videoElement,
       src: lastVideoSrc, stream: lastVideoStream, captureId, mediaId, pageUrl, youtubePlayer,
-      rateAllowed: allowRate === true };
+      rateAllowed: allowRate === true, loopAllowed: allowLoop === true };
     if (youtubePlayer) observeYouTubeGrant(nativeGrant);
     sendJsonMessage({ type: 'video-control-grant-v1', playerId: currentPlayerId, token: nativeGrant.token,
-      ...(nativeGrant.rateAllowed ? {rateAllowed:true} : {}) });
+      ...(nativeGrant.rateAllowed ? {rateAllowed:true} : {}),
+      ...(nativeGrant.loopAllowed ? {loopAllowed:true} : {}) });
     reportNativePlaybackState(true);
     return { ok: true };
   }
@@ -746,15 +796,20 @@ if (!window.__BrowserPort_listener) {
     if (socket !== webSocket || !/^\d{1,20}$/.test(message.requestId ?? '')
       || !Number.isSafeInteger(message.expiresMs) || message.expiresMs <= Date.now()
       || message.expiresMs > Date.now() + 2500 || !current() || nativePlaybackPending === grant
-      || !['play', 'pause', 'seek', 'rate'].includes(message.action)
+      || !['play', 'pause', 'seek', 'rate', 'loop'].includes(message.action)
       || (message.action === 'rate' && (!grant.rateAllowed || !nativePlaybackRateSupported
         || message.time !== undefined || !Number.isFinite(message.rate) || message.rate < 0.5 || message.rate > 2))
-      || (message.action !== 'rate' && message.rate !== undefined)) return;
+      || (message.action !== 'rate' && message.rate !== undefined)
+      || (message.action === 'loop' && (!grant.loopAllowed || !nativePlaybackLoopSupported
+        || message.time !== undefined || typeof message.loop !== 'boolean'))
+      || (message.action !== 'loop' && message.loop !== undefined)) return;
     nativePlaybackPending = grant;
     let result;
     try {
-      result = await toolbarPlayback({ ...grant, action: message.action, time: message.time, rate: message.rate },
-        () => current() && message.expiresMs > Date.now());
+      result = message.action === 'loop'
+        ? { ok: current() && message.expiresMs > Date.now() && applyNativeLoop(grant, message.loop) }
+        : await toolbarPlayback({ ...grant, action: message.action, time: message.time, rate: message.rate },
+          () => current() && message.expiresMs > Date.now());
     } catch {
       result = { ok: false };
     } finally {
@@ -972,6 +1027,7 @@ if (!window.__BrowserPort_listener) {
     audioWatchSupported = false;
     nativePlaybackSupported = false;
     nativePlaybackRateSupported = false;
+    nativePlaybackLoopSupported = false;
     nativePlaybackStateSupported = false;
     clearNativeGrant();
     announcedVideoEncoder = null;
@@ -1042,6 +1098,7 @@ if (!window.__BrowserPort_listener) {
         audioWatchSupported = message.capabilities?.audioWatchV1 === true && isNativeRelayUrl();
         nativePlaybackSupported = message.capabilities?.videoControlV1 === true;
         nativePlaybackRateSupported = nativePlaybackSupported && message.capabilities?.videoControlRateV1 === true;
+        nativePlaybackLoopSupported = nativePlaybackSupported && message.capabilities?.videoControlLoopV1 === true;
         nativePlaybackStateSupported = message.capabilities?.videoControlStateV1 === true;
         announceVideoSource();
       } else if (message.type === 'video-control-command-v1') {
@@ -2370,6 +2427,7 @@ if (!window.__BrowserPort_listener) {
       duration: Number.isFinite(video.duration) ? video.duration : null,
       playbackRate: Number.isFinite(video.playbackRate) ? video.playbackRate : null,
       paused: !!video.paused, seeking: !!video.seeking, ended: !!video.ended,
+      ...(nativePlaybackLoopSupported && typeof video.loop === 'boolean' ? {loop:video.loop} : {}),
     });
   }
 

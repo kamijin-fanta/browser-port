@@ -46,6 +46,7 @@ const seekTab = document.getElementById('seek-tab');
 const seekPosition = document.getElementById('seek-position');
 const allowNativePlayback = document.getElementById('allow-native-playback');
 const allowNativeRate = document.getElementById('allow-native-rate');
+const allowNativeLoop = document.getElementById('allow-native-loop');
 const revokeNativePlayback = document.getElementById('revoke-native-playback');
 const playbackResult = document.getElementById('playback-result');
 let playbackBusy = false;
@@ -72,6 +73,7 @@ const deckCards = new Map();
   });
   allowNativePlayback.addEventListener('click', () => void controlCurrentTab('allow-native'));
   allowNativeRate.addEventListener('click', () => void controlCurrentTab('allow-native-rate'));
+  allowNativeLoop.addEventListener('click', () => void controlCurrentTab('allow-native-loop'));
   revokeNativePlayback.addEventListener('click', () => void controlCurrentTab('revoke-native'));
   seekPosition.addEventListener('keydown', event => {
     if (event.key === 'Enter' && (event.isComposing || event.repeat || event.keyCode === 229)) {
@@ -270,7 +272,7 @@ function renderPlaybackControls() {
   }
   playbackControls.hidden = !target;
   if (target) playbackTarget.textContent = `プレイヤー ${target.playerId} · このタブの再生操作`;
-  for (const button of [playTab, pauseTab, seekTab, allowNativePlayback, allowNativeRate, revokeNativePlayback]) button.disabled = !target || playbackBusy;
+  for (const button of [playTab, pauseTab, seekTab, allowNativePlayback, allowNativeRate, allowNativeLoop, revokeNativePlayback]) button.disabled = !target || playbackBusy;
 }
 
 function parseSeekPosition(raw) {
@@ -294,16 +296,18 @@ async function controlCurrentTab(action) {
   playbackBusy = true;
   renderPlaybackControls();
   try {
-    const grant = ['allow-native','allow-native-rate','revoke-native'].includes(action);
+    const grant = ['allow-native','allow-native-rate','allow-native-loop','revoke-native'].includes(action);
     const r = await chrome.runtime.sendMessage({
       type: grant ? 'GRANT_NATIVE_PLAYER' : 'CONTROL_PLAYER', ...target,
-      tabId: currentTab.id, pageUrl: currentTab.url, action, time, allow: action === 'allow-native' || action === 'allow-native-rate',
-      ...(grant ? {allowRate:action === 'allow-native-rate'} : {}),
+      tabId: currentTab.id, pageUrl: currentTab.url, action, time, allow: ['allow-native','allow-native-rate','allow-native-loop'].includes(action),
+      ...(grant ? {allowRate:action === 'allow-native-rate' || action === 'allow-native-loop'} : {}),
+      ...(action === 'allow-native-loop' ? {allowLoop:true} : {}),
     });
     if (key === playbackKey) playbackResult.textContent = r?.success
       ? { play: '再生しました。', pause: '一時停止しました。', seek: '移動を要求しました。',
           'allow-native': 'この動画の操作を、同じパソコンのアプリに許可しました。',
           'allow-native-rate': 'この動画の操作と速度変更を、同じパソコンのアプリに許可しました。',
+          'allow-native-loop': 'この動画の操作と速度・ループ変更を、同じパソコンのアプリに許可しました。',
           'revoke-native': 'ローカル再生操作の許可を取り消しました。' }[action]
       : r?.error || '選択したタブを操作できませんでした。';
   } catch {

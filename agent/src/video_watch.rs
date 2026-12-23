@@ -66,6 +66,7 @@ struct Source {
 struct Controls {
     token: String,
     rate_allowed: bool,
+    loop_allowed: bool,
     sender: mpsc::UnboundedSender<Message>,
     pending: Option<(String, oneshot::Sender<&'static str>)>,
     playback: Option<PlaybackState>,
@@ -81,6 +82,7 @@ struct PlaybackState {
     paused: bool,
     seeking: bool,
     ended: bool,
+    looping: Option<bool>,
 }
 
 impl PlaybackState {
@@ -102,6 +104,10 @@ impl PlaybackState {
             paused: value["paused"].as_bool()?,
             seeking: value["seeking"].as_bool()?,
             ended: value["ended"].as_bool()?,
+            looping: match value.get("loop") {
+                Some(v) => Some(v.as_bool()?),
+                None => None,
+            },
         })
     }
 
@@ -110,11 +116,15 @@ impl PlaybackState {
         if age >= PLAYBACK_FRESH {
             return None;
         }
-        Some(json!({
+        let mut state = json!({
             "currentTime":self.current_time, "duration":self.duration, "playbackRate":self.rate,
             "paused":self.paused, "seeking":self.seeking, "ended":self.ended,
             "ageMs":u64::try_from(age.as_millis()).ok()?,
-        }))
+        });
+        if let Some(looping) = self.looping {
+            state["loop"] = json!(looping);
+        }
+        Some(state)
     }
 }
 
@@ -126,6 +136,7 @@ struct Command {
     action: String,
     time: Option<f64>,
     rate: Option<f64>,
+    looping: Option<bool>,
 }
 
 impl Command {
@@ -135,7 +146,7 @@ impl Command {
         if fields.keys().any(|key| {
             !matches!(
                 key.as_str(),
-                "type" | "playerId" | "generation" | "token" | "action" | "time" | "rate"
+                "type" | "playerId" | "generation" | "token" | "action" | "time" | "rate" | "loop"
             )
         }) {
             return None;
@@ -152,6 +163,10 @@ impl Command {
             },
             rate: match fields.get("rate") {
                 Some(value) => Some(value.as_f64()?),
+                None => None,
+            },
+            looping: match fields.get("loop") {
+                Some(value) => Some(value.as_bool()?),
                 None => None,
             },
         })
@@ -284,6 +299,7 @@ impl Registry {
         owner: ConnId,
         token: Option<&str>,
         rate_allowed: bool,
+        loop_allowed: bool,
         sender: &mpsc::UnboundedSender<Message>,
     ) {
         let Some(source) = index(player).and_then(|i| self.players[i].as_mut()) else {
@@ -297,6 +313,7 @@ impl Registry {
             .map(|token| Controls {
                 token: token.into(),
                 rate_allowed,
+                loop_allowed,
                 sender: sender.clone(),
                 pending: None,
                 playback: None,
@@ -378,6 +395,9 @@ impl Registry {
                 if grant.rate_allowed {
                     row["rateAllowed"] = json!(true);
                 }
+                if grant.loop_allowed {
+                    row["loopAllowed"] = json!(true);
+                }
                 if let Some(playback) = grant
                     .playback
                     .as_ref()
@@ -400,10 +420,11 @@ impl Registry {
         if cmd.kind != "video-control-v1" || !valid_token(&cmd.token) {
             return None;
         }
-        match (cmd.action.as_str(), cmd.time, cmd.rate) {
-            ("play" | "pause", None, None) => {}
-            ("seek", Some(time), None) if (0.0..=604_800.0).contains(&time) => {}
-            ("rate", None, Some(rate)) if (0.5..=2.0).contains(&rate) => {}
+        match (cmd.action.as_str(), cmd.time, cmd.rate, cmd.looping) {
+            ("play" | "pause", None, None, None) => {}
+            ("seek", Some(time), None, None) if (0.0..=604_800.0).contains(&time) => {}
+            ("rate", None, Some(rate), None) if (0.5..=2.0).contains(&rate) => {}
+            ("loop", None, None, Some(_)) => {}
             _ => return None,
         }
         let source = self.players[index(cmd.player_id)?].as_mut()?;
@@ -413,6 +434,7 @@ impl Registry {
         let grant = source.controls.as_mut()?;
         if cmd.token != grant.token
             || (cmd.action == "rate" && !grant.rate_allowed)
+            || (cmd.action == "loop" && !grant.loop_allowed)
             || grant
                 .pending
                 .as_ref()
@@ -438,6 +460,9 @@ impl Registry {
         }
         if let Some(rate) = cmd.rate {
             payload["rate"] = json!(rate);
+        }
+        if let Some(looping) = cmd.looping {
+            payload["loop"] = json!(looping);
         }
         // A command can change media time/state even if its reply is lost.
         grant.playback = None;
@@ -543,6 +568,7 @@ pub(crate) async fn serve_control(
                     && source["generation"] == cmd.generation
                     && source["token"] == cmd.token
                     && (cmd.action != "rate" || source["rateAllowed"] == true)
+                    && (cmd.action != "loop" || source["loopAllowed"] == true)
             }) =>
         {
             registry.write().await.dispatch(cmd)
@@ -619,15 +645,15 @@ mod tests {
                 .to_string(),
             )
         };
-        registry.grant(1, 10, Some(A), false, &ta); // old extension or old toolbar grant
-        registry.grant(2, 20, Some(B), false, &tb);
+        registry.grant(1, 10, Some(A), false, false, &ta); // old extension or old toolbar grant
+        registry.grant(2, 20, Some(B), false, false, &tb);
         assert!(registry.list_controls()[0]["rateAllowed"].is_null());
         assert!(registry
             .dispatch(rate(1, "1", A, json!(1.04)).unwrap())
             .is_none());
-        registry.grant(1, 20, Some(NEW), true, &tb); // wrong owner
+        registry.grant(1, 20, Some(NEW), true, false, &tb); // wrong owner
         assert!(registry.list_controls()[0]["rateAllowed"].is_null());
-        registry.grant(1, 10, Some(NEW), true, &ta);
+        registry.grant(1, 10, Some(NEW), true, false, &ta);
         let rows = registry.list_controls();
         assert_eq!(rows[0]["rateAllowed"], true);
         assert!(rows[1]["rateAllowed"].is_null());
@@ -706,6 +732,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn loop_permission_is_separate_exact_and_reports_fresh_state() {
+        const A: &str = "10000000-0000-4000-8000-000000000001";
+        const B: &str = "10000000-0000-4000-8000-000000000002";
+        const NEW: &str = "10000000-0000-4000-8000-000000000003";
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut registry = Registry::default();
+        registry.start(1, 10, "A");
+        registry.start(2, 20, "B");
+        registry.grant(1, 10, Some(A), true, false, &tx);
+        registry.grant(2, 20, Some(B), false, false, &tx);
+        let cmd = |player: u32, generation: &str, token: &str, value: Value| {
+            Command::parse(&json!({
+           "type":"video-control-v1","playerId":player,"generation":generation,"token":token,"action":"loop","loop":value
+        }).to_string())
+        };
+        assert!(registry
+            .dispatch(cmd(1, "1", A, json!(true)).unwrap())
+            .is_none());
+        registry.grant(1, 10, Some(NEW), false, true, &tx);
+        let rows = registry.list_controls();
+        assert_eq!(rows[0]["loopAllowed"], true);
+        assert!(rows[0]["rateAllowed"].is_null() && rows[1]["loopAllowed"].is_null());
+        assert!(registry
+            .dispatch(cmd(1, "1", A, json!(true)).unwrap())
+            .is_none());
+        assert!(registry
+            .dispatch(cmd(1, "2", NEW, json!(true)).unwrap())
+            .is_none());
+        assert!(registry
+            .dispatch(cmd(2, "2", B, json!(true)).unwrap())
+            .is_none());
+        for bad in [json!(1), json!("true"), Value::Null] {
+            assert!(cmd(1, "1", NEW, bad).is_none());
+        }
+        let invalid=Command::parse(&json!({"type":"video-control-v1","playerId":1,"generation":"1","token":NEW,"action":"loop","loop":true,"time":1.}).to_string()).unwrap();
+        assert!(registry.dispatch(invalid).is_none());
+        let invalid=Command::parse(&json!({"type":"video-control-v1","playerId":1,"generation":"1","token":NEW,"action":"play","loop":true}).to_string()).unwrap();
+        assert!(registry.dispatch(invalid).is_none());
+        let sample = |on| json!({"token":NEW,"currentTime":5.,"duration":20.,"playbackRate":1.,"paused":true,"seeking":false,"ended":false,"loop":on});
+        registry.observe_playback(1, 10, &sample(false));
+        assert_eq!(registry.list_controls()[0]["playback"]["loop"], false);
+        let answer = registry
+            .dispatch(cmd(1, "1", NEW, json!(true)).unwrap())
+            .unwrap();
+        let Message::Text(msg) = rx.recv().await.unwrap() else {
+            panic!("command")
+        };
+        let payload: Value = serde_json::from_str(&msg).unwrap();
+        assert_eq!(payload["action"], "loop");
+        assert_eq!(payload["loop"], true);
+        assert!(payload.get("time").is_none() && payload.get("rate").is_none());
+        assert!(registry.list_controls()[0]["playback"].is_null());
+        registry.resolve(
+            1,
+            10,
+            &json!({"token":NEW,"requestId":payload["requestId"],"status":"accepted"}),
+        );
+        assert_eq!(answer.await.unwrap(), "accepted");
+        registry.observe_playback(1, 10, &sample(true));
+        assert_eq!(registry.list_controls()[0]["playback"]["loop"], true);
+        registry.grant(1, 10, None, false, false, &tx);
+        assert!(registry
+            .dispatch(cmd(1, "1", NEW, json!(false)).unwrap())
+            .is_none());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
     async fn control_permission_is_exact_and_independent() {
         const A: &str = "10000000-0000-4000-8000-000000000001";
         const B: &str = "10000000-0000-4000-8000-000000000002";
@@ -722,12 +816,13 @@ mod tests {
             action: action.into(),
             time,
             rate: None,
+            looping: None,
         };
         assert!(registry.list_controls().is_empty());
-        registry.grant(1, 20, Some(A), false, &sender_b);
+        registry.grant(1, 20, Some(A), false, false, &sender_b);
         assert!(registry.list_controls().is_empty());
-        registry.grant(1, 10, Some(A), false, &sender_a);
-        registry.grant(2, 20, Some(B), false, &sender_b);
+        registry.grant(1, 10, Some(A), false, false, &sender_a);
+        registry.grant(2, 20, Some(B), false, false, &sender_b);
         assert!(registry.dispatch(cmd(1, B, "play", None)).is_none());
         assert!(registry.dispatch(cmd(1, A, "search", None)).is_none());
         assert!(registry.dispatch(cmd(1, A, "seek", Some(-1.0))).is_none());
@@ -772,8 +867,8 @@ mod tests {
         registry.start(2, 20, "B");
         registry.observe_playback_at(1, 10, &sample(a, 12.0), now);
         assert!(registry.list_controls_at(now).is_empty());
-        registry.grant(1, 10, Some(a), false, &tx);
-        registry.grant(2, 20, Some(b), false, &tx);
+        registry.grant(1, 10, Some(a), false, false, &tx);
+        registry.grant(2, 20, Some(b), false, false, &tx);
         registry.observe_playback_at(1, 20, &sample(a, 20.0), now);
         registry.observe_playback_at(1, 10, &sample(b, 20.0), now);
         assert!(registry.list_controls_at(now)[0]["playback"].is_null());
@@ -795,6 +890,7 @@ mod tests {
                 action: "seek".into(),
                 time: Some(45.0),
                 rate: None,
+                looping: None,
             })
             .unwrap();
         assert!(registry.list_controls_at(now)[0]["playback"].is_null());
@@ -813,7 +909,7 @@ mod tests {
             registry.list_controls_at(now)[0]["playback"]["currentTime"],
             45.0
         );
-        registry.grant(1, 10, Some(b), false, &tx);
+        registry.grant(1, 10, Some(b), false, false, &tx);
         registry.observe_playback_at(1, 10, &sample(a, 45.0), now);
         assert!(registry.list_controls_at(now)[0]["playback"].is_null());
         registry.start(1, 10, "Replacement");
@@ -898,6 +994,7 @@ mod tests {
         assert_eq!(hello["capabilities"]["videoWatchV1"], true);
         assert_eq!(hello["capabilities"]["videoControlStateV1"], true);
         assert_eq!(hello["capabilities"]["videoControlRateV1"], true);
+        assert_eq!(hello["capabilities"]["videoControlLoopV1"], true);
         for player in [1, 2] {
             send(
                 &mut publisher,
@@ -1012,6 +1109,31 @@ mod tests {
         assert_eq!(rate_list["sources"][0]["playback"]["currentTime"], 12.0);
         assert_eq!(rate_list["sources"][0]["playback"]["paused"], true);
         let _ = observed.close(None).await;
+
+        let (mut denied_loop, _) = connect_async(&control).await.unwrap();
+        let _ = read(&mut denied_loop).await;
+        send(&mut denied_loop,json!({"type":"video-control-v1","playerId":1,"generation":"1","token":new_token,"action":"loop","loop":true})).await;
+        let denied: Value =
+            serde_json::from_str(&read(&mut denied_loop).await.into_text().unwrap()).unwrap();
+        assert_ne!(denied["status"], "accepted");
+        let loop_token = "10000000-0000-4000-8000-000000000003";
+        send(&mut publisher,json!({"type":"video-control-grant-v1","playerId":1,"token":loop_token,"loopAllowed":true})).await;
+        send(&mut publisher,json!({"type":"video-control-state-v1","playerId":1,"token":loop_token,"currentTime":12.,"duration":90.,"playbackRate":1.04,"paused":true,"seeking":false,"ended":false,"loop":false})).await;
+        ack(&mut publisher).await;
+        let (mut loop_client, _) = connect_async(&control).await.unwrap();
+        let loop_list: Value =
+            serde_json::from_str(&read(&mut loop_client).await.into_text().unwrap()).unwrap();
+        assert_eq!(loop_list["sources"][0]["loopAllowed"], true);
+        assert_eq!(loop_list["sources"][0]["playback"]["loop"], false);
+        send(&mut loop_client,json!({"type":"video-control-v1","playerId":1,"generation":"1","token":loop_token,"action":"loop","loop":true})).await;
+        let wire: Value =
+            serde_json::from_str(&read(&mut publisher).await.into_text().unwrap()).unwrap();
+        assert_eq!(wire["action"], "loop");
+        assert_eq!(wire["loop"], true);
+        send(&mut publisher,json!({"type":"video-control-result-v1","playerId":1,"token":loop_token,"requestId":wire["requestId"],"status":"accepted"})).await;
+        let result: Value =
+            serde_json::from_str(&read(&mut loop_client).await.into_text().unwrap()).unwrap();
+        assert_eq!(result["status"], "accepted");
 
         let (mut receiver, _) = connect_async(&watch).await.unwrap();
         let offered: Value =

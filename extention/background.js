@@ -400,12 +400,13 @@ function handoffTouches(playerId, tabId) {
     && (pendingAssignment.playerId === playerId || pendingAssignment.tabId === tabId);
 }
 
-async function controlPlayer({ playerId, tabId, pageUrl, captureId, mediaId, action, time, type, allow, allowRate }) {
+async function controlPlayer({ playerId, tabId, pageUrl, captureId, mediaId, action, time, type, allow, allowRate, allowLoop }) {
   const invalid = { success: false, error: 'プレイヤーまたは動画が変わりました。対象タブで開き直してください。' };
   const grant = type === 'GRANT_NATIVE_PLAYER';
   if (!knownPlayer(playerId) || (grant ? typeof allow !== 'boolean'
     : !['play', 'pause', 'seek'].includes(action))) return invalid;
   if (allowRate !== undefined && (!grant || typeof allowRate !== 'boolean' || (allowRate && allow !== true))) return invalid;
+  if (allowLoop !== undefined && (!grant || typeof allowLoop !== 'boolean' || (allowLoop && allow !== true))) return invalid;
   if (action === 'seek' && (!Number.isFinite(time) || time < 0 || time > 604800)) {
     return { success: false, error: '有効な再生位置を入力してください。' };
   }
@@ -423,6 +424,7 @@ async function controlPlayer({ playerId, tabId, pageUrl, captureId, mediaId, act
     }
     const result = await chrome.tabs.sendMessage(tabId, {
       type: grant ? 'GRANT_NATIVE_PLAYBACK' : 'CONTROL_CAPTURE', captureId, mediaId, pageUrl, action, time, allow, allowRate,
+      ...(allowLoop !== undefined ? {allowLoop} : {}),
     }, { documentId: assignment.documentId });
     if (!current()) return invalid;
     return result?.ok ? { success: true } : {

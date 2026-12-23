@@ -233,6 +233,55 @@ test('native rate is a separately advertised explicit grant and never starts or 
   assert.equal(frames.findLast(m=>m.type==='video-control-grant-v1').token,null);
 });
 
+test('native loop permission owns only its unchanged element attribute and restores on revoke', async () => {
+  const source=read('../extention/content.js');
+  const entry='  consumePendingSearchRequest();\n}';
+  const location={href:'https://video.example/a'},frames=[],observers=[];
+  let token=0,plays=0,pauses=0;
+  const tab={currentTime:5,currentSrc:'a.mp4',duration:90,playbackRate:1,paused:true,seeking:false,ended:false,loop:false,
+    play:async()=>{plays++;},pause:()=>{pauses++;}};
+  let selected=tab;
+  const socket={readyState:1,send:data=>frames.push(JSON.parse(data))};
+  const ctx={tab,socket,location,URL,WebSocket:{OPEN:1},performance:{now:()=>0},
+    crypto:{randomUUID:()=>`10000000-0000-4000-8000-${String(++token).padStart(12,'0')}`},
+    window:{addEventListener(){}},document:{body:{},addEventListener(){},querySelector:()=>selected},
+    MutationObserver:class{constructor(callback){this.callback=callback;this.records=[];observers.push(this);}observe(target){this.target=target;}disconnect(){this.disconnected=true;}takeRecords(){return this.records.splice(0);}},
+    chrome:{runtime:{onMessage:{addListener(){}}}}};
+  runInNewContext(source.slice(0,-entry.length-1)+`
+    captureActive=true;currentCaptureId='cap';controlMediaId='media';videoElement=tab;currentPlayerId=1;
+    lastVideoSrc=tab.currentSrc;webSocket=socket;announcedVideoEncoder={};nativePlaybackSupported=true;nativePlaybackStateSupported=true;
+    globalThis.grant=setNativeGrant;globalThis.command=receiveNativePlayback;globalThis.cap=v=>nativePlaybackLoopSupported=v;
+    globalThis.clear=clearNativeGrant;
+  }`,ctx);
+  const target={captureId:'cap',mediaId:'media',pageUrl:location.href,allow:true};
+  const latest=()=>frames.findLast(m=>m.type==='video-control-grant-v1');
+  const command=(grant,on)=>({playerId:1,token:grant.token,requestId:'1',expiresMs:Date.now()+2000,action:'loop',loop:on});
+  assert.equal(ctx.grant({...target,allowLoop:true}).ok,false);
+  assert.equal(ctx.grant(target).ok,true);
+  const old=latest(); assert.equal(old.loopAllowed,undefined);
+  await ctx.command(command(old,true),socket);assert.equal(tab.loop,false);
+  ctx.cap(true);assert.equal(ctx.grant({...target,allowLoop:true}).ok,true);
+  const g=latest();assert.equal(g.loopAllowed,true);assert.notEqual(g.token,old.token);
+  for(const bad of [{playerId:2},{expiresMs:Date.now()-1},{loop:1},{loop:'true'},{time:0},{rate:1}])await ctx.command({...command(g,true),...bad},socket);
+  await ctx.command(command(old,true),socket);await ctx.command(command(g,true),{...socket});assert.equal(tab.loop,false);
+  await ctx.command(command(g,true),socket);assert.equal(tab.loop,true);
+  assert.equal(frames.findLast(m=>m.type==='video-control-result-v1').status,'accepted');
+  assert.equal(frames.findLast(m=>m.type==='video-control-state-v1').loop,true);
+  assert.equal(tab.currentTime,5);assert.equal(plays+pauses,0);
+  assert.equal(ctx.grant({...target,allow:false}).ok,true);assert.equal(tab.loop,false);
+  assert.equal(ctx.grant({...target,allowLoop:true}).ok,true);
+  await ctx.command(command(latest(),true),socket);assert.equal(tab.loop,true);
+  // An external mutation queued before cleanup wins, even if it set true again.
+  observers.at(-1).records.push({attributeName:'loop'});
+  ctx.clear();assert.equal(tab.loop,true);
+  // Only our own exact-element effect is undone when a different element appears.
+  assert.equal(ctx.grant({...target,allowLoop:true}).ok,true);
+  await ctx.command(command(latest(),false),socket);assert.equal(tab.loop,false);
+  const replacement={loop:false};selected=replacement;
+  ctx.clear();assert.equal(tab.loop,true);assert.equal(replacement.loop,false);
+  assert.equal(plays+pauses,0);
+});
+
 test('YouTube native grants are revoked even for a transient ad on the same media and URL', async () => {
   const source = read('../extention/content.js');
   const entry = '  consumePendingSearchRequest();\n}';

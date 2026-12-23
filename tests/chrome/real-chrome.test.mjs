@@ -1107,6 +1107,54 @@ test(readerProbe ? 'real Chrome audio reader replacement keeps the other deck li
   await until(()=>speedRestored.drain().some(raw=>pcmEvidence(raw,2)),'B new PCM after rate returns to 1x');
   t.diagnostic('Actual B 1→1.04→1, ordinary/retired grant denied, A rate/video/PCM unchanged, B PCM rebound at 1x.');
 
+  // Use the same actual assigned tab. The test page originally loops;
+  // switch its local attribute off to exercise our explicit opt-in and
+  // verify that revocation restores that original setting.
+  await b.$eval('video', v=>{v.loop=false;});
+  const sendLoop=async(row,loop)=>{
+    const socket=await controls(address);
+    try {
+      socket.ws.send(JSON.stringify({type:'video-control-v1',playerId:row.playerId,
+        generation:row.generation,token:row.token,action:'loop',loop}));
+      return JSON.parse((await socket.next()).data).status;
+    } finally {socket.ws.close();}
+  };
+  assert.notEqual(await sendLoop(rateGrant,true),'accepted','rate-only grant cannot enable loop');
+  // Place the synthetic fixture near EOF before reviewing the new grant.
+  // A test seek can cause encoder replacement; do not transfer its token.
+  await b.bringToFront();
+  await b.$eval('video',v=>{v.currentTime=v.duration-12;});
+  await b.click('#start');
+  await b.waitForFunction(()=>{const v=document.querySelector('video');return !v.seeking&&!v.paused&&v.currentTime>v.duration-13;},{timeout:6000});
+  popup=await popupFor(browser,extension,b);
+  await popup.waitForSelector('#allow-native-loop',{visible:true});
+  await popup.click('#allow-native-loop');
+  await popup.waitForFunction(()=>document.querySelector('#playback-result').textContent.includes('許可しました'),{timeout:6000});
+  await closePopup(popup);
+  const loopGrant=await until(async()=>{
+    const socket=await controls(address);
+    try {return socket.list.sources.find(r=>r.playerId===2&&r.loopAllowed===true&&r.playback?.loop===false);}
+    finally {socket.ws.close();}
+  },'exact B loop permission and initial setting');
+  assert.notEqual(loopGrant.token,rateGrant.token);
+  assert.notEqual(await sendLoop(rateGrant,true),'accepted','retired rate-only grant');
+  const aLoop=await a.$eval('video',v=>v.loop);
+  assert.equal(await sendLoop(loopGrant,true),'accepted');
+  await until(async()=>{
+    const socket=await controls(address);
+    try{return socket.list.sources.find(r=>r.token===loopGrant.token)?.playback?.loop===true;}
+    finally{socket.ws.close();}
+  },'fresh B loop setting');
+  assert.equal(await a.$eval('video',v=>v.loop),aLoop);
+  assert.equal(await b.$eval('video',v=>v.loop),true);
+  assert.equal(await b.$eval('video',v=>v.paused),false);
+  // Actual HTMLMediaElement looping must cross EOF without a second command.
+  await b.bringToFront();
+  await b.waitForFunction(()=>{const v=document.querySelector('video');return v.loop&&!v.paused&&!v.ended&&v.currentTime<3;},{timeout:16000});
+  await until(async()=>{const socket=await controls(address);try{return socket.list.sources.find(r=>r.token===loopGrant.token&&r.generation===loopGrant.generation)?.playback?.loop===true;}finally{socket.ws.close();}},'same B grant survives loop wrap');
+  assert.equal(await a.$eval('video',v=>v.loop),aLoop);
+  t.diagnostic('Actual B native loop crossed EOF; A loop setting unchanged; no browser play/seek command for enabling loop.');
+
   // Revocation is explicit. If seek changed the encoder and retired it
   // earlier, the grant is already empty; this still exercises the button.
   popup=await popupFor(browser,extension,b);
@@ -1115,6 +1163,8 @@ test(readerProbe ? 'real Chrome audio reader replacement keeps the other deck li
   await closePopup(popup);
   await until(async()=>{const x=await controls(address);x.ws.close();return x.list.sources.length===0;},'native grant revoked');
   assert.notEqual(await sendRate(rateGrant,1.08),'accepted','revoked rate permission');
+  assert.notEqual(await sendLoop(loopGrant,true),'accepted','revoked loop permission');
+  assert.equal(await b.$eval('video',v=>v.loop),false,'revocation restores original exact-element loop setting');
   popup=await popupFor(browser,extension,a);
   const headers=await popup.$$('.bp-deck-card__header');
   await headers[0].click();
