@@ -24,6 +24,9 @@ assert.ok(!(clockProbe&&readerProbe),'test arms use independent profiles');
 const audioProbePath = process.env.BROWSER_PORT_CHROME_PROBE_AUDIO_PATH || 'default';
 assert.ok(['default','webaudio','track-buffer32'].includes(audioProbePath));
 assert.ok(clockProbe || audioProbePath==='default','alternate capture path is fixture-only');
+const audioProbeSeconds=Number(process.env.BROWSER_PORT_CHROME_PROBE_SECONDS || '17');
+assert.ok([17,35].includes(audioProbeSeconds),'bounded continuity probe length');
+assert.ok(clockProbe || audioProbeSeconds===17,'long capture is fixture-only');
 async function stageProbeExtension(dir) {
   const staged=join(dir,'extension');
   await cp(extensionDir,staged,{recursive:true});
@@ -312,7 +315,7 @@ async function measureFixedAudio(t,address,label,changeFocus){
   const started=performance.now();
   let nextFocus=0;
   try {
-    while(performance.now()-started<17000){
+    while(performance.now()-started<audioProbeSeconds*1000){
       drain();
       if(changeFocus && nextFocus<4 && performance.now()-started>3000*(nextFocus+1)){
         await changeFocus(nextFocus++);
@@ -326,7 +329,11 @@ async function measureFixedAudio(t,address,label,changeFocus){
       sameGeneration:list.sources.find(x=>x.playerId===i+1)?.generation===tap.source.generation,
     }));
     assert.ok(toneSeen.every(Boolean),label+' must contain the expected non-silent PCM on both decks');
-    t.diagnostic(label+' 17s, fixed generations: '+JSON.stringify(result));
+    t.diagnostic(label+' '+audioProbeSeconds+'s, fixed generations: '+JSON.stringify(result));
+    if(audioProbeSeconds===35){
+      const ready=result.every(row=>row.sameGeneration&&!row.closed&&row.longestSec>=31&&row.gaps===0);
+      t.diagnostic(label+' 31s pair-ready A/B: '+ready);
+    }
     if(changeFocus) assert.equal(nextFocus,4);
   } finally { taps.forEach(tap=>tap.ws.close()); }
 }
@@ -478,9 +485,10 @@ test(readerProbe ? 'real Chrome audio reader replacement keeps the other deck li
   assert.equal(manifest.host_permissions,undefined);
   assert.equal(manifest.content_scripts,undefined);
   const media={};
+  const mediaSeconds=clockProbe&&audioProbeSeconds===35?120:90;
   for(const [deck,hz] of [['A',440],['B',880]]){
     const path=join(dir,deck+'.mp4');
-    execFileSync('ffmpeg',['-nostdin','-v','error','-f','lavfi','-i','testsrc2=s=320x180:r=30:d=90','-f','lavfi','-i',`sine=f=${hz}:r=48000:d=90`,'-c:v','libx264','-preset','ultrafast','-g','15','-threads:v','1','-pix_fmt','yuv420p','-c:a','aac','-movflags','+faststart',path],{stdio:'pipe',timeout:30000});
+    execFileSync('ffmpeg',['-nostdin','-v','error','-f','lavfi','-i',`testsrc2=s=320x180:r=30:d=${mediaSeconds}`,'-f','lavfi','-i',`sine=f=${hz}:r=48000:d=${mediaSeconds}`,'-c:v','libx264','-preset','ultrafast','-g','15','-threads:v','1','-pix_fmt','yuv420p','-c:a','aac','-movflags','+faststart',path],{stdio:'pipe',timeout:30000});
     media[deck]=await readFile(path);
   }
   server=createServer((req,res)=>responseFor(req,res,media));
