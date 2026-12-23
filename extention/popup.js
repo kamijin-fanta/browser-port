@@ -18,6 +18,8 @@ const browserPortDotEl = document.getElementById('browser-port-dot');
 const browserPortTextEl = document.getElementById('browser-port-text');
 const extensionVersionEl = document.getElementById('extension-version');
 const deckListEl = document.getElementById('players');
+const assignmentResult = document.getElementById('assignment-result');
+let assignmentBusy = false;
 const openSettingsEl = document.getElementById('open-settings');
 const openLicensesEl = document.getElementById('open-licenses');
 const closeSettingsEl = document.getElementById('close-settings');
@@ -204,8 +206,19 @@ function createDeckCard(playerId) {
   title.className = 'bp-deck-card__title';
   title.textContent = 'N/A';
 
+  const assignControls = document.createElement('button');
+  assignControls.type = 'button';
+  assignControls.className = 'bp-chip bp-deck-card__assign-controls';
+  assignControls.textContent = '割当＋再生操作を許可';
+  assignControls.title = 'このタブを割り当て、このPCのアプリに再生・一時停止・シークのみ許可。自動再生、速度・ループ変更は許可しません。';
+  assignControls.addEventListener('click', () => {
+    const assignment = assignments[playerId] || { tabId: null, status: 'idle' };
+    if (assignment.tabId === currentTab?.id) return;
+    void onPlayerClick(playerId, assignment.tabId !== null, false, true);
+  });
   details.appendChild(summary);
   details.appendChild(title);
+  details.appendChild(assignControls);
 
   header.appendChild(label);
   header.appendChild(status);
@@ -221,6 +234,8 @@ function createDeckCard(playerId) {
 
   return {
     card,
+    header,
+    assignControls,
     status,
     dot,
     statusText,
@@ -242,6 +257,9 @@ function updateDeckCard(playerId, assignment) {
   const statusInfo = getPlayerStatusLabel(assignment.status, isActive, isCurrentTab);
 
   deck.card.classList.toggle('is-active', isActive);
+  deck.header.disabled = assignmentBusy;
+  deck.assignControls.hidden = isCurrentTab;
+  deck.assignControls.disabled = assignmentBusy || !currentTab?.url;
   deck.status.className = `bp-deck-card__status ${statusInfo.statusClass}`.trim();
   deck.dot.className = `bp-status-dot ${statusInfo.dotClass}`;
   deck.statusText.textContent = statusInfo.text;
@@ -272,7 +290,7 @@ function renderPlaybackControls() {
   }
   playbackControls.hidden = !target;
   if (target) playbackTarget.textContent = `プレイヤー ${target.playerId} · このタブの再生操作`;
-  for (const button of [playTab, pauseTab, seekTab, allowNativePlayback, allowNativeRate, allowNativeLoop, revokeNativePlayback]) button.disabled = !target || playbackBusy;
+  for (const button of [playTab, pauseTab, seekTab, allowNativePlayback, allowNativeRate, allowNativeLoop, revokeNativePlayback]) button.disabled = !target || playbackBusy || assignmentBusy;
 }
 
 function parseSeekPosition(raw) {
@@ -507,8 +525,10 @@ async function onSettingsSubmit(event) {
   });
 }
 
-async function onPlayerClick(playerId, isActive, isCurrentTab) {
+async function onPlayerClick(playerId, isActive, isCurrentTab, allowLocalPlayback = false) {
+  if (assignmentBusy) return;
   if (isCurrentTab) {
+    if (allowLocalPlayback) return;
     chrome.runtime.sendMessage(
       { type: 'UNASSIGN_PLAYER', playerId },
       (response) => {
@@ -526,14 +546,28 @@ async function onPlayerClick(playerId, isActive, isCurrentTab) {
     }
   }
 
-  chrome.runtime.sendMessage(
-    { type: 'ASSIGN_PLAYER', tabId: currentTab.id, playerId, pageUrl: currentTab.url },
-    (response) => {
-      if (response?.success) {
-        refreshState();
-      } else {
-        alert(response?.error || '割り当てに失敗しました');
-      }
-    },
-  );
+  assignmentBusy = true;
+  if (assignmentResult) assignmentResult.textContent = allowLocalPlayback ? '割当・操作許可を確認中…' : '';
+  renderPlayers();
+  try {
+    const response = await chrome.runtime.sendMessage({
+      type: 'ASSIGN_PLAYER', tabId: currentTab.id, playerId, pageUrl: currentTab.url,
+      ...(allowLocalPlayback ? {allowLocalPlayback: true} : {}),
+    });
+    if (response?.success) {
+      if (assignmentResult && allowLocalPlayback) assignmentResult.textContent = response.localPlayback === 'allowed'
+        ? '割当・再生操作の許可が完了しました（速度・ループは変更不可）。'
+        : response.localPlayback === 'unconfirmed'
+          ? '配信は開始済みです。操作許可は確認できません。下の操作欄から確認してください。'
+          : '配信のみ開始しました。操作許可は行われていません。';
+      await refreshState();
+    } else {
+      if (assignmentResult) assignmentResult.textContent = response?.error || '割り当てに失敗しました';
+    }
+  } catch {
+    if (assignmentResult) assignmentResult.textContent = '割り当てを確認できませんでした。';
+  } finally {
+    assignmentBusy = false;
+    renderPlayers();
+  }
 }

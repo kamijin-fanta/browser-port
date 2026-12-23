@@ -436,6 +436,10 @@
     }
     .bp-playback-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
     .bp-playback-actions input { width: 90px; }
+    .bp-deck-card__assign-controls { margin-top: 3px; align-self: flex-start; font-size: 11px; }
+    .bp-deck-card__assign-controls[hidden] { display: none; }
+    .bp-deck-card__header:disabled, .bp-deck-card__assign-controls:disabled { opacity: .55; cursor: default; }
+    #assignment-result:empty { display: none; }
   </style>
 </head>
 <body class="bp-popup">
@@ -457,6 +461,7 @@
     <section>
       <div class="bp-section-title">プレイヤー状態</div>
       <div id="players" class="bp-deck-list"></div>
+      <div id="assignment-result" class="bp-form-status" role="status" aria-live="polite"></div>
     </section>
 
     <section id="playback-controls" hidden aria-labelledby="playback-target">

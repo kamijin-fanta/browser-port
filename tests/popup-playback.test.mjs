@@ -365,3 +365,46 @@ test('YouTube native grants are revoked even for a transient ad on the same medi
   await ctx.command(cmd(next), socket);
   assert.equal(pauses, 2);
 });
+
+
+test('initial assignment readiness is exact and a late cleanup cannot revoke a later manually reviewed grant',async()=>{
+  const source=read('../extention/content.js');
+  const entry='  consumePendingSearchRequest();\n}';
+  const location={href:'https://video.example/a'},frames=[];
+  let serial=0,pauses=0;
+  const uuid=()=>`aabbccdd-2222-4444-8888-${String(++serial).padStart(12,'0')}`;
+  const tab={currentTime:5,currentSrc:'a.mp4',duration:90,paused:false,playbackRate:1,seeking:false,ended:false,
+    pause(){pauses++;this.paused=true;}, play:async()=>{},seekable:{length:1,start:()=>0,end:()=>90}};
+  const socket={readyState:1,send:data=>frames.push(JSON.parse(data))};
+  const ctx={tab,socket,location,URL,WebSocket:{OPEN:1},performance:{now:()=>0},crypto:{randomUUID:uuid},
+    window:{addEventListener(){}},document:{body:{},addEventListener(){},querySelector:()=>tab},
+    MutationObserver:class{observe(){}},chrome:{runtime:{onMessage:{addListener(){}}}}};
+  runInNewContext(source.slice(0,-entry.length-1)+`
+    captureActive=true;currentCaptureId='cap-a';controlMediaId='media-a';
+    currentPlayerId=1;videoElement=tab;lastVideoSrc=tab.currentSrc;webSocket=socket;
+    nativePlaybackSupported=true;nativePlaybackRateSupported=true;
+    nativePlaybackStateSupported=true;
+    globalThis.probe=nativeGrantReadiness;globalThis.grant=setNativeGrant;
+    globalThis.ready=()=>announcedVideoEncoder={};globalThis.command=receiveNativePlayback;
+  }`,ctx);
+  const scope={captureId:'cap-a',mediaId:'media-a',pageUrl:location.href};
+  const id='aabbccdd-3333-4444-8888-123456789abc';
+  const combined={...scope,assignmentGrantRequest:id,initialAssignmentDeadlineMs:Date.now()+4000,allow:true,allowRate:false,allowLoop:false};
+  assert.equal(ctx.probe(scope).current,true);assert.equal(ctx.probe(scope).ready,false);
+  ctx.ready();
+  assert.equal(ctx.probe(scope).ready,true);
+  assert.equal(ctx.probe({...scope,mediaId:'other'}).current,false);
+  assert.equal(ctx.grant({...combined,initialAssignmentDeadlineMs:Date.now()-1}).ok,false);
+  assert.equal(ctx.grant({...combined,allowRate:true}).ok,false);
+  assert.equal(ctx.grant(combined).ok,true);
+  const first=frames.filter(m=>m.type==='video-control-grant-v1'&&m.token).at(-1);
+  assert.ok(first.token);assert.equal(first.rateAllowed,undefined);assert.equal(first.loopAllowed,undefined);
+  assert.equal(ctx.grant({...scope,allow:true}).ok,true);
+  const later=frames.filter(m=>m.type==='video-control-grant-v1'&&m.token).at(-1);
+  assert.notEqual(first.token,later.token);
+  const n=frames.length;
+  assert.equal(ctx.grant({...scope,allow:false,assignmentGrantRequest:id}).ok,true);
+  assert.equal(frames.length,n,'old combined cleanup does not revoke the manual token');
+  await ctx.command({playerId:1,token:later.token,requestId:'1',action:'pause',expiresMs:Date.now()+2000},socket);
+  assert.equal(pauses,1);
+});

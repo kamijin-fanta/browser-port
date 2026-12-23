@@ -174,6 +174,9 @@ if (!window.__BrowserPort_listener) {
         sendResponse({ ok: started, mediaId: started ? controlMediaId : null, ...(started && youtubeAdHold ? { waitingForAd: true } : {}) });
         return false;
       }
+      case 'NATIVE_PLAYBACK_READY':
+        sendResponse(nativeGrantReadiness(message));
+        return false;
       case 'GRANT_NATIVE_PLAYBACK':
         sendResponse(setNativeGrant(message));
         return false;
@@ -760,27 +763,47 @@ if (!window.__BrowserPort_listener) {
     }
   }
 
-  function setNativeGrant({ captureId, mediaId, pageUrl, allow, allowRate, allowLoop }) {
+  function nativeGrantReadiness({ captureId, mediaId, pageUrl, initialAssignmentDeadlineMs }) {
+    const withinDeadline = initialAssignmentDeadlineMs === undefined
+      || (Number.isSafeInteger(initialAssignmentDeadlineMs)
+        && initialAssignmentDeadlineMs > Date.now()
+        && initialAssignmentDeadlineMs <= Date.now() + 5000);
+    const current = withinDeadline && captureActive && captureId === currentCaptureId
+      && mediaId === controlMediaId && !!controlMediaId && pageUrl === location.href
+      && isNativeRelayUrl() && capturedVideoIsCurrent(videoElement)
+      && (!isYouTube() || !youtubeControlBlocked(youtubeControlPlayer(videoElement)));
+    return {
+      current,
+      ready: current && nativePlaybackSupported && !!announcedVideoEncoder
+        && !!webSocket && webSocket.readyState === WebSocket.OPEN,
+    };
+  }
+
+  function setNativeGrant({ captureId, mediaId, pageUrl, allow, allowRate, allowLoop,
+    initialAssignmentDeadlineMs, assignmentGrantRequest }) {
     if (!captureActive || captureId !== currentCaptureId || mediaId !== controlMediaId
       || !controlMediaId || pageUrl !== location.href) return { ok: false };
+    if (assignmentGrantRequest !== undefined
+      && (typeof assignmentGrantRequest !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(assignmentGrantRequest))) return { ok: false };
     if (allow === false) {
-      clearNativeGrant();
+      // A late, targeted cleanup of a combined assignment must never
+      // clear a subsequent manually reviewed permission.
+      if (assignmentGrantRequest === undefined || nativeGrant?.assignmentGrantRequest === assignmentGrantRequest) clearNativeGrant();
       return { ok: true };
     }
+    if (assignmentGrantRequest !== undefined && (initialAssignmentDeadlineMs === undefined || allowRate === true || allowLoop === true)) return { ok: false };
     if (allowRate !== undefined && typeof allowRate !== 'boolean') return { ok: false };
     if (allowRate === true && !nativePlaybackRateSupported) return { ok: false };
     if (allowLoop !== undefined && typeof allowLoop !== 'boolean') return { ok: false };
     if (allowLoop === true && !nativePlaybackLoopSupported) return { ok: false };
-    if (allow !== true || !isNativeRelayUrl() || !nativePlaybackSupported || !announcedVideoEncoder
-      || !webSocket || webSocket.readyState !== WebSocket.OPEN
-      || !capturedVideoIsCurrent(videoElement)) return { ok: false };
+    if (allow !== true || !nativeGrantReadiness({captureId,mediaId,pageUrl,initialAssignmentDeadlineMs}).ready) return { ok: false };
     const youtube = isYouTube();
     const youtubePlayer = youtube ? youtubeControlPlayer(videoElement) : null;
     if (youtube && youtubeControlBlocked(youtubePlayer)) return { ok: false };
     clearNativeGrant();
     nativeGrant = { token: crypto.randomUUID(), socket: webSocket, video: videoElement,
       src: lastVideoSrc, stream: lastVideoStream, captureId, mediaId, pageUrl, youtubePlayer,
-      rateAllowed: allowRate === true, loopAllowed: allowLoop === true };
+      rateAllowed: allowRate === true, loopAllowed: allowLoop === true, assignmentGrantRequest };
     if (youtubePlayer) observeYouTubeGrant(nativeGrant);
     sendJsonMessage({ type: 'video-control-grant-v1', playerId: currentPlayerId, token: nativeGrant.token,
       ...(nativeGrant.rateAllowed ? {rateAllowed:true} : {}),

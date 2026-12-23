@@ -23,7 +23,8 @@ assert.ok(['','1','stall'].includes(readerArm));
 const readerProbe = readerArm !== '';
 const readerStall = readerArm === 'stall';
 const pauseProbe = process.env.BROWSER_PORT_CHROME_PAUSE_PROBE === '1';
-assert.ok([clockProbe,readerProbe,pauseProbe].filter(Boolean).length <= 1,'test arms use independent profiles');
+const assignmentGrantProbe=process.env.BROWSER_PORT_CHROME_ASSIGN_GRANT_PROBE==='1';
+assert.ok([clockProbe,readerProbe,pauseProbe,assignmentGrantProbe].filter(Boolean).length <= 1,'test arms use independent profiles');
 const audioProbePath = process.env.BROWSER_PORT_CHROME_PROBE_AUDIO_PATH || 'default';
 assert.ok(['default','webaudio','track-buffer32'].includes(audioProbePath));
 assert.ok(clockProbe || audioProbePath==='default','alternate capture path is fixture-only');
@@ -557,7 +558,8 @@ async function staleGrantRejected(address,grant) {
   } finally {c.ws.close();}
 }
 
-test(pauseProbe ? 'real Chrome pause and resume preserve video, fresh clock and independent fixed PCM'
+test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local playback grant'
+  : pauseProbe ? 'real Chrome pause and resume preserve video, fresh clock and independent fixed PCM'
   : readerProbe ? 'real Chrome audio reader replacement keeps the other deck live'
   : clockProbe ? 'real Chrome fixed A/B audio continuity and tab focus'
   : 'real Chrome toolbar assignment, live settings, A/B WebCodecs PCM, native controls and resource/document replacement', {
@@ -661,8 +663,49 @@ test(pauseProbe ? 'real Chrome pause and resume preserve video, fresh clock and 
   await b.click('#start');
   await b.waitForFunction(()=>{const v=document.querySelector('video');return !v.paused&&v.readyState>=2});
   popup=await popupFor(browser,extension,b);
-  await assign(popup,2);
+  if(assignmentGrantProbe){
+    const before=await controls(address);
+    try{assert.equal(before.list.sources.length,0,'ordinary A assignment grants no playback permission');}
+    finally{before.ws.close();}
+    const buttons=await popup.$$('.bp-deck-card__assign-controls');
+    assert.equal(buttons.length,4);
+    await buttons[1].click();
+    await popup.waitForFunction(()=>document.querySelector('#assignment-result').textContent.includes('許可が完了'),{timeout:10000});
+  }else await assign(popup,2);
   await closePopup(popup);
+  if(assignmentGrantProbe){
+    const [av,bv]=await dualEvidence(t,address,null,'combined B assignment');
+    const c=await until(async()=>{
+      const candidate=await controls(address);
+      if(candidate.list.sources.length!==1||!candidate.list.sources[0].playback){
+        candidate.ws.close();return null;
+      }
+      return candidate;
+    },'ordinary combined B playback grant');
+    const row=c.list.sources[0]; c.ws.close();
+    assert.equal(row.playerId,2);
+    assert.equal(row.generation,bv.source.generation);
+    assert.equal(row.rateAllowed,undefined);assert.equal(row.loopAllowed,undefined);
+    assert.equal(await a.$eval('video',v=>v.paused),false);
+    assert.equal(await b.$eval('video',v=>v.paused),false);
+    const command=async action=>{
+      const socket=await controls(address);
+      try{
+        socket.ws.send(JSON.stringify({type:'video-control-v1',playerId:2,generation:row.generation,token:row.token,action}));
+        assert.equal(JSON.parse((await socket.next()).data).status,'accepted');
+      }finally{socket.ws.close();}
+    };
+    await command('pause');
+    await until(()=>b.$eval('video',v=>v.paused),'B explicit pause');
+    assert.equal(await a.$eval('video',v=>v.paused),false);
+    await command('play');
+    await until(()=>b.$eval('video',v=>!v.paused),'B explicit resume');
+    assert.equal(await a.$eval('video',v=>v.paused),false);
+    assert.equal(av.closed(),false);assert.equal(bv.closed(),false);
+    assert.equal(netA.created.size,0);assert.equal(netB.created.size,0);
+    t.diagnostic('Combined B assignment granted only ordinary controls; A ungranted, both played before explicit B pause/resume.');
+    return;
+  }
   if(pauseProbe){
     // Grant only A. Finish toolbar/focus activity before binding the
     // watches, so the pause is the single deliberate playback change.

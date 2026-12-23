@@ -13,7 +13,7 @@ const page = id => 'https://video.example/watch/' + id;
 const activeTab = id => ({ id, url: page(id), status: 'complete' });
 const tick = () => new Promise(setImmediate);
 
-function fixture({ nativeAddress = null } = {}) {
+function fixture({ nativeAddress = null, grantTimers = false } = {}) {
   let listener, update, remove, connect, selected = activeTab(11);
   const calls = [];
   const sockets = [];
@@ -37,8 +37,8 @@ function fixture({ nativeAddress = null } = {}) {
     console: { log() {}, warn() {} },
     crypto: { randomUUID }, URL, atob,
     setInterval() {},
-    setTimeout() {},
-    clearTimeout() {},
+    setTimeout(fn, ms) { if (grantTimers && ms <= 150) return setTimeout(fn, ms); },
+    clearTimeout(timer) { if (grantTimers) clearTimeout(timer); },
     WebSocket: nativeAddress ? NativeSocket : Socket,
     chrome: {
       storage: { local: { async get() { return nativeAddress ? { browserPortSettings: { wsUrl: nativeAddress, extensionRelay: true } } : {}; }, async set() {} } },
@@ -101,6 +101,78 @@ async function seeded() {
   f.calls.length = 0;
   return f;
 }
+
+test('explicit combined assign grants only the initial ordinary local controls once after readiness',async()=>{
+  const f=fixture({grantTimers:true});
+  assert.equal((await f.assign(11,1)).success,true);
+  assert.ok(!f.calls.some(([t])=>t==='NATIVE_PLAYBACK_READY'||t==='GRANT_NATIVE_PLAYBACK'));
+  f.select(12);
+  let polls=0; const grants=[];
+  f.hook.message=(id,m,target)=>{
+    if(m.type==='NATIVE_PLAYBACK_READY'){
+      assert.equal(id,12);assert.equal(target.documentId,'doc-12');
+      assert.equal(m.mediaId,'media-12');
+      assert.ok(m.initialAssignmentDeadlineMs>Date.now());
+      return {current:true,ready:++polls>=2};
+    }
+    if(m.type==='GRANT_NATIVE_PLAYBACK') {grants.push(m);return {ok:true};}
+  };
+  const result=await f.request({type:'ASSIGN_PLAYER',tabId:12,playerId:2,pageUrl:page(12),allowLocalPlayback:true});
+  assert.equal(result.success,true);assert.equal(result.localPlayback,'allowed');assert.equal(polls,2);
+  const rows=await f.assignments();
+  assert.equal(rows[1].tabId,11);assert.equal(rows[2].tabId,12);
+  assert.equal(grants.length,1);assert.equal(grants[0].captureId,rows[2].captureId);
+  assert.equal(grants[0].mediaId,rows[2].mediaId);assert.equal(grants[0].allow,true);
+  assert.equal(grants[0].allowRate,false);assert.equal(grants[0].allowLoop,false);
+  assert.ok(grants[0].assignmentGrantRequest);
+  assert.ok(!f.calls.some(([t])=>t==='CONTROL_CAPTURE'));
+});
+
+test('a combined assignment never transfers permission to an ad or changed media/active tab',async()=>{
+  for(const kind of ['ad','resource','focus','invalid']){
+    const f=fixture();
+    f.hook.message=(id,m,target)=>{
+      if(m.type==='START_CAPTURE'&&kind==='ad') return {ok:true,mediaId:null,waitingForAd:true};
+      if(m.type==='NATIVE_PLAYBACK_READY'){
+        if(kind==='resource'){
+          void f.request({type:'STREAM_STATUS',playerId:1,captureId:m.captureId,mediaId:'different-media',status:'capturing'},
+            {tab:{id},documentId:target.documentId});
+        }
+        if(kind==='focus') f.select(12);
+        return {current:true,ready:true};
+      }
+      if(m.type==='GRANT_NATIVE_PLAYBACK') assert.fail('changed selection granted');
+    };
+    const result=await f.request({type:'ASSIGN_PLAYER',tabId:11,playerId:1,pageUrl:page(11),
+      allowLocalPlayback:kind==='invalid'?'yes':true});
+    if(kind==='invalid'){assert.equal(result.success,false);continue;}
+    assert.equal(result.success,true);assert.equal(result.localPlayback,'not-granted');
+    assert.ok(!f.calls.some(([t])=>t==='GRANT_NATIVE_PLAYBACK'));
+  }
+});
+
+test('ambiguous combined grant is not retried and cleanup targets the exact attempt',async()=>{
+  for(const mode of ['reply-lost','focus-changed']){
+    const f=fixture();
+    const grant=[];
+    f.hook.message=(id,m)=>{
+      if(m.type==='NATIVE_PLAYBACK_READY')return {current:true,ready:true};
+      if(m.type==='GRANT_NATIVE_PLAYBACK'){
+        grant.push(m);
+        if(m.allow){
+          if(mode==='focus-changed'){f.select(12);return {ok:true};}
+          throw new Error('reply lost');
+        }
+        return {ok:true};
+      }
+    };
+    const r=await f.request({type:'ASSIGN_PLAYER',tabId:11,playerId:1,pageUrl:page(11),allowLocalPlayback:true});
+    assert.equal(r.success,true);assert.equal(r.localPlayback,'not-granted');
+    assert.equal(grant.length,2);assert.equal(grant[0].allow,true);assert.equal(grant[1].allow,false);
+    assert.equal(grant[0].assignmentGrantRequest,grant[1].assignmentGrantRequest);
+    assert.equal(grant[0].captureId,grant[1].captureId);assert.equal(grant[0].mediaId,grant[1].mediaId);
+  }
+});
 
 test('a permission or readiness failure preserves both old captures', async () => {
   for (const failure of ['script', 'ready', 'start']) {

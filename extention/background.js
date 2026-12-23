@@ -275,7 +275,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     case 'ASSIGN_PLAYER':
       if (sender.url !== chrome.runtime.getURL('popup.html')) return false;
       settingsReady
-        .then(() => handleAssignPlayer(message.tabId, message.playerId, message.pageUrl))
+        .then(() => handleAssignPlayer(message.tabId, message.playerId, message.pageUrl, message.allowLocalPlayback))
         .then(result => sendResponse(result))
         .catch(err => sendResponse({ success: false, error: err.message }));
       return true;
@@ -323,8 +323,61 @@ function knownPlayer(playerId) {
   return Number.isInteger(playerId) && Object.hasOwn(state.assignments, playerId);
 }
 
-async function handleAssignPlayer(tabId, playerId, pageUrl) {
-  if (!knownPlayer(playerId) || !Number.isInteger(tabId) || tabId < 0 || !pageUrl) {
+// A combined assignment is a single explicit ordinary-playback consent.
+// Wait for the *initial* capture/media only; never carry the consent over
+// an ad, reconnect with a new media ID, or a tab/document change.
+const ASSIGN_GRANT_WAIT_MS = 5000;
+const ASSIGN_GRANT_POLL_MS = 100;
+
+async function boundedTabMessage(tabId, message, options, deadline) {
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) return null;
+  let timer;
+  try {
+    return await Promise.race([
+      chrome.tabs.sendMessage(tabId, message, options).catch(() => null),
+      new Promise(resolve => { timer = setTimeout(() => resolve(null), remaining); }),
+    ]);
+  } finally { clearTimeout(timer); }
+}
+
+async function grantInitialAssignment(playerId, assignment, pageUrl, isSelected) {
+  const { tabId, documentId, captureId, mediaId } = assignment;
+  const current = () => state.assignments[playerId] === assignment
+    && assignment.status === 'capturing' && assignment.mediaId === mediaId && !!mediaId;
+  if (!current()) return 'not-granted';
+  const deadline = Date.now() + ASSIGN_GRANT_WAIT_MS;
+  const options = { documentId };
+  const pin = { captureId, mediaId, pageUrl, initialAssignmentDeadlineMs: deadline };
+  while (Date.now() < deadline && current() && await isSelected()) {
+    const ready = await boundedTabMessage(tabId, {
+      type: 'NATIVE_PLAYBACK_READY', ...pin,
+    }, options, deadline);
+    if (!current() || !ready?.current || Date.now() >= deadline) return 'not-granted';
+    if (ready.ready) {
+      if (!await isSelected() || !current() || Date.now() >= deadline) return 'not-granted';
+      const assignmentGrantRequest = crypto.randomUUID();
+      // Exactly one grant request. A lost reply is not permission to retry.
+      const result = await boundedTabMessage(tabId, {
+        type: 'GRANT_NATIVE_PLAYBACK', ...pin, assignmentGrantRequest,
+        allow: true, allowRate: false, allowLoop: false,
+      }, options, deadline);
+      if (result?.ok && current() && await isSelected()) return 'allowed';
+      // A late revoke must not clear a different, separately reviewed
+      // grant. The content script matches this attempt identifier.
+      const revoke = await boundedTabMessage(tabId, {
+        type: 'GRANT_NATIVE_PLAYBACK', captureId, mediaId, pageUrl,
+        assignmentGrantRequest, allow: false,
+      }, options, Date.now() + 500);
+      return result?.ok === false || revoke?.ok ? 'not-granted' : 'unconfirmed';
+    }
+    await new Promise(resolve => setTimeout(resolve, Math.min(ASSIGN_GRANT_POLL_MS, Math.max(0, deadline-Date.now()))));
+  }
+  return 'not-granted';
+}
+
+async function handleAssignPlayer(tabId, playerId, pageUrl, allowLocalPlayback = false) {
+  if (typeof allowLocalPlayback !== 'boolean' || !knownPlayer(playerId) || !Number.isInteger(tabId) || tabId < 0 || !pageUrl) {
     return { success: false, error: TAB_CHANGED };
   }
   if (pendingAssignment) return { success: false, error: 'Another assignment is being prepared.' };
@@ -384,6 +437,15 @@ async function handleAssignPlayer(tabId, playerId, pageUrl) {
     state.assignments[playerId] = candidate;
     localRelays.get(candidate.captureId)?.activate();
     await Promise.all(displaced.map(stopAssignment));
+    // Assignment is complete even if the optional local control grant
+    // can't be issued. Report partial success without replacing/renewing
+    // the capture, and never retry after the single grant request.
+    if (allowLocalPlayback) {
+      let localPlayback = 'not-granted';
+      try { localPlayback = await grantInitialAssignment(playerId, candidate, pageUrl, isSelected); }
+      catch { localPlayback = 'unconfirmed'; }
+      return { success: true, localPlayback };
+    }
     return { success: true };
   } catch {
     if (candidate) await stopAssignment(candidate);
