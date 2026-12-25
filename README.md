@@ -89,4 +89,11 @@ canonical audio PCM packets and scoped `playback` clock reports with
 per bind, ends if PCM is missing or the reader lags, and ends permanently
 on interruption, replacement or disconnect. Select afresh after an end;
 never reuse the previous capture. Audio timestamps are still estimates,
-not calibrated sample clocks. The legacy protocol is unchanged.
+not calibrated sample clocks. If a captured audio track is removed or
+replaced without changing the video element, the old audio watch ends
+before any further PCM can be relayed from the removed track. A new live
+track on the same still-assigned video can start a fresh audio watch;
+it does not change the video watch, playback permission or another deck.
+A missing previously selected track never falls back to the old audio
+graph. This does not join audio across the change or relax sample-clock
+continuity. The legacy protocol is unchanged.

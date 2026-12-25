@@ -15,11 +15,14 @@ function fixture() {
   let now = 1000;
   let playbackTick;
   const location = { href: "http://127.0.0.1/fixture" };
-  const tab = { currentSrc: "fixture.mp4", duration: 120, readyState: 4, paused: false, playbackRate: 1, currentTime: 3, captureStream() {} };
+  const tab = { currentSrc: "fixture.mp4", duration: 120, readyState: 4, paused: false, playbackRate: 1, currentTime: 3,
+    captureStream() {}, addEventListener() {}, removeEventListener() {} };
   const audioNode = { connect() {}, disconnect() {} };
   class AudioContext {
     state = 'running';
     createMediaStreamSource() { return audioNode; }
+    createMediaElementSource() { return audioNode; }
+    createGain() { return audioNode; }
     createScriptProcessor() { return { ...audioNode }; }
     createMediaStreamDestination() { return audioNode; }
   }
@@ -44,7 +47,7 @@ function fixture() {
     document: { body: {}, addEventListener() {}, querySelector: () => tab },
     location, tab,
     MutationObserver: class { observe() {} },
-    chrome: { runtime: { onMessage: { addListener() {} } } },
+    chrome: { runtime: { onMessage: { addListener() {} }, sendMessage() {} } },
     MediaStreamTrackProcessor,
     WebSocket: { OPEN: 1 },
     performance: { now: () => now },
@@ -71,6 +74,10 @@ function fixture() {
   globalThis.audio = {
     available: () => { audioTrack = { readyState: 'live' }; },
     start: startAudioCapture,
+    startCapturedStream: () => {
+      maybeStartEncoding = () => {};
+      return startCapture();
+    },
     startPlayback: startPlaybackReporter,
     enableScoped: () => audioWatchSupported = true,
     endTrack: () => { audioTrack.readyState = 'ended'; },
@@ -135,6 +142,88 @@ test('a replaced track closes its late audio without sending it', async () => {
 const liveAudioFrame = (timestamp) => ({
   numberOfFrames: 512, numberOfChannels: 1, sampleRate: 48000, timestamp,
   copyTo: dest => dest.fill(0.25), close() {},
+});
+
+function mutableCapturedStream(f, initialTracks) {
+  let tracks = initialTracks;
+  const handlers = new Map();
+  const videoTrack = { kind: 'video', readyState: 'live' };
+  const stream = {
+    getVideoTracks: () => [videoTrack],
+    getAudioTracks: () => tracks.slice(),
+    addEventListener: (type, cb) => handlers.set(type, cb),
+  };
+  f.tab.captureStream = () => stream;
+  return { set: next => { tracks = next; }, event: (type, track) => handlers.get(type)({track}) };
+}
+const capturedTrack = () => ({ kind: 'audio', readyState: 'live' });
+const flush = () => new Promise(setImmediate);
+
+test('removed live capture track cannot send stale PCM, replacement starts a fresh audio-only scope', async () => {
+  const f = fixture(), old = capturedTrack(), replacement = capturedTrack();
+  const stream = mutableCapturedStream(f, [old]);
+  f.enableScoped();
+  assert.equal(f.startCapturedStream(), true);
+  f.tick(201); f.readers[0].deliver(liveAudioFrame(1_000_000)); await flush();
+  assert.deepEqual(f.messages, ['start','pcm']);
+  // The actual list changes BEFORE its queued removetrack event. The removed
+  // track still runs and its already-pending reader callback must be refused.
+  stream.set([]);
+  f.tab.currentTime += 512/48000;
+  let closed = false;
+  f.readers[0].deliver({...liveAudioFrame(1_010_667),close(){closed=true;}});
+  await flush();
+  assert.ok(closed);
+  assert.equal(old.readyState,'live');
+  assert.deepEqual(f.messages,['start','pcm','stop']);
+  stream.event('removetrack',old);
+  assert.equal(f.readers[0].released,true);
+  f.tick(250); f.start();
+  assert.equal(f.readers.length,1,'no fallback element graph or reader while the captured stream is silent');
+  assert.equal(f.activeNode(),null);
+  stream.set([replacement]); stream.event('addtrack',replacement);
+  assert.equal(f.readers.length,2);
+  f.tick(201);
+  let staleClosed = false;
+  f.readers[0].deliver({...liveAudioFrame(1_021_333), close(){staleClosed=true;}});
+  f.readers[1].deliver(liveAudioFrame(2_000_000)); await flush();
+  assert.ok(staleClosed);
+  assert.deepEqual(f.messages,['start','pcm','stop','start','pcm']);
+  // Video-only events do not affect audio. A queued audio event whose
+  // list already returned to the same state still retires, but never
+  // unnecessarily rebuilds the reader or joins the pre-event samples.
+  stream.event('addtrack',{kind:'video'});
+  assert.equal(f.messages.at(-1),'pcm');
+  stream.event('addtrack',replacement);
+  assert.equal(f.readers.length,2);
+  assert.equal(f.messages.at(-1),'stop');
+  f.tick(201); f.tab.currentTime += 512/48000;
+  f.readers[1].deliver(liveAudioFrame(2_010_667)); await flush();
+  assert.deepEqual(f.messages.slice(-3),['stop','start','pcm']);
+});
+
+test('late audio track starts within the same reviewed capture, not after withdrawal or navigation', async () => {
+  for(const invalid of ['none','withdraw','navigate','resource']) {
+    const f = fixture(), track = capturedTrack();
+    const stream = mutableCapturedStream(f, []);
+    f.enableScoped();
+    assert.equal(f.startCapturedStream(),true);
+    assert.equal(f.readers.length,0);
+    const originalNode=f.activeNode();
+    assert.ok(originalNode,'initial capture without audio tracks retains the existing DOM fallback');
+    if(invalid==='withdraw') f.withdraw();
+    if(invalid==='navigate') f.location.href+='/new';
+    if(invalid==='resource') f.tab.currentSrc='replacement.mp4';
+    stream.set([track]); stream.event('addtrack',track);
+    assert.equal(f.readers.length,invalid==='none'?1:0,invalid);
+    if (invalid==='none') {
+      assert.equal(f.activeNode(),null,'late track must retire the old WebAudio graph');
+      f.callback({currentTarget:originalNode,inputBuffer:{length:2,numberOfChannels:1,getChannelData:()=>[0.5,0.5],sampleRate:48000}});
+      assert.deepEqual(f.messages,[],'late old graph callback cannot publish');
+      f.tick(201); f.readers[0].deliver(liveAudioFrame(1_000_000)); await flush();
+      assert.deepEqual(f.messages,['start','pcm']);
+    } else assert.deepEqual(f.messages,[]);
+  }
 });
 
 test('reader EOF or error retires scoped PCM before one same-track restart', async () => {

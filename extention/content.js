@@ -51,6 +51,7 @@ if (!window.__BrowserPort_listener) {
   let mediaStream = null;
   let videoTrack = null;
   let audioTrack = null;
+  let capturedAudioSelection = null;
   let encoder = null;
   let webSocket = null;
   let videoWatchSupported = false;
@@ -653,7 +654,7 @@ if (!window.__BrowserPort_listener) {
       || !mediaStream || !videoTrack || videoTrack.readyState === 'ended'
       || !mediaStream.getVideoTracks().includes(videoTrack)
       || (mediaStream.getAudioTracks()[0] ?? null) !== audioTrack
-      || audioTrack?.readyState === 'ended') return false;
+      || audioTrack?.readyState === 'ended' || !capturedAudioTracksCurrent()) return false;
     console.log('[BrowserPort] YouTube ad ended: reusing live media graph');
     youtubeAdHold = false;
     bindFreshWatchMedia();
@@ -891,14 +892,8 @@ if (!window.__BrowserPort_listener) {
       if (captureStreamSupported) {
         mediaStream = video.captureStream?.(ENCODE.targetFps) || video.captureStream();
         const sourceStream = mediaStream;
-        const audioTrackChanged = event => {
-          if (sourceStream === mediaStream && event.track?.kind === 'audio') retireAudioSource();
-        };
-        sourceStream.addEventListener?.('addtrack', audioTrackChanged);
-        sourceStream.addEventListener?.('removetrack', audioTrackChanged);
+        bindCapturedAudioTracks(sourceStream, video, captureId);
         const tracks = mediaStream.getVideoTracks();
-        const audioTracks = mediaStream.getAudioTracks();
-        audioTrack = audioTracks && audioTracks.length ? audioTracks[0] : null;
         if (!tracks.length) {
           throw new Error('キャプチャしたストリームに映像トラックがありません');
         }
@@ -1618,10 +1613,61 @@ if (!window.__BrowserPort_listener) {
     metricsWindowBytes = 0;
   }
 
+  // Pin the captured audio track list independently of the video encoder.
+  // Removing a MediaStreamTrack does not necessarily end it; a queued
+  // AudioData callback (or a WebAudio graph) may still have its old audio.
+  function sameCapturedAudioTracks(selection, tracks) {
+    return selection.tracks.length === tracks.length
+      && selection.tracks.every(track => tracks.includes(track));
+  }
+
+  function capturedAudioTracksCurrent() {
+    const selection = capturedAudioSelection;
+    if (!selection) return true; // DOM-only audio capture has no stream list.
+    return selection.stream === mediaStream
+      && sameCapturedAudioTracks(selection, selection.stream.getAudioTracks())
+      && (selection.tracks.length === 0
+        ? selection.allowElementFallback && !audioTrack
+        : selection.tracks.includes(audioTrack) && audioTrack?.readyState === 'live');
+  }
+
+  function bindCapturedAudioTracks(stream, video, captureId) {
+    const choose = (initial = false) => {
+      const tracks = stream.getAudioTracks();
+      // Preserve the initial DOM-audio fallback on browsers whose
+      // captureStream exposes no audio. After a real track is removed
+      // we must not substitute a different path for that retired source.
+      capturedAudioSelection = { stream, tracks, allowElementFallback: initial && tracks.length === 0 };
+      audioTrack = tracks[0] || null;
+    };
+    choose(true);
+    const page = location.href;
+    const changed = event => {
+      if (event.track?.kind !== 'audio' || stream !== mediaStream
+        || capturedAudioSelection?.stream !== stream
+        || !isCurrentCapture(captureId) || location.href !== page
+        || !capturedVideoIsCurrent(video)) return;
+      if (sameCapturedAudioTracks(capturedAudioSelection, stream.getAudioTracks())) {
+        // A remove/add pair may already have returned the list to its
+        // original state by the time queued events arrive. Do not join
+        // audio across an observed track event even when no rebuild is needed.
+        retireAudioSource('audio-track-change');
+        return;
+      }
+      // Retire before rebuilding only the audio path. The video Watch,
+      // encoder, transport, and any existing playback grant remain intact.
+      stopAudioCapture('audio-track-change');
+      choose();
+      if (capturedAudioTracksCurrent()) startAudioCapture();
+    };
+    stream.addEventListener?.('addtrack', changed);
+    stream.addEventListener?.('removetrack', changed);
+  }
+
   function startAudioCapture() {
     // Setup is called on both media discovery and WebSocket readiness.
     // A late track must not run alongside an already active Web Audio graph.
-    if (!videoElement || audioCaptureMode === 'webaudio' || audioTrackProcessorRunning || audioReaderRestartUsed) return;
+    if (!videoElement || !capturedAudioTracksCurrent() || audioCaptureMode === 'webaudio' || audioTrackProcessorRunning || audioReaderRestartUsed) return;
     if (audioTrack && 'MediaStreamTrackProcessor' in window) {
       if (startAudioTrackProcessor()) {
         scheduleAudioFallbackCheck();
@@ -1632,6 +1678,7 @@ if (!window.__BrowserPort_listener) {
   }
 
   function startAudioCaptureWebAudio() {
+    if (!capturedAudioTracksCurrent()) return;
     const ctx = getAudioContext();
     if (!ctx) return;
     ensureAudioContextRunning();
@@ -1676,7 +1723,7 @@ if (!window.__BrowserPort_listener) {
   }
 
   function startAudioTrackProcessor() {
-    if (!audioTrack || !('MediaStreamTrackProcessor' in window)) return false;
+    if (!audioTrack || !capturedAudioTracksCurrent() || !('MediaStreamTrackProcessor' in window)) return false;
     if (audioTrack.readyState === 'ended') return false;
     if (audioTrackProcessorRunning) return true;
     stopAudioTrackProcessor();
@@ -1783,6 +1830,7 @@ if (!window.__BrowserPort_listener) {
   }
 
   function handleAudioData(audioData) {
+    if (!capturedAudioTracksCurrent()) { retireAudioSource('audio-track-change'); return; }
     if (!webSocket || webSocket.readyState !== WebSocket.OPEN) return;
     if (!videoElement || !currentPlayerId) return;
     if (videoElement.paused) return;
@@ -1883,6 +1931,7 @@ if (!window.__BrowserPort_listener) {
 
   function onAudioProcess(event) {
     if (audioCaptureMode !== 'webaudio' || event.currentTarget !== audioProcessorNode) return;
+    if (!capturedAudioTracksCurrent()) { retireAudioSource('audio-track-change'); return; }
     if (!webSocket || webSocket.readyState !== WebSocket.OPEN) return;
     if (!videoElement || !currentPlayerId) return;
     if (videoElement.paused) return;
@@ -1918,7 +1967,8 @@ if (!window.__BrowserPort_listener) {
   }
 
   function scopedAudioMediaIsCurrent(scope) {
-    return scope && scope.socket === webSocket && capturedVideoIsCurrent(scope.video)
+    return scope && scope.socket === webSocket && capturedAudioTracksCurrent()
+      && capturedVideoIsCurrent(scope.video)
       && scope.src === lastVideoSrc && scope.stream === lastVideoStream
       && scope.page === location.href && scope.player === currentPlayerId
       && scope.capture === currentCaptureId && scope.media === controlMediaId
@@ -1968,6 +2018,7 @@ if (!window.__BrowserPort_listener) {
     const youtube = isYouTube();
     const youtubePlayer = youtube ? youtubeControlPlayer(videoElement) : null;
     const eligible = captureActive && currentCaptureId && controlMediaId && audioCaptureMode
+      && capturedAudioTracksCurrent()
       && scopedAudioCapturePage === location.href
       && capturedVideoIsCurrent(videoElement) && !videoElement.paused
       && !videoElement.seeking && !videoElement.ended && Math.abs(videoElement.playbackRate - 1) <= 0.001
@@ -2496,9 +2547,9 @@ if (!window.__BrowserPort_listener) {
     return Math.abs(payload.currentTime - lastPlaybackPayload.currentTime) >= 0.25;
   }
 
-  function stopAudioCapture() {
-    retireAudioSource();
-    stopAudioTrackProcessor();
+  function stopAudioCapture(reason = 'source-state') {
+    retireAudioSource(reason);
+    stopAudioTrackProcessor(reason);
     if (audioCaptureSourceNode && audioProcessorNode) {
       try {
         audioCaptureSourceNode.disconnect(audioProcessorNode);
@@ -2600,6 +2651,7 @@ if (!window.__BrowserPort_listener) {
       audioTrack.stop();
       audioTrack = null;
     }
+    capturedAudioSelection = null;
     mediaStream = null;
     videoElement = null;
     controlMediaId = null;

@@ -24,7 +24,8 @@ const readerProbe = readerArm !== '';
 const readerStall = readerArm === 'stall';
 const pauseProbe = process.env.BROWSER_PORT_CHROME_PAUSE_PROBE === '1';
 const assignmentGrantProbe=process.env.BROWSER_PORT_CHROME_ASSIGN_GRANT_PROBE==='1';
-assert.ok([clockProbe,readerProbe,pauseProbe,assignmentGrantProbe].filter(Boolean).length <= 1,'test arms use independent profiles');
+const audioTrackProbe=process.env.BROWSER_PORT_CHROME_AUDIO_TRACK_PROBE==='1';
+assert.ok([clockProbe,readerProbe,pauseProbe,assignmentGrantProbe,audioTrackProbe].filter(Boolean).length <= 1,'test arms use independent profiles');
 const audioProbePath = process.env.BROWSER_PORT_CHROME_PROBE_AUDIO_PATH || 'default';
 assert.ok(['default','webaudio','track-buffer32'].includes(audioProbePath));
 assert.ok(clockProbe || audioProbePath==='default','alternate capture path is fixture-only');
@@ -145,6 +146,35 @@ async function stageProbeExtension(dir) {
         c.minStepUs = minStepUs;`);
     }
   }
+  if(audioTrackProbe){
+    // A captured MediaStream can change tracks without changing its video
+    // element or resource URL. Exercise the real, still-live removed track,
+    // with an independent cloned replacement from the local fixture only.
+    // Programmatic MediaStream.add/removeTrack do not dispatch the UA event,
+    // so dispatch that event explicitly in this disposable extension.
+    const entry='  consumePendingSearchRequest();\n}';
+    assert.ok(code.endsWith(entry+'\n'));
+    const hook=`
+      let fixtureOldAudio=null, fixtureNextAudio=null, fixtureAudioStream=null;
+      document.addEventListener('browserport-fixture-remove-audio', () => {
+        if(!audioScope || audioCaptureMode!=='track' || audioTrack?.readyState!=='live') return;
+        fixtureOldAudio=audioTrack;
+        fixtureNextAudio=audioTrack.clone();
+        fixtureAudioStream=mediaStream;
+        fixtureAudioStream.removeTrack(fixtureOldAudio);
+        fixtureAudioStream.dispatchEvent(new MediaStreamTrackEvent('removetrack',{track:fixtureOldAudio}));
+        console.debug('[BrowserPort fixture] Removed audio still '+fixtureOldAudio.readyState);
+      },{once:true});
+      document.addEventListener('browserport-fixture-restore-audio', () => {
+        if(!fixtureNextAudio || mediaStream!==fixtureAudioStream) return;
+        fixtureAudioStream.addTrack(fixtureNextAudio);
+        fixtureAudioStream.dispatchEvent(new MediaStreamTrackEvent('addtrack',{track:fixtureNextAudio}));
+        fixtureOldAudio.stop();
+        console.debug('[BrowserPort fixture] Added cloned audio track');
+      },{once:true});
+    `;
+    code=code.slice(0,-entry.length-1)+hook+entry+'\n';
+  }
   if(readerProbe){
     // Mutate only the copied fixture extension, never the real package.
     // Cancel a real reader while retaining its live source track.
@@ -186,7 +216,7 @@ async function stageProbeExtension(dir) {
 
 // Exercise the actual staging hook even without a locally available Chrome.
 test('fixture-only audio variant preserves product source and clock guard', {
-  skip: !clockProbe,
+  skip: !clockProbe && !audioTrackProbe,
 }, async t => {
   const dir=await mkdtemp(join(tmpdir(),'browserport-probe-stage-'));
   t.after(()=>rm(dir,{recursive:true,force:true}));
@@ -200,6 +230,8 @@ test('fixture-only audio variant preserves product source and clock guard', {
   assert.ok(code.includes('Math.abs(residualUs) > 2000'));
   assert.ok(code.includes('Math.abs(observedUs - predicted) > 200000'));
   assert.ok(!source.includes('fixtureLogPcmPair'));
+  assert.equal(code.includes('fixtureNextAudio=audioTrack.clone()'),audioTrackProbe);
+  assert.ok(!source.includes('browserport-fixture-remove-audio'));
   assert.ok(source.includes('audioScope.initialTrackDiscards'));
   execFileSync(process.execPath,['--check',join(staged,'content.js')]);
 });
@@ -560,6 +592,7 @@ async function staleGrantRejected(address,grant) {
 
 test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local playback grant'
   : pauseProbe ? 'real Chrome pause and resume preserve video, fresh clock and independent fixed PCM'
+  : audioTrackProbe ? 'real Chrome capture audio track removal and replacement preserves video and other deck'
   : readerProbe ? 'real Chrome audio reader replacement keeps the other deck live'
   : clockProbe ? 'real Chrome fixed A/B audio continuity and tab focus'
   : 'real Chrome toolbar assignment, live settings, A/B WebCodecs PCM, native controls and resource/document replacement', {
@@ -616,7 +649,7 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
   });
 
   t.diagnostic(await browser.version());
-  const extension=await browser.installExtension(clockProbe||readerProbe ? await stageProbeExtension(dir) : extensionDir);
+  const extension=await browser.installExtension(clockProbe||readerProbe||audioTrackProbe ? await stageProbeExtension(dir) : extensionDir);
   assert.ok(extension.id);
   const [initial]=await browser.pages();
   const a=initial || await browser.newPage();
@@ -811,6 +844,46 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
     assert.equal(netA.created.size,0);
     assert.equal(netB.created.size,0);
     t.diagnostic('Actual A pause/resume passed: same grant/video/media, new scoped PCM at resumed time; B untouched.');
+    return;
+  }
+  if(audioTrackProbe){
+    const [av,bv,aw,bw]=await dualEvidence(t,address,null,'before A capture audio replacement');
+    let removed=false, added=false;
+    a.on('console',m=>{
+      if(m.text()==='[BrowserPort fixture] Removed audio still live') removed=true;
+      if(m.text()==='[BrowserPort fixture] Added cloned audio track') added=true;
+    });
+    await a.evaluate(()=>document.dispatchEvent(new Event('browserport-fixture-remove-audio')));
+    await until(()=>removed&&aw.closed(),'A retired the still-live removed track');
+    const noA=async()=>!(await sourceList(address,'audio')).sources.some(x=>x.playerId===1);
+    // Longer than the scope settle delay: the old live source may not
+    // reappear, even though the same video keeps playing.
+    for(let i=0;i<8;i++){
+      assert.ok(await noA(),'old audio must not republish while track absent');
+      assert.equal(av.closed(),false); assert.equal(bv.closed(),false);
+      assert.equal(bw.closed(),false);
+      await wait(100);
+    }
+    await a.evaluate(()=>document.dispatchEvent(new Event('browserport-fixture-restore-audio')));
+    await until(async()=>added&&(await sourceList(address,'audio')).sources
+      .some(x=>x.playerId===1&&x.generation!==aw.source.generation),'A new fixed audio generation');
+    const again=await watch(address,'audio',1);
+    t.after(()=>again.ws.close());
+    assert.notEqual(again.source.generation,aw.source.generation);
+    assert.equal(again.source.mediaIdentity,aw.source.mediaIdentity);
+    const pcm=await until(()=>again.drain().map(raw=>pcmEvidence(raw,1)).find(Boolean),'replacement A PCM');
+    assert.ok(pcm.hz>200&&pcm.hz<650);
+    for(const [tap,player] of [[av,1],[bv,2]]){
+      assert.equal(tap.closed(),false);
+      tap.drain();
+      await until(()=>tap.drain().some(raw=>videoEvidence(raw,player)),'original video deck '+player);
+    }
+    assert.equal(bw.closed(),false);
+    bw.drain();
+    const other=await until(()=>bw.drain().map(raw=>pcmEvidence(raw,2)).find(Boolean),'original B PCM');
+    assert.ok(other.hz>650&&other.hz<1150);
+    assert.equal(netA.created.size,0);assert.equal(netB.created.size,0);
+    t.diagnostic('Removed live A audio track never republished; new exact A PCM scope after replacement, original A/B video and B PCM retained.');
     return;
   }
   if(readerProbe){
