@@ -34,7 +34,7 @@ function fixture() {
   encoder = { state: 'configured', encodeQueueSize: 0,
     encode: (frame, flags) => accepted(frame.timestamp, flags.keyFrame) };
   globalThis.video = {
-    callback: (mediaTime, now = 1500) => onVideoFrame(now, { mediaTime }),
+    callback: (mediaTime, now = Number.isFinite(mediaTime) ? mediaTime * 1000 : 1500) => onVideoFrame(now, { mediaTime }),
     track: timestamp => encodeVideoFrame(new VideoFrame(null, { timestamp })),
     seeking: value => { videoElement.seeking = value; onPlaybackEvent({ type: value ? 'seeking' : 'seeked' }); },
     queue: size => { encoder.encodeQueueSize = size; },
@@ -134,6 +134,23 @@ test('rounded 30/60 fps timestamps meet the requested cadence on both frame path
       assert.equal(f.accepted.length, target*10, `${path}: ${input} -> ${target} fps`);
       assert.ok(f.accepted.every(([pts],i,rows)=>!i || pts>rows[i-1][0]));
     }
+  }
+});
+
+test('callback capture limits actual frame cadence independently of playback speed', () => {
+  // A decoded 30 fps media stream produces 60 callback frames per wall
+  // second at 2x and 15 per second at 0.5x. Keep the media timestamps in
+  // each packet but cap the encoder by the actual callback clock.
+  for(const [speed,target] of [[2,30],[0.5,15]]) {
+    const f=fixture();f.target(target);
+    const input=30*speed;
+    for(let n=0;n<input*10;n++) {
+      const wallMs=n*1000/input;
+      f.clock(wallMs);
+      f.callback(n/30,wallMs);
+    }
+    assert.equal(f.accepted.length,target*10,`${speed}x at ${target} fps`);
+    assert.equal(f.accepted.at(-1)[0],Math.round((input*10-input/target)*1e6/30));
   }
 });
 

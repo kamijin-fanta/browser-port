@@ -85,6 +85,7 @@ if (!window.__BrowserPort_listener) {
   let trackReader = null;
   let processorRunning = false;
   let lastEncodedTimestampUs = null;
+  let lastEncodeCadenceUs = null;
   let nextEncodeTimestampUs = null;
   let callbackClockIsMedia = null;
   let callbackSeekCompleted = false;
@@ -1356,6 +1357,7 @@ if (!window.__BrowserPort_listener) {
     resetMetricsWindow();
 
     lastEncodedTimestampUs = null;
+    lastEncodeCadenceUs = null;
     nextEncodeTimestampUs = null;
     callbackClockIsMedia = null;
     callbackSeekCompleted = false;
@@ -2283,6 +2285,7 @@ if (!window.__BrowserPort_listener) {
       // Unlike track timestamps, mediaTime can jump backwards. Otherwise
       // the old frame-rate throttle discards video until it catches up.
       lastEncodedTimestampUs = null;
+      lastEncodeCadenceUs = null;
       nextEncodeTimestampUs = null;
       forceNextKeyframe = true;
     }
@@ -2290,13 +2293,15 @@ if (!window.__BrowserPort_listener) {
     callbackClockIsMedia = usesMediaTime;
 
     const frame = new VideoFrame(videoElement, { timestamp: timestampUs });
-    encodeVideoFrame(frame, timestampUs);
+    // A callback mediaTime advances with playbackRate; the real encoder
+    // budget is per wall second. Preserve media PTS but pace by callback now.
+    encodeVideoFrame(frame, timestampUs, Math.round(now * 1000));
     frame.close();
 
     scheduleVideoFrame();
   }
 
-  function encodeVideoFrame(frame, forcedTimestampUs) {
+  function encodeVideoFrame(frame, forcedTimestampUs, forcedCadenceUs) {
     if (youtubeAdHold || youtubeAdShowing(videoElement)) return;
     if (!encoder || encoder.state === 'closed') return;
     if (encoder.encodeQueueSize > 2) return;
@@ -2308,6 +2313,7 @@ if (!window.__BrowserPort_listener) {
         : Math.round(performance.now() * 1000);
     }
 
+    const cadenceUs = Number.isFinite(forcedCadenceUs) ? forcedCadenceUs : timestampUs;
     const intervalUs = 1_000_000 / ENCODE.targetFps;
     // Keep the target cadence independent of each accepted frame's jitter.
     // Rounded integer microseconds at 30/60 fps otherwise fall just below
@@ -2315,8 +2321,9 @@ if (!window.__BrowserPort_listener) {
     // One microsecond is only a timestamp-rounding allowance. Reject stale
     // or duplicate PTS and guard against short bursts after a late frame.
     if (lastEncodedTimestampUs !== null && (timestampUs <= lastEncodedTimestampUs
-      || timestampUs - lastEncodedTimestampUs < intervalUs / 2 - 1
-      || timestampUs + 1 < nextEncodeTimestampUs)) return;
+      || cadenceUs <= lastEncodeCadenceUs
+      || cadenceUs - lastEncodeCadenceUs < intervalUs / 2 - 1
+      || cadenceUs + 1 < nextEncodeTimestampUs)) return;
 
     // Keep the user-selected frame interval as an upper bound, but also
     // cap elapsed time. A 5 fps source with the default 120-frame GOP
@@ -2336,9 +2343,10 @@ if (!window.__BrowserPort_listener) {
     }
     // Skip missed slots, not catch-up frames. A gap of at least one full
     // slot reanchors the cadence; ordinary rounding/jitter does not drift.
-    const dueUs = nextEncodeTimestampUs === null || timestampUs - nextEncodeTimestampUs >= intervalUs
-      ? timestampUs : nextEncodeTimestampUs;
+    const dueUs = nextEncodeTimestampUs === null || cadenceUs - nextEncodeTimestampUs >= intervalUs
+      ? cadenceUs : nextEncodeTimestampUs;
     nextEncodeTimestampUs = dueUs + intervalUs;
+    lastEncodeCadenceUs = cadenceUs;
     lastEncodedTimestampUs = timestampUs;
   }
 
@@ -2680,6 +2688,7 @@ if (!window.__BrowserPort_listener) {
     lastDecoderConfigSig = null;
     pendingDecoderConfig = null;
     lastEncodedTimestampUs = null;
+    lastEncodeCadenceUs = null;
     nextEncodeTimestampUs = null;
     callbackClockIsMedia = null;
     callbackSeekCompleted = false;

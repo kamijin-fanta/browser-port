@@ -25,7 +25,9 @@ const readerStall = readerArm === 'stall';
 const pauseProbe = process.env.BROWSER_PORT_CHROME_PAUSE_PROBE === '1';
 const assignmentGrantProbe=process.env.BROWSER_PORT_CHROME_ASSIGN_GRANT_PROBE==='1';
 const audioTrackProbe=process.env.BROWSER_PORT_CHROME_AUDIO_TRACK_PROBE==='1';
-const videoCadenceProbe=process.env.BROWSER_PORT_CHROME_VIDEO_CADENCE_PROBE==='1';
+const callbackCadenceProbe=process.env.BROWSER_PORT_CHROME_CALLBACK_CADENCE_PROBE==='1';
+const videoCadenceProbe=process.env.BROWSER_PORT_CHROME_VIDEO_CADENCE_PROBE==='1'||callbackCadenceProbe;
+const cadenceTarget=callbackCadenceProbe?15:30;
 assert.ok([clockProbe,readerProbe,pauseProbe,assignmentGrantProbe,audioTrackProbe,videoCadenceProbe].filter(Boolean).length <= 1,'test arms use independent profiles');
 const audioProbePath = process.env.BROWSER_PORT_CHROME_PROBE_AUDIO_PATH || 'default';
 assert.ok(['default','webaudio','track-buffer32'].includes(audioProbePath));
@@ -147,6 +149,14 @@ async function stageProbeExtension(dir) {
         c.minStepUs = minStepUs;`);
     }
   }
+  if(callbackCadenceProbe){
+    // Only the disposable fixture selects the existing real video callback
+    // fallback. Audio remains on its standard path; no permission, clock,
+    // captured frame or product code is patched in the installed source.
+    const choose="if (videoTrack && 'MediaStreamTrackProcessor' in window) {";
+    assert.equal(code.split(choose).length,3);
+    code=code.replaceAll(choose,'if (false) { // fixture: use real video callback');
+  }
   if(audioTrackProbe){
     // A captured MediaStream can change tracks without changing its video
     // element or resource URL. Exercise the real, still-live removed track,
@@ -216,8 +226,8 @@ async function stageProbeExtension(dir) {
 }
 
 // Exercise the actual staging hook even without a locally available Chrome.
-test('fixture-only audio variant preserves product source and clock guard', {
-  skip: !clockProbe && !audioTrackProbe,
+test('fixture-only capture variant preserves product source and clock guard', {
+  skip: !clockProbe && !audioTrackProbe && !callbackCadenceProbe,
 }, async t => {
   const dir=await mkdtemp(join(tmpdir(),'browserport-probe-stage-'));
   t.after(()=>rm(dir,{recursive:true,force:true}));
@@ -233,6 +243,8 @@ test('fixture-only audio variant preserves product source and clock guard', {
   assert.ok(!source.includes('fixtureLogPcmPair'));
   assert.equal(code.includes('fixtureNextAudio=audioTrack.clone()'),audioTrackProbe);
   assert.ok(!source.includes('browserport-fixture-remove-audio'));
+  assert.equal(code.includes('fixture: use real video callback'),callbackCadenceProbe);
+  assert.ok(!source.includes('fixture: use real video callback'));
   assert.ok(source.includes('audioScope.initialTrackDiscards'));
   execFileSync(process.execPath,['--check',join(staged,'content.js')]);
 });
@@ -594,6 +606,7 @@ async function staleGrantRejected(address,grant) {
 test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local playback grant'
   : pauseProbe ? 'real Chrome pause and resume preserve video, fresh clock and independent fixed PCM'
   : audioTrackProbe ? 'real Chrome capture audio track removal and replacement preserves video and other deck'
+  : callbackCadenceProbe ? 'real Chrome video callback fallback at 2x and 0.5x with independent video watches'
   : videoCadenceProbe ? 'real Chrome 30 fps capture cadence with independent A/B video watches'
   : readerProbe ? 'real Chrome audio reader replacement keeps the other deck live'
   : clockProbe ? 'real Chrome fixed A/B audio continuity and tab focus'
@@ -651,7 +664,7 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
   });
 
   t.diagnostic(await browser.version());
-  const extension=await browser.installExtension(clockProbe||readerProbe||audioTrackProbe ? await stageProbeExtension(dir) : extensionDir);
+  const extension=await browser.installExtension(clockProbe||readerProbe||audioTrackProbe||callbackCadenceProbe ? await stageProbeExtension(dir) : extensionDir);
   assert.ok(extension.id);
   const [initial]=await browser.pages();
   const a=initial || await browser.newPage();
@@ -679,7 +692,7 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
   await a.click('#start');
   await a.waitForFunction(()=>{const v=document.querySelector('video');return !v.paused&&v.readyState>=2});
   let popup=await popupFor(browser,extension,a);
-  await configure(popup,address,{targetFps:videoCadenceProbe?30:15});
+  await configure(popup,address,{targetFps:videoCadenceProbe?cadenceTarget:15});
   await assign(popup,1);
   await closePopup(popup);
   await until(async()=> (await sourceList(address,'video')).sources.some(x=>x.playerId===1), 'A video source',20000);
@@ -716,7 +729,11 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
     const watches=await Promise.all([watch(address,'video',1),watch(address,'video',2)]);
     t.after(()=>watches.forEach(w=>w.ws.close()));
     for(const [i,page] of [a,b].entries()){
+      const speed=callbackCadenceProbe?[2,0.5][i]:1;
       await page.bringToFront();
+      // Change only the generated fixture element, not the extension's
+      // permission or clock logic. Native control is tested separately.
+      if(callbackCadenceProbe)await page.$eval('video',(v,s)=>{v.playbackRate=s},speed);
       await until(()=>watches[i].drain().some(raw=>videoEvidence(raw,i+1)),'foreground keyframe');
       const samples=[];
       const quality=()=>page.$eval('video',v=>{
@@ -741,17 +758,17 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
       assert.ok(samples.length>1,'actual encoded foreground video was received');
       assert.ok(samples.every((pts,j)=>j===0||pts>samples[j-1]),'monotonic encoded PTS');
       const span=(samples.at(-1)-samples[0])/1e6;
-      const encodedFps=(samples.length-1)/span;
+      const encodedFps=(samples.length-1)/(span/speed);
       const shown=after.shown-before.shown;
-      t.diagnostic('Real Chrome cadence: '+JSON.stringify({player:i+1,configuredFps:30,
+      t.diagnostic('Real Chrome cadence: '+JSON.stringify({player:i+1,configuredFps:cadenceTarget,speed,callback:callbackCadenceProbe,
         packets:samples.length,spanSec:span,encodedFps,elapsedSec:elapsed,sourceShown:shown,
         sourceMediaSec:after.time-before.time}));
-      assert.ok(span>=3,'extended encoded timestamp coverage');
-      assert.ok(encodedFps<=30.5,'long-run sender cadence remains bounded');
+      assert.ok(span/speed>=3,'extended encoded timestamp coverage');
+      assert.ok(encodedFps<=cadenceTarget+0.5,'long-run sender cadence remains bounded');
       // An overloaded runner can present fewer source frames. Compare
       // against what actually presented rather than promising hardware FPS.
-      assert.ok(shown>=60,'fixture presented enough video for a useful measurement');
-      assert.ok(samples.length>=shown*0.80,'sender should not systematically discard source frames');
+      assert.ok(shown>=(callbackCadenceProbe?40:60),'fixture presented enough video for a useful measurement');
+      assert.ok(samples.length>=Math.min(shown,cadenceTarget*elapsed)*0.80,'sender should not systematically discard eligible source frames');
       assert.ok(watches.every(w=>!w.closed()),'original A/B video Watches stayed live');
       const list=await sourceList(address,'video');
       for(const [j,w] of watches.entries())assert.equal(list.sources.find(x=>x.playerId===j+1)?.generation,w.source.generation);
