@@ -935,6 +935,24 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
     await wait(800);
     const [av,bv,aw,bw]=await dualEvidence(t,address,null,'before A pause');
     assert.equal(av.source.generation,grant.generation);
+    // Query the actual Agent's status for the synthetic, already-selected
+    // streams. This is sender telemetry, not a decoded/presentation FPS.
+    const monitor=nativeSocket(address);
+    t.after(()=>monitor.ws.close());
+    await until(()=>monitor.ws.readyState===WebSocket.OPEN,'status client open');
+    monitor.ws.send(JSON.stringify({type:'hello',role:'client',protocolVersion:1}));
+    assert.equal(JSON.parse((await monitor.next()).data).type,'hello-ack');
+    const rates=async(label,check)=>until(async()=>{
+      monitor.drain();
+      monitor.ws.send(JSON.stringify({type:'browser-port-control',command:'get-status'}));
+      await wait(200);
+      const messages=monitor.drain().filter(x=>typeof x==='string').map(x=>JSON.parse(x));
+      const latest=messages.filter(x=>x.event==='browser-port-stats').at(-1);
+      const A=latest?.players?.find(x=>x.playerId===1),B=latest?.players?.find(x=>x.playerId===2);
+      return A&&B&&check(A,B)?{a:A.fps,b:B.fps}:null;
+    },label,6000);
+    const activeRates=await rates('both actual sender rates measured',(A,B)=>A.fps>0&&B.fps>0);
+    t.diagnostic('Actual Agent sender FPS before pause: '+JSON.stringify(activeRates));
     const fixedClock=async()=>{
       const c=await controls(address);
       try {
@@ -1004,6 +1022,8 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
       await assertB();
     }
     t.diagnostic('A stationary fresh playback clock for >2.4s; old audio rejected, both video and B PCM generations unchanged.');
+    const pausedRates=await rates('A reports zero and B remains measured',(A,B)=>A.fps===0&&A.bitrate===0&&B.fps>0);
+    t.diagnostic('Actual Agent sender FPS during pause: '+JSON.stringify(pausedRates));
     av.drain();
     await command('play');
     await until(()=>a.$eval('video',v=>!v.paused),'actual A resumed');
@@ -1030,6 +1050,10 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
     await assertB();
     assert.equal(netA.created.size,0);
     assert.equal(netB.created.size,0);
+    const resumedRates=await rates('A sender rate returns after resume',(A,B)=>A.fps>0&&B.fps>0);
+    t.diagnostic('Actual Agent sender FPS after resume: '+JSON.stringify(resumedRates));
+    await assertVideoIdentity();
+    await assertB();
     t.diagnostic('Actual A pause/resume passed: same grant/video/media, new scoped PCM at resumed time; B untouched.');
     return;
   }

@@ -89,8 +89,9 @@ function normalizeText(value) {
 }
 
 function normalizeNumber(value) {
+  if (value == null || typeof value === 'boolean' || (typeof value === 'string' && value.trim() === '')) return null;
   const numeric = Number(value);
-  return Number.isFinite(numeric) ? numeric : null;
+  return Number.isFinite(numeric) && numeric >= 0 ? numeric : null;
 }
 
 function normalizeResolution(value) {
@@ -108,6 +109,8 @@ function normalizeStats(stats) {
     resolution: normalizeResolution(stats.resolution),
     fps: normalizeNumber(stats.fps),
     bitrate: normalizeNumber(stats.bitrate),
+    targetFps: normalizeNumber(stats.targetFps),
+    targetBitrate: normalizeNumber(stats.targetBitrate),
     encoder: normalizeText(stats.encoder),
     tabTitle: normalizeText(stats.tabTitle),
   };

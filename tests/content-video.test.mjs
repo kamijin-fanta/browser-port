@@ -40,6 +40,9 @@ function fixture() {
     queue: size => { encoder.encodeQueueSize = size; },
     interval: frames => { ENCODE.keyframeInterval = frames; },
     target: fps => { ENCODE.targetFps = fps; },
+    markSent: bytes => markVideoChunkEncoded(bytes),
+    stats: capturing => buildStreamStats(capturing),
+    resetMetrics: () => resetMetricsWindow(),
   };
 }`;
   runInNewContext(source.slice(0, -entry.length) + inject, ctx);
@@ -423,4 +426,28 @@ test('YouTube navigation ends the old watch even when URL and media identity hav
   assert.deepEqual(events(a), [[1, 'start'], [1, 'stop'], [1, 'start']]);
   assert.equal(pictures(a), 2);
   assert.equal(playback(a), reportCount + 1);
+});
+
+test('reported sender metrics are unmeasured at start, exact over a second and zero after silence', () => {
+  const a=fixture(), b=fixture();
+  a.target(60);
+  assert.equal(a.stats().fps,null);
+  assert.equal(a.stats().bitrate,null);
+  assert.equal(a.stats().targetFps,60);
+  a.clock(0);
+  a.markSent(1000);
+  for(let i=1;i<=60;i++){
+    a.clock(i*1000/60);
+    a.markSent(1000);
+  }
+  assert.equal(a.stats().fps,60);
+  assert.equal(a.stats().bitrate,480000);
+  assert.equal(b.stats().fps,null,'other source has no measurements');
+  a.clock(2000);
+  assert.equal(a.stats().fps,0);
+  assert.equal(a.stats().bitrate,0);
+  assert.equal(a.stats(false).fps,null,'inactive report is not a measurement');
+  a.resetMetrics();
+  assert.equal(a.stats().fps,null,'replaced encoder does not inherit measurements');
+  assert.equal(a.stats().bitrate,null);
 });

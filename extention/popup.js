@@ -267,8 +267,8 @@ function updateDeckCard(playerId, assignment) {
   deck.summary.textContent = [
     stats.codec || 'N/A',
     formatResolution(stats.resolution),
-    formatFps(stats.fps, currentSettings.targetFps),
-    formatBitrate(stats.bitrate, currentSettings.bitrate),
+    formatFps(stats.fps, stats.targetFps ?? currentSettings.targetFps),
+    formatBitrate(stats.bitrate, stats.targetBitrate ?? currentSettings.bitrate),
   ].join(' ・ ');
   deck.title.textContent = stats.tabTitle || 'N/A';
 }
@@ -378,22 +378,24 @@ function formatResolution(resolution) {
   return `${Math.round(width)}x${Math.round(height)}`;
 }
 
-function formatFps(actualFps, fallbackFps) {
-  const fps = Number.isFinite(Number(actualFps)) ? Number(actualFps) : Number(fallbackFps);
-  if (!Number.isFinite(fps) || fps <= 0) return 'N/A';
-  return `${fps.toFixed(1)} fps`;
+function formatFps(actualFps, targetFps) {
+  if (typeof actualFps === 'number' && Number.isFinite(actualFps) && actualFps >= 0) {
+    return `${actualFps.toFixed(1)} fps`;
+  }
+  return Number.isFinite(targetFps) && targetFps > 0 ? `目標 ${targetFps} fps` : '未計測';
 }
 
-function formatBitrate(actualBitrate, fallbackBitrate) {
-  const bps = Number.isFinite(Number(actualBitrate)) ? Number(actualBitrate) : Number(fallbackBitrate);
-  if (!Number.isFinite(bps) || bps <= 0) return 'N/A';
-  if (bps >= 1_000_000) {
-    return `${(bps / 1_000_000).toFixed(2)} Mbps`;
-  }
-  if (bps >= 1_000) {
-    return `${(bps / 1_000).toFixed(1)} kbps`;
-  }
+function bitrateText(bps) {
+  if (bps >= 1_000_000) return `${(bps / 1_000_000).toFixed(2)} Mbps`;
+  if (bps >= 1_000) return `${(bps / 1_000).toFixed(1)} kbps`;
   return `${Math.round(bps)} bps`;
+}
+
+function formatBitrate(actualBitrate, targetBitrate) {
+  if (typeof actualBitrate === 'number' && Number.isFinite(actualBitrate) && actualBitrate >= 0) {
+    return bitrateText(actualBitrate);
+  }
+  return Number.isFinite(targetBitrate) && targetBitrate > 0 ? `目標 ${bitrateText(targetBitrate)}` : '未計測';
 }
 
 function refreshState() {

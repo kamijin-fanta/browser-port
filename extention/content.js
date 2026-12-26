@@ -1586,8 +1586,8 @@ if (!window.__BrowserPort_listener) {
     const message = new Uint8Array(CHUNK_HEADER_SIZE + data.byteLength);
     message.set(new Uint8Array(header), 0);
     message.set(data, CHUNK_HEADER_SIZE);
-    markVideoChunkEncoded(data.byteLength);
     webSocket.send(message);
+    markVideoChunkEncoded(data.byteLength);
   }
 
   function resetMetricsWindow() {
@@ -1601,11 +1601,18 @@ if (!window.__BrowserPort_listener) {
   function markVideoChunkEncoded(sizeBytes) {
     const now = performance.now();
     if (metricsWindowStartMs === null) {
+      // The first frame is the interval anchor, not an extra frame in the
+      // measured interval. Never substitute the configured target for it.
       metricsWindowStartMs = now;
+      return;
     }
     metricsWindowFrames += 1;
     metricsWindowBytes += sizeBytes;
+    advanceMetricsWindow(now);
+  }
 
+  function advanceMetricsWindow(now) {
+    if (metricsWindowStartMs === null) return;
     const elapsedMs = now - metricsWindowStartMs;
     if (elapsedMs < 1000) return;
 
@@ -2418,7 +2425,10 @@ if (!window.__BrowserPort_listener) {
     return Math.round(value * factor) / factor;
   }
 
-  function buildStreamStats() {
+  function buildStreamStats(capturing = true) {
+    // Status reporting also closes idle windows. A stalled/paused sender
+    // must eventually report a measured zero, not its last nonzero rate.
+    if (capturing && metricsWindowStartMs !== null) advanceMetricsWindow(performance.now());
     const resolution = currentResolution && Number.isFinite(currentResolution.width)
       && Number.isFinite(currentResolution.height)
       ? {
@@ -2430,8 +2440,10 @@ if (!window.__BrowserPort_listener) {
     return {
       codec: currentCodec || (activeEncoderConfig?.codec ?? null),
       resolution,
-      fps: Number.isFinite(measuredFps) ? roundMetric(measuredFps, 2) : ENCODE.targetFps,
-      bitrate: Number.isFinite(measuredBitrate) ? Math.round(measuredBitrate) : ENCODE.bitrate,
+      fps: capturing ? roundMetric(measuredFps, 2) : null,
+      bitrate: capturing && Number.isFinite(measuredBitrate) ? Math.round(measuredBitrate) : null,
+      targetFps: ENCODE.targetFps,
+      targetBitrate: ENCODE.bitrate,
       encoder: ENCODE.hardwareAcceleration || null,
       tabTitle: typeof document.title === 'string' && document.title.trim()
         ? document.title.trim()
@@ -2731,7 +2743,7 @@ if (!window.__BrowserPort_listener) {
 
   function reportStatus(status, error) {
     if (currentPlayerId === null) return;
-    const stats = status === 'waiting-ad' ? null : buildStreamStats();
+    const stats = status === 'waiting-ad' ? null : buildStreamStats(status === 'capturing');
     chrome.runtime.sendMessage({
       type: 'STREAM_STATUS',
       playerId: currentPlayerId,

@@ -45,6 +45,7 @@ jobs:
           workspaces: |
             agent
       - name: SDK-free relay
+        id: relay_build
         run: |
           cargo build --manifest-path agent/Cargo.toml --locked --no-default-features --bin browser-port
           cargo test --manifest-path agent/Cargo.toml --locked --no-default-features --bin browser-port
@@ -56,6 +57,7 @@ jobs:
             BROWSER_PORT_RELAY_ONLY_AGENT="$PWD/agent/target/debug/browser-port" \
             node --test tests/background-assignment.test.mjs
       - name: Install isolated Chrome for Testing
+        id: chrome_fixture_setup
         working-directory: tests/chrome
         env:
           PUPPETEER_CACHE_DIR: ${{ runner.temp }}/browserport-chrome
@@ -147,6 +149,9 @@ jobs:
             BROWSER_PORT_CHROME_DROP_PROBE=1 xvfb-run -a npm test || status=$?
           exit "$status"
       - name: Real Chrome dual-source HD cadence and decode
+        # Keep this independent measurement even if an earlier PCM/transport
+        # assertion fails; the earlier failure still fails the job.
+        if: ${{ !cancelled() && steps.chrome_fixture_setup.outcome == 'success' && steps.relay_build.outcome == 'success' }}
         working-directory: tests/chrome
         timeout-minutes: 6
         env:
@@ -154,8 +159,10 @@ jobs:
           BROWSER_PORT_REAL_CHROME_AGENT: ${{ github.workspace }}/agent/target/debug/browser-port
           BROWSER_PORT_CHROME_NO_SANDBOX: '1'
         run: |
-          BROWSER_PORT_CHROME_HD_CADENCE_PROBE=720 xvfb-run -a npm test
-          BROWSER_PORT_CHROME_HD_CADENCE_PROBE=1080 xvfb-run -a npm test
+          status=0
+          BROWSER_PORT_CHROME_HD_CADENCE_PROBE=720 xvfb-run -a npm test || status=$?
+          BROWSER_PORT_CHROME_HD_CADENCE_PROBE=1080 xvfb-run -a npm test || status=$?
+          exit "$status"
 
   build:
     # Routine pushes to the integration branch only exercise extension and relay smoke.

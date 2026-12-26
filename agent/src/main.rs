@@ -210,6 +210,8 @@ impl SharedState {
             self.player_configs.remove(player);
             if let Some(stream) = self.player_streams.get_mut(player) {
                 stream.connected = false;
+                stream.fps = None;
+                stream.bitrate = None;
                 stream.ndi_connected = Some(false);
                 stream.ndi_receivers = Some(0);
                 stream.syphon_connected = Some(false);
@@ -220,8 +222,13 @@ impl SharedState {
     }
 
     fn route_player(&mut self, player_id: u32, conn_id: ConnId) {
-        self.player_routes.insert(player_id, conn_id);
-        self.player_streams.entry(player_id).or_default().connected = true;
+        let previous = self.player_routes.insert(player_id, conn_id);
+        let stream = self.player_streams.entry(player_id).or_default();
+        if previous != Some(conn_id) {
+            stream.fps = None;
+            stream.bitrate = None;
+        }
+        stream.connected = true;
     }
 
     fn sender_for_player(&self, player_id: u32) -> Option<mpsc::UnboundedSender<Message>> {
@@ -325,20 +332,18 @@ impl SharedState {
             }
         }
 
-        if let Some(fps) = stats
-            .get("fps")
-            .and_then(Value::as_f64)
-            .filter(|value| value.is_finite() && *value > 0.0)
-        {
-            stream.fps = Some(fps);
+        // A field explicitly reported as null means not measured yet.
+        // A numeric zero is a measured idle interval, not an absent value.
+        // Older/partial status messages which omit a field remain compatible.
+        if message.get("stats").is_some_and(Value::is_null) {
+            stream.fps = None;
+            stream.bitrate = None;
         }
-
-        if let Some(bitrate) = stats
-            .get("bitrate")
-            .and_then(Value::as_f64)
-            .filter(|value| value.is_finite() && *value >= 0.0)
-        {
-            stream.bitrate = Some(bitrate);
+        if let Some(value) = stats.get("fps") {
+            stream.fps = value.as_f64().filter(|v| v.is_finite() && *v >= 0.0);
+        }
+        if let Some(value) = stats.get("bitrate") {
+            stream.bitrate = value.as_f64().filter(|v| v.is_finite() && *v >= 0.0);
         }
 
         if let Some(tab_title) = stats
@@ -1202,19 +1207,19 @@ fn parse_hello(
             return Err((
                 "E_HANDSHAKE_READ".to_string(),
                 "failed to read hello message".to_string(),
-            ))
+            ));
         }
         Ok(None) => {
             return Err((
                 "E_HANDSHAKE_CLOSED".to_string(),
                 "connection closed before hello".to_string(),
-            ))
+            ));
         }
         Err(_) => {
             return Err((
                 "E_HANDSHAKE_TIMEOUT".to_string(),
                 "hello message timeout".to_string(),
-            ))
+            ));
         }
     };
     let text = match message {
@@ -1223,7 +1228,7 @@ fn parse_hello(
             return Err((
                 "E_HANDSHAKE_TYPE".to_string(),
                 "first message must be hello JSON".to_string(),
-            ))
+            ));
         }
     };
     let value: Value = match serde_json::from_str(&text) {
@@ -1232,7 +1237,7 @@ fn parse_hello(
             return Err((
                 "E_HANDSHAKE_JSON".to_string(),
                 "invalid hello json".to_string(),
-            ))
+            ));
         }
     };
     if value.get("type").and_then(Value::as_str) != Some("hello") {
@@ -2156,6 +2161,31 @@ mod watch_identity_tests {
 
     const MEDIA: &str = "aabbccdd-1111-4444-8888-123456789abc";
     const NEW_MEDIA: &str = "aabbccdd-2222-4444-8888-123456789abc";
+
+    #[test]
+    fn stream_metrics_distinguish_unmeasured_idle_and_new_routes() {
+        let mut state = SharedState::default();
+        state.route_player(1, 10);
+        state.update_stream_status(1, &json!({"stats":{"fps":59.8,"bitrate":8_000_000}}));
+        assert_eq!(state.player_streams[&1].fps, Some(59.8));
+        state.update_stream_status(1, &json!({"stats":{"fps":0,"bitrate":0}}));
+        assert_eq!(state.player_streams[&1].fps, Some(0.0));
+        assert_eq!(state.player_streams[&1].bitrate, Some(0.0));
+        state.update_stream_status(
+            1,
+            &json!({"stats":{"fps":null,"bitrate":null,"targetFps":60}}),
+        );
+        assert_eq!(state.player_streams[&1].fps, None);
+        assert_eq!(state.player_streams[&1].bitrate, None);
+        state.update_stream_status(1, &json!({"stats":{"fps":60,"bitrate":100}}));
+        state.route_player(2, 20);
+        state.update_stream_status(2, &json!({"stats":{"fps":30,"bitrate":200}}));
+        state.route_player(1, 11);
+        assert_eq!(state.player_streams[&1].fps, None);
+        assert_eq!(state.player_streams[&2].fps, Some(30.0));
+        state.update_stream_status(2, &json!({"stats":null}));
+        assert_eq!(state.player_streams[&2].fps, None);
+    }
 
     #[tokio::test]
     async fn registries_share_one_instance_but_media_linkage_is_connection_scoped() {

@@ -408,3 +408,18 @@ test('initial assignment readiness is exact and a late cleanup cannot revoke a l
   await ctx.command({playerId:1,token:later.token,requestId:'1',action:'pause',expiresMs:Date.now()+2000},socket);
   assert.equal(pauses,1);
 });
+
+test('deck stats distinguish configured rate from measured zero and measured output', () => {
+  const ctx={
+    document:{getElementById(){},querySelectorAll:()=>[]},
+    chrome:{tabs:{query:()=>new Promise(()=>{})}},
+  };
+  runInNewContext(read('../extention/popup.js'),ctx);
+  assert.equal(ctx.formatFps(null,60),'目標 60 fps');
+  assert.equal(ctx.formatFps(undefined,60),'目標 60 fps');
+  assert.equal(ctx.formatFps(0,60),'0.0 fps');
+  assert.equal(ctx.formatFps(59.8,60),'59.8 fps');
+  assert.equal(ctx.formatBitrate(null,8000000),'目標 8.00 Mbps');
+  assert.equal(ctx.formatBitrate(0,8000000),'0 bps');
+  assert.equal(ctx.formatBitrate(480000,8000000),'480.0 kbps');
+});

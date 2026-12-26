@@ -387,7 +387,7 @@ fn format_stream_line(player: &PlayerMenuSnapshot) -> String {
     };
     let fps = player
         .fps
-        .filter(|value| value.is_finite() && *value > 0.0)
+        .filter(|value| value.is_finite() && *value >= 0.0)
         .map(|value| format!("{value:.1} fps"))
         .unwrap_or_else(|| "N/A fps".to_string());
     let bitrate = player

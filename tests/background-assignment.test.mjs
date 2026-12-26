@@ -970,3 +970,23 @@ test('advertisement hold reserves only its assignment and refuses old playback u
   assert.equal((await f.assignments())[1].status,'waiting-ad');
   assert.equal((await f.assignments())[2].captureId,b.captureId);
 });
+
+test('unknown sender metrics stay null, measured zero stays zero, and assignments stay independent', async()=>{
+  const f=await seeded();
+  const rows=await f.assignments();
+  const report=(player,stats)=>f.request({type:'STREAM_STATUS',playerId:player,captureId:rows[player].captureId,
+    mediaId:rows[player].mediaId,status:'capturing',stats},
+    {tab:{id:rows[player].tabId},documentId:rows[player].documentId});
+  await report(1,{fps:null,bitrate:null,targetFps:60,targetBitrate:8000000});
+  await report(2,{fps:30,bitrate:4000000,targetFps:30,targetBitrate:4000000});
+  let current=await f.assignments();
+  assert.equal(current[1].stats.fps,null);
+  assert.equal(current[1].stats.bitrate,null);
+  assert.equal(current[1].stats.targetFps,60);
+  assert.equal(current[2].stats.fps,30);
+  await report(1,{fps:0,bitrate:0,targetFps:60,targetBitrate:8000000});
+  current=await f.assignments();
+  assert.equal(current[1].stats.fps,0);
+  assert.equal(current[1].stats.bitrate,0);
+  assert.equal(current[2].stats.fps,30);
+});
