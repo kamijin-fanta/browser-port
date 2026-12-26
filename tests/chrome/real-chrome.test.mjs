@@ -942,16 +942,21 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
     await until(()=>monitor.ws.readyState===WebSocket.OPEN,'status client open');
     monitor.ws.send(JSON.stringify({type:'hello',role:'client',protocolVersion:1}));
     assert.equal(JSON.parse((await monitor.next()).data).type,'hello-ack');
-    const rates=async(label,check)=>until(async()=>{
+    const rateSnapshot=async()=>{
       monitor.drain();
       monitor.ws.send(JSON.stringify({type:'browser-port-control',command:'get-status'}));
       await wait(200);
       const messages=monitor.drain().filter(x=>typeof x==='string').map(x=>JSON.parse(x));
       const latest=messages.filter(x=>x.event==='browser-port-stats').at(-1);
       const A=latest?.players?.find(x=>x.playerId===1),B=latest?.players?.find(x=>x.playerId===2);
-      return A&&B&&check(A,B)?{a:A.fps,b:B.fps}:null;
+      return A&&B?{at:performance.now(),a:A.fps,b:B.fps,aBitrate:A.bitrate,bBitrate:B.bitrate,
+        aChunks:A.videoChunks,bChunks:B.videoChunks}:null;
+    };
+    const rates=async(label,check)=>until(async()=>{
+      const x=await rateSnapshot();
+      return x&&check(x)?x:null;
     },label,6000);
-    const activeRates=await rates('both actual sender rates measured',(A,B)=>A.fps>0&&B.fps>0);
+    const activeRates=await rates('both actual sender rates measured',x=>x.a>0&&x.b>0);
     t.diagnostic('Actual Agent sender FPS before pause: '+JSON.stringify(activeRates));
     const fixedClock=async()=>{
       const c=await controls(address);
@@ -1022,8 +1027,32 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
       await assertB();
     }
     t.diagnostic('A stationary fresh playback clock for >2.4s; old audio rejected, both video and B PCM generations unchanged.');
-    const pausedRates=await rates('A reports zero and B remains measured',(A,B)=>A.fps===0&&A.bitrate===0&&B.fps>0);
-    t.diagnostic('Actual Agent sender FPS during pause: '+JSON.stringify(pausedRates));
+    // Paused media need not imply zero *captured* frames: real Chromium
+    // may still send repeated still pictures. Check the actual Agent's
+    // received frame counter over three independent status intervals.
+    const pausedRates=[];
+    for(let i=0;i<4;i++){
+      if(i>0)await wait(1000);
+      pausedRates.push(await until(rateSnapshot,'paused sender stats '+i,3000));
+    }
+    const firstRate=pausedRates[0],lastRate=pausedRates.at(-1);
+    const deltaA=lastRate.aChunks-firstRate.aChunks,deltaB=lastRate.bChunks-firstRate.bChunks;
+    const elapsed=(lastRate.at-firstRate.at)/1000;
+    const aggregate={actualA:deltaA/elapsed,actualB:deltaB/elapsed,snapshots:pausedRates};
+    t.diagnostic('Actual Agent sender FPS during pause: '+JSON.stringify(aggregate));
+    assert.ok(deltaA>=0&&deltaB>0,'actual B packets continue while A media is paused');
+    assert.ok(pausedRates.every(x=>Number.isFinite(x.a)&&x.a>=0&&Number.isFinite(x.b)&&x.b>=0),
+      'real sender reports measured values, not undefined/target fallback');
+    if(deltaA===0){
+      assert.equal(lastRate.a,0,'a genuinely idle sender must report zero');
+      assert.equal(lastRate.aBitrate,0);
+    }else{
+      const meanA=pausedRates.slice(1).reduce((sum,x)=>sum+x.a,0)/3;
+      assert.ok(Math.abs(meanA-aggregate.actualA)<=3,'reported rate tracks actual repeated still frames');
+    }
+    assert.ok(Math.abs(await a.$eval('video',v=>v.currentTime)-position)<0.08,'A media remains paused');
+    await assertVideoIdentity();
+    await assertB();
     av.drain();
     await command('play');
     await until(()=>a.$eval('video',v=>!v.paused),'actual A resumed');
@@ -1050,7 +1079,7 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
     await assertB();
     assert.equal(netA.created.size,0);
     assert.equal(netB.created.size,0);
-    const resumedRates=await rates('A sender rate returns after resume',(A,B)=>A.fps>0&&B.fps>0);
+    const resumedRates=await rates('A sender rate returns after resume',x=>x.a>0&&x.b>0);
     t.diagnostic('Actual Agent sender FPS after resume: '+JSON.stringify(resumedRates));
     await assertVideoIdentity();
     await assertB();
