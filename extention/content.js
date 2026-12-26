@@ -85,6 +85,7 @@ if (!window.__BrowserPort_listener) {
   let trackReader = null;
   let processorRunning = false;
   let lastEncodedTimestampUs = null;
+  let nextEncodeTimestampUs = null;
   let callbackClockIsMedia = null;
   let callbackSeekCompleted = false;
   // A count-only GOP can starve a newly attached viewer on low-FPS tabs.
@@ -1355,6 +1356,7 @@ if (!window.__BrowserPort_listener) {
     resetMetricsWindow();
 
     lastEncodedTimestampUs = null;
+    nextEncodeTimestampUs = null;
     callbackClockIsMedia = null;
     callbackSeekCompleted = false;
     framesSinceKeyframe = 0;
@@ -2281,6 +2283,7 @@ if (!window.__BrowserPort_listener) {
       // Unlike track timestamps, mediaTime can jump backwards. Otherwise
       // the old frame-rate throttle discards video until it catches up.
       lastEncodedTimestampUs = null;
+      nextEncodeTimestampUs = null;
       forceNextKeyframe = true;
     }
     callbackSeekCompleted = false;
@@ -2305,10 +2308,15 @@ if (!window.__BrowserPort_listener) {
         : Math.round(performance.now() * 1000);
     }
 
-    const minIntervalUs = 1_000_000 / ENCODE.targetFps;
-    const shouldThrottle = lastEncodedTimestampUs !== null
-      && (timestampUs - lastEncodedTimestampUs) < minIntervalUs;
-    if (shouldThrottle) return;
+    const intervalUs = 1_000_000 / ENCODE.targetFps;
+    // Keep the target cadence independent of each accepted frame's jitter.
+    // Rounded integer microseconds at 30/60 fps otherwise fall just below
+    // a fractional minimum interval and systematically lose valid frames.
+    // One microsecond is only a timestamp-rounding allowance. Reject stale
+    // or duplicate PTS and guard against short bursts after a late frame.
+    if (lastEncodedTimestampUs !== null && (timestampUs <= lastEncodedTimestampUs
+      || timestampUs - lastEncodedTimestampUs < intervalUs / 2 - 1
+      || timestampUs + 1 < nextEncodeTimestampUs)) return;
 
     // Keep the user-selected frame interval as an upper bound, but also
     // cap elapsed time. A 5 fps source with the default 120-frame GOP
@@ -2326,6 +2334,11 @@ if (!window.__BrowserPort_listener) {
     } else {
       framesSinceKeyframe += 1;
     }
+    // Skip missed slots, not catch-up frames. A gap of at least one full
+    // slot reanchors the cadence; ordinary rounding/jitter does not drift.
+    const dueUs = nextEncodeTimestampUs === null || timestampUs - nextEncodeTimestampUs >= intervalUs
+      ? timestampUs : nextEncodeTimestampUs;
+    nextEncodeTimestampUs = dueUs + intervalUs;
     lastEncodedTimestampUs = timestampUs;
   }
 
@@ -2667,6 +2680,7 @@ if (!window.__BrowserPort_listener) {
     lastDecoderConfigSig = null;
     pendingDecoderConfig = null;
     lastEncodedTimestampUs = null;
+    nextEncodeTimestampUs = null;
     callbackClockIsMedia = null;
     callbackSeekCompleted = false;
     framesSinceKeyframe = 0;

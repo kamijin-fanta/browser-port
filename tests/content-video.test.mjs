@@ -39,6 +39,7 @@ function fixture() {
     seeking: value => { videoElement.seeking = value; onPlaybackEvent({ type: value ? 'seeking' : 'seeked' }); },
     queue: size => { encoder.encodeQueueSize = size; },
     interval: frames => { ENCODE.keyframeInterval = frames; },
+    target: fps => { ENCODE.targetFps = fps; },
   };
 }`;
   runInNewContext(source.slice(0, -entry.length) + inject, ctx);
@@ -118,6 +119,39 @@ test('changing the callback clock does not throttle against the previous clock',
   a.callback(undefined, 2040);
   a.callback(10.12);
   assert.deepEqual(a.accepted, [[10_000_000, true], [2_000_000, true], [2_040_000, false], [10_120_000, true]]);
+});
+
+test('rounded 30/60 fps timestamps meet the requested cadence on both frame paths', () => {
+  for (const [input, target] of [[30,30],[60,60],[60,30],[50,30]]) {
+    for (const path of ['track','callback']) {
+      const f = fixture();
+      f.target(target);
+      for (let n=0; n<input*10; n++) {
+        const pts=Math.round(n*1_000_000/input);
+        f.clock(pts/1000);
+        f[path](path==='track' ? pts : pts/1_000_000);
+      }
+      assert.equal(f.accepted.length, target*10, `${path}: ${input} -> ${target} fps`);
+      assert.ok(f.accepted.every(([pts],i,rows)=>!i || pts>rows[i-1][0]));
+    }
+  }
+});
+
+test('phase pacing withstands bounded timestamp jitter without accumulating missed frames', () => {
+  const f=fixture(); f.target(60);
+  for(let n=0;n<600;n++) {
+    const pts=Math.round(n*1_000_000/60+500*Math.sin(n*1.57));
+    f.clock(pts/1000); f.track(pts);
+  }
+  assert.ok(f.accepted.length>=595 && f.accepted.length<=600, `${f.accepted.length} frames`);
+  const before=f.accepted.length;
+  // A late frame after a long suspension is eligible right away, but old
+  // schedule debt cannot cause a burst; repeated/older PTS stay rejected.
+  f.clock(20000);f.track(20_000_000);
+  f.track(20_000_000); f.track(19_999_999); f.track(20_000_001);
+  assert.equal(f.accepted.length,before+1);
+  f.track(20_016_667);
+  assert.equal(f.accepted.length,before+2);
 });
 
 test('track timestamp pacing is not reset by callback-only seek state', () => {

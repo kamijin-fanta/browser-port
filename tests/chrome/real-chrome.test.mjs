@@ -25,7 +25,8 @@ const readerStall = readerArm === 'stall';
 const pauseProbe = process.env.BROWSER_PORT_CHROME_PAUSE_PROBE === '1';
 const assignmentGrantProbe=process.env.BROWSER_PORT_CHROME_ASSIGN_GRANT_PROBE==='1';
 const audioTrackProbe=process.env.BROWSER_PORT_CHROME_AUDIO_TRACK_PROBE==='1';
-assert.ok([clockProbe,readerProbe,pauseProbe,assignmentGrantProbe,audioTrackProbe].filter(Boolean).length <= 1,'test arms use independent profiles');
+const videoCadenceProbe=process.env.BROWSER_PORT_CHROME_VIDEO_CADENCE_PROBE==='1';
+assert.ok([clockProbe,readerProbe,pauseProbe,assignmentGrantProbe,audioTrackProbe,videoCadenceProbe].filter(Boolean).length <= 1,'test arms use independent profiles');
 const audioProbePath = process.env.BROWSER_PORT_CHROME_PROBE_AUDIO_PATH || 'default';
 assert.ok(['default','webaudio','track-buffer32'].includes(audioProbePath));
 assert.ok(clockProbe || audioProbePath==='default','alternate capture path is fixture-only');
@@ -487,12 +488,12 @@ async function popupFor(browser, extension, page) {
 async function closePopup(popup) {
   await popup.close();
 }
-async function configure(popup,address,{relay=true,bitrate=1_000_000}={}) {
+async function configure(popup,address,{relay=true,bitrate=1_000_000,targetFps=15}={}) {
   await popup.click('#open-settings');
   await popup.locator('#ws-url').fill(address);
   if((await popup.$eval('#extension-relay',x=>x.checked))!==relay) await popup.click('#extension-relay');
   await popup.locator('#bitrate').fill(String(bitrate));
-  await popup.locator('#target-fps').fill('15');
+  await popup.locator('#target-fps').fill(String(targetFps));
   await popup.locator('#max-width').fill('320');
   await popup.locator('#max-height').fill('180');
   await popup.select('#hardware-acceleration','prefer-software');
@@ -593,6 +594,7 @@ async function staleGrantRejected(address,grant) {
 test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local playback grant'
   : pauseProbe ? 'real Chrome pause and resume preserve video, fresh clock and independent fixed PCM'
   : audioTrackProbe ? 'real Chrome capture audio track removal and replacement preserves video and other deck'
+  : videoCadenceProbe ? 'real Chrome 30 fps capture cadence with independent A/B video watches'
   : readerProbe ? 'real Chrome audio reader replacement keeps the other deck live'
   : clockProbe ? 'real Chrome fixed A/B audio continuity and tab focus'
   : 'real Chrome toolbar assignment, live settings, A/B WebCodecs PCM, native controls and resource/document replacement', {
@@ -677,7 +679,7 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
   await a.click('#start');
   await a.waitForFunction(()=>{const v=document.querySelector('video');return !v.paused&&v.readyState>=2});
   let popup=await popupFor(browser,extension,a);
-  await configure(popup,address);
+  await configure(popup,address,{targetFps:videoCadenceProbe?30:15});
   await assign(popup,1);
   await closePopup(popup);
   await until(async()=> (await sourceList(address,'video')).sources.some(x=>x.playerId===1), 'A video source',20000);
@@ -706,6 +708,57 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
     await popup.waitForFunction(()=>document.querySelector('#assignment-result').textContent.includes('許可が完了'),{timeout:10000});
   }else await assign(popup,2);
   await closePopup(popup);
+  if(videoCadenceProbe){
+    // Measure the actual product extension and actual Agent, not the
+    // fixture's requestVideoFrameCallback alone. Only synthetic local
+    // media are used. Each foreground measurement keeps the other Watch
+    // alive; the strict exact-rate regression is in content-video.test.mjs.
+    const watches=await Promise.all([watch(address,'video',1),watch(address,'video',2)]);
+    t.after(()=>watches.forEach(w=>w.ws.close()));
+    for(const [i,page] of [a,b].entries()){
+      await page.bringToFront();
+      await until(()=>watches[i].drain().some(raw=>videoEvidence(raw,i+1)),'foreground keyframe');
+      const samples=[];
+      const quality=()=>page.$eval('video',v=>{
+        const q=v.getVideoPlaybackQuality();
+        return {shown:q.totalVideoFrames-q.droppedVideoFrames, time:v.currentTime};
+      });
+      const before=await quality();
+      const start=performance.now();
+      watches[i].drain();
+      while(performance.now()-start<4500){
+        await wait(25);
+        for(const raw of watches[i].drain()){
+          if(!(raw instanceof ArrayBuffer))continue;
+          videoEvidence(raw,i+1); // validate packet/player even for delta frames
+          samples.push(Number(Buffer.from(raw).readBigUInt64LE(8)));
+        }
+        // Bound the other deck queue and keep its generation pinned.
+        watches[1-i].drain();
+      }
+      const after=await quality();
+      const elapsed=(performance.now()-start)/1000;
+      assert.ok(samples.length>1,'actual encoded foreground video was received');
+      assert.ok(samples.every((pts,j)=>j===0||pts>samples[j-1]),'monotonic encoded PTS');
+      const span=(samples.at(-1)-samples[0])/1e6;
+      const encodedFps=(samples.length-1)/span;
+      const shown=after.shown-before.shown;
+      t.diagnostic('Real Chrome cadence: '+JSON.stringify({player:i+1,configuredFps:30,
+        packets:samples.length,spanSec:span,encodedFps,elapsedSec:elapsed,sourceShown:shown,
+        sourceMediaSec:after.time-before.time}));
+      assert.ok(span>=3,'extended encoded timestamp coverage');
+      assert.ok(encodedFps<=30.5,'long-run sender cadence remains bounded');
+      // An overloaded runner can present fewer source frames. Compare
+      // against what actually presented rather than promising hardware FPS.
+      assert.ok(shown>=60,'fixture presented enough video for a useful measurement');
+      assert.ok(samples.length>=shown*0.80,'sender should not systematically discard source frames');
+      assert.ok(watches.every(w=>!w.closed()),'original A/B video Watches stayed live');
+      const list=await sourceList(address,'video');
+      for(const [j,w] of watches.entries())assert.equal(list.sources.find(x=>x.playerId===j+1)?.generation,w.source.generation);
+    }
+    assert.equal(netA.created.size,0);assert.equal(netB.created.size,0);
+    return;
+  }
   if(assignmentGrantProbe){
     const [av,bv]=await dualEvidence(t,address,null,'combined B assignment');
     const c=await until(async()=>{
