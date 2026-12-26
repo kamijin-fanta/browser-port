@@ -692,16 +692,16 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
         droppedPcm[i].push(JSON.parse(m.text().slice(dropPrefix.length)));
     });
   }
-  const hdMessages=[];
-  function observeHd(page, player){
-    if(!hdCadenceProbe)return;
+  const cadenceMessages=[];
+  function observeCadence(page, player){
+    if(!videoCadenceProbe)return;
     page.on('console',m=>{
-      if(hdMessages.length<40&&m.text().includes('[BrowserPort]')&&
+      if(cadenceMessages.length<40&&m.text().includes('[BrowserPort]')&&
         (m.type()==='error'||m.type()==='warn'||m.text().includes('Encoder config selected')))
-        hdMessages.push({player,type:m.type(),text:m.text().slice(0,1000)});
+        cadenceMessages.push({player,type:m.type(),text:m.text().slice(0,1000)});
     });
   }
-  observeHd(a,1);
+  observeCadence(a,1);
   observeAudioPath(a,0);
   const netA=await pageRelaySockets(a,address);
   await a.goto(web+'/A');
@@ -714,7 +714,7 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
   await closePopup(popup);
   await until(async()=> (await sourceList(address,'video')).sources.some(x=>x.playerId===1), 'A video source',20000);
   const b=await browser.newPage();
-  observeHd(b,2);
+  observeCadence(b,2);
   observeAudioPath(b,1);
   const bAudioRetirements=[];
   b.on('console',message=>{
@@ -739,11 +739,7 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
     await popup.waitForFunction(()=>document.querySelector('#assignment-result').textContent.includes('許可が完了'),{timeout:10000});
   }else await assign(popup,2);
   await closePopup(popup);
-  if(hdCadenceProbe){
-    // Both unmodified capture paths remain live in each foreground trial.
-    // Record the other watch too; a background tab is not guaranteed to
-    // present at 60fps. Verify the received H.264 stream, not just the
-    // settings or the HTML video's intrinsic dimensions.
+  if(videoCadenceProbe){
     try{
       // Assignment can complete before software WebCodecs configuration.
       // Do not bind until both exact product sources exist; a bounded
@@ -751,11 +747,17 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
       await until(async()=>{
         const list=await sourceList(address,'video');
         return [1,2].every(player=>list.sources.some(s=>s.playerId===player));
-      },'both HD video sources ready',20000);
+      },'both video cadence sources ready',20000);
     }catch(err){
-      t.diagnostic('HD startup diagnostics: '+JSON.stringify(hdMessages));
+      t.diagnostic('Video cadence startup diagnostics: '+JSON.stringify(cadenceMessages));
       throw err;
     }
+  }
+  if(hdCadenceProbe){
+    // Both unmodified capture paths remain live in each foreground trial.
+    // Record the other watch too; a background tab is not guaranteed to
+    // present at 60fps. Verify the received H.264 stream, not just the
+    // settings or the HTML video's intrinsic dimensions.
     const watches=await Promise.all([watch(address,'video',1),watch(address,'video',2)]);
     t.after(()=>watches.forEach(w=>w.ws.close()));
     const pages=[a,b];
