@@ -3,7 +3,7 @@
 // override, private repository or credential is used.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { spawn, execFileSync } from 'node:child_process';
+import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 import { cp, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -26,8 +26,13 @@ const pauseProbe = process.env.BROWSER_PORT_CHROME_PAUSE_PROBE === '1';
 const assignmentGrantProbe=process.env.BROWSER_PORT_CHROME_ASSIGN_GRANT_PROBE==='1';
 const audioTrackProbe=process.env.BROWSER_PORT_CHROME_AUDIO_TRACK_PROBE==='1';
 const callbackCadenceProbe=process.env.BROWSER_PORT_CHROME_CALLBACK_CADENCE_PROBE==='1';
-const videoCadenceProbe=process.env.BROWSER_PORT_CHROME_VIDEO_CADENCE_PROBE==='1'||callbackCadenceProbe;
-const cadenceTarget=callbackCadenceProbe?15:30;
+const hdCadenceProfile=process.env.BROWSER_PORT_CHROME_HD_CADENCE_PROBE||'';
+assert.ok(['','720','1080'].includes(hdCadenceProfile),'bounded HD fixture resolution');
+const hdCadenceProbe=hdCadenceProfile!=='';
+assert.ok(!hdCadenceProbe||!callbackCadenceProbe,'HD fixture uses the unmodified product path');
+const videoCadenceProbe=process.env.BROWSER_PORT_CHROME_VIDEO_CADENCE_PROBE==='1'||callbackCadenceProbe||hdCadenceProbe;
+const cadenceTarget=hdCadenceProbe?60:callbackCadenceProbe?15:30;
+const fixtureSize=hdCadenceProbe?(hdCadenceProfile==='720'?[1280,720]:[1920,1080]):[320,180];
 assert.ok([clockProbe,readerProbe,pauseProbe,assignmentGrantProbe,audioTrackProbe,videoCadenceProbe].filter(Boolean).length <= 1,'test arms use independent profiles');
 const audioProbePath = process.env.BROWSER_PORT_CHROME_PROBE_AUDIO_PATH || 'default';
 assert.ok(['default','webaudio','track-buffer32'].includes(audioProbePath));
@@ -500,16 +505,16 @@ async function popupFor(browser, extension, page) {
 async function closePopup(popup) {
   await popup.close();
 }
-async function configure(popup,address,{relay=true,bitrate=1_000_000,targetFps=15}={}) {
+async function configure(popup,address,{relay=true,bitrate=1_000_000,targetFps=15,maxWidth=320,maxHeight=180,keyframeInterval=15}={}) {
   await popup.click('#open-settings');
   await popup.locator('#ws-url').fill(address);
   if((await popup.$eval('#extension-relay',x=>x.checked))!==relay) await popup.click('#extension-relay');
   await popup.locator('#bitrate').fill(String(bitrate));
   await popup.locator('#target-fps').fill(String(targetFps));
-  await popup.locator('#max-width').fill('320');
-  await popup.locator('#max-height').fill('180');
+  await popup.locator('#max-width').fill(String(maxWidth));
+  await popup.locator('#max-height').fill(String(maxHeight));
   await popup.select('#hardware-acceleration','prefer-software');
-  await popup.locator('#keyframe-interval').fill('15');
+  await popup.locator('#keyframe-interval').fill(String(keyframeInterval));
   await popup.click('#save-settings');
   await popup.waitForFunction(()=>document.querySelector('#settings-status').classList.contains('is-success') ||
     document.querySelector('#settings-status').textContent.includes('設定を保存しました'));
@@ -607,6 +612,7 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
   : pauseProbe ? 'real Chrome pause and resume preserve video, fresh clock and independent fixed PCM'
   : audioTrackProbe ? 'real Chrome capture audio track removal and replacement preserves video and other deck'
   : callbackCadenceProbe ? 'real Chrome video callback fallback at 2x and 0.5x with independent video watches'
+  : hdCadenceProbe ? 'real Chrome '+hdCadenceProfile+'p60 dual-source cadence and H.264 decode'
   : videoCadenceProbe ? 'real Chrome 30 fps capture cadence with independent A/B video watches'
   : readerProbe ? 'real Chrome audio reader replacement keeps the other deck live'
   : clockProbe ? 'real Chrome fixed A/B audio continuity and tab focus'
@@ -630,13 +636,13 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
   assert.equal(manifest.host_permissions,undefined);
   assert.equal(manifest.content_scripts,undefined);
   const media={}, fingerprintReference=[];
-  const mediaSeconds=clockProbe&&audioProbeSeconds===35?120:90;
+  const mediaSeconds=hdCadenceProbe?40:clockProbe&&audioProbeSeconds===35?120:90;
   for(const [deck,hz] of [['A',440],['B',880]]){
     const path=join(dir,deck+'.mp4');
     const audio=fingerprintProbe
       ? `anoisesrc=color=white:amplitude=0.25:sample_rate=48000:duration=${mediaSeconds}:seed=${hz},lowpass=f=3500`
       : `sine=f=${hz}:r=48000:d=${mediaSeconds}`;
-    execFileSync('ffmpeg',['-nostdin','-v','error','-f','lavfi','-i',`testsrc2=s=320x180:r=30:d=${mediaSeconds}`,'-f','lavfi','-i',audio,'-c:v','libx264','-preset','ultrafast','-g','15','-threads:v','1','-pix_fmt','yuv420p','-c:a','aac','-movflags','+faststart',path],{stdio:'pipe',timeout:30000});
+    execFileSync('ffmpeg',['-nostdin','-v','error','-f','lavfi','-i',`testsrc2=s=${fixtureSize.join("x")}:r=${hdCadenceProbe?60:30}:d=${mediaSeconds}`,'-f','lavfi','-i',audio,'-c:v','libx264','-preset','ultrafast','-g',hdCadenceProbe?'60':'15','-threads:v',hdCadenceProbe?'2':'1','-pix_fmt','yuv420p','-c:a','aac','-movflags','+faststart',path],{stdio:'pipe',timeout:hdCadenceProbe?60000:30000});
     media[deck]=await readFile(path);
     if(fingerprintProbe){
       // Decode the exact AAC fixture, including its container priming.
@@ -692,7 +698,8 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
   await a.click('#start');
   await a.waitForFunction(()=>{const v=document.querySelector('video');return !v.paused&&v.readyState>=2});
   let popup=await popupFor(browser,extension,a);
-  await configure(popup,address,{targetFps:videoCadenceProbe?cadenceTarget:15});
+  await configure(popup,address,{targetFps:videoCadenceProbe?cadenceTarget:15,
+    ...(hdCadenceProbe?{maxWidth:fixtureSize[0],maxHeight:fixtureSize[1],keyframeInterval:60,bitrate:hdCadenceProfile==='720'?8_000_000:12_000_000}:{})});
   await assign(popup,1);
   await closePopup(popup);
   await until(async()=> (await sourceList(address,'video')).sources.some(x=>x.playerId===1), 'A video source',20000);
@@ -721,6 +728,93 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
     await popup.waitForFunction(()=>document.querySelector('#assignment-result').textContent.includes('許可が完了'),{timeout:10000});
   }else await assign(popup,2);
   await closePopup(popup);
+  if(hdCadenceProbe){
+    // Both unmodified capture paths remain live in each foreground trial.
+    // Record the other watch too; a background tab is not guaranteed to
+    // present at 60fps. Verify the received H.264 stream, not just the
+    // settings or the HTML video's intrinsic dimensions.
+    const watches=await Promise.all([watch(address,'video',1),watch(address,'video',2)]);
+    t.after(()=>watches.forEach(w=>w.ws.close()));
+    const pages=[a,b];
+    const snapshot=page=>page.$eval('video',v=>{
+      const q=v.getVideoPlaybackQuality();
+      return {shown:q.totalVideoFrames-q.droppedVideoFrames,dropped:q.droppedVideoFrames,
+        time:v.currentTime,width:v.videoWidth,height:v.videoHeight,paused:v.paused};
+    });
+    for(const focus of [0,1]){
+      await pages[focus].bringToFront();
+      // Warm up after focus changes, keeping both receive queues bounded.
+      for(let i=0;i<20;i++){await wait(50);watches.forEach(w=>w.drain());}
+      const before=await Promise.all(pages.map(snapshot));
+      before.forEach(q=>{
+        assert.deepEqual([q.width,q.height],fixtureSize);
+        assert.equal(q.paused,false);
+      });
+      const tracks=pages.map(()=>({pts:[],gaps:[],bytes:[],size:0,keyframe:false,keyframes:0}));
+      watches.forEach(w=>w.drain());
+      const start=performance.now();
+      while(performance.now()-start<5000){
+        await wait(20);
+        for(const [i,w] of watches.entries()){
+          const r=tracks[i];
+          for(const raw of w.drain()){
+            if(!(raw instanceof ArrayBuffer))continue;
+            const key=videoEvidence(raw,i+1);
+            const b=Buffer.from(raw);
+            const pts=Number(b.readBigUInt64LE(8));
+            if(r.pts.length)r.gaps.push((pts-r.pts.at(-1))/1000);
+            r.pts.push(pts);
+            if(key){r.keyframe=true;r.keyframes++;}
+            if(r.keyframe){r.size+=b.length-20;assert.ok(r.size<=32*1024*1024,'bounded encoded fixture');
+              r.bytes.push(b.subarray(20));}
+          }
+        }
+      }
+      const elapsed=(performance.now()-start)/1000;
+      const after=await Promise.all(pages.map(snapshot));
+      for(const [i,r] of tracks.entries()){
+        assert.ok(r.pts.length>1,'both video Watches received real packets');
+        assert.ok(r.gaps.every(x=>x>0),'monotonic encoded PTS');
+        const shown=after[i].shown-before[i].shown;
+        const dropped=after[i].dropped-before[i].dropped;
+        const gapOrder=[...r.gaps].sort((x,y)=>x-y);
+        const span=(r.pts.at(-1)-r.pts[0])/1e6;
+        const encodedFps=(r.pts.length-1)/span;
+        assert.ok(Number.isFinite(encodedFps)&&encodedFps<=60.5,'bounded sender cadence');
+        assert.ok(r.keyframe&&r.bytes.length>1,'independently decodable keyframe received');
+        const path=join(dir,'relay-'+focus+'-'+i+'.h264');
+        await writeFile(path,Buffer.concat(r.bytes));
+        const probe=spawnSync('ffprobe',['-v','error','-f','h264','-count_frames','-show_entries',
+          'stream=codec_name,width,height,nb_read_frames','-of','json',path],{timeout:30000,encoding:'utf8'});
+        assert.equal(probe.error,undefined);
+        assert.equal(probe.status,0,probe.stderr);
+        assert.equal(probe.stderr,'','no H.264 decoder errors');
+        const parsed=JSON.parse(probe.stdout);
+        assert.equal(parsed.streams.length,1);
+        const stream=parsed.streams[0];
+        assert.equal(stream.codec_name,'h264');
+        assert.deepEqual([stream.width,stream.height],fixtureSize);
+        assert.equal(Number(stream.nb_read_frames),r.bytes.length,'all captured access units decode');
+        t.diagnostic('Real Chrome HD cadence: '+JSON.stringify({height:fixtureSize[1],foreground:focus+1,
+          player:i+1,configuredFps:60,packets:r.pts.length,elapsedSec:elapsed,sourceShown:shown,sourceDropped:dropped,
+          sourceMediaSec:after[i].time-before[i].time,encodedFps,wallRelayFps:r.pts.length/elapsed,
+          ptsGapP95Ms:gapOrder[Math.floor((gapOrder.length-1)*.95)],maxPtsGapMs:gapOrder.at(-1),
+          keyframes:r.keyframes,decodedFrames:Number(stream.nb_read_frames),receivedBytes:r.size}));
+        // The CPU-only hosted runner's throughput is diagnostic, not a
+        // physical 60fps guarantee. Guard against empty/starved front
+        // streams without demanding a particular runner's performance.
+        if(i===focus){
+          assert.ok(shown>=30,'enough presented source frames for an HD measurement');
+          assert.ok(span>=2,'foreground encoded coverage');
+        }
+      }
+      assert.ok(watches.every(w=>!w.closed()),'original A/B video Watches stayed live');
+      const list=await sourceList(address,'video');
+      for(const [j,w] of watches.entries())assert.equal(list.sources.find(x=>x.playerId===j+1)?.generation,w.source.generation);
+    }
+    assert.equal(netA.created.size,0);assert.equal(netB.created.size,0);
+    return;
+  }
   if(videoCadenceProbe){
     // Measure the actual product extension and actual Agent, not the
     // fixture's requestVideoFrameCallback alone. Only synthetic local
