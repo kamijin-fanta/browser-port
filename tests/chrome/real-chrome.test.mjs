@@ -1285,7 +1285,7 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
     assert.equal((await fixedClock())?.paused,false);
     await command('pause');
     await until(()=>a.$eval('video',v=>v.paused),'actual A paused');
-    const position=await a.$eval('video',v=>v.currentTime);
+    let position=await a.$eval('video',v=>v.currentTime);
     await until(()=>aw.closed(),'old A fixed PCM Watch ended');
     await staleAudioBind();
     // Sample over >2s, longer than the Agent's 750ms clock freshness
@@ -1327,6 +1327,57 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
       assert.ok(Math.abs(meanA-aggregate.actualA)<=3,'reported rate tracks actual repeated still frames');
     }
     assert.ok(Math.abs(await a.$eval('video',v=>v.currentTime)-position)<0.08,'A media remains paused');
+    await assertVideoIdentity();
+    await assertB();
+    // While the exact A grant is paused, simulate an independent user
+    // seek away and back. The visible centisecond alone is unchanged.
+    const prior=await until(async()=>{
+      const x=await fixedClock();
+      return x?.paused&&!x.seeking&&Number.isSafeInteger(x.seekEpoch)?x:null;
+    },'paused cue baseline');
+    const original=prior.currentTime;
+    const away=Math.min(prior.duration-1,original+5);
+    assert.ok(away>original+1);
+    const pageSeek=async target=>{
+      await a.$eval('video',(v,time)=>{v.currentTime=time;},target);
+      await a.waitForFunction(time=>{
+        const v=document.querySelector('video');
+        return v.paused&&!v.seeking&&Math.abs(v.currentTime-time)<0.005;
+      },{},target);
+    };
+    await pageSeek(away);
+    await pageSeek(original);
+    const returned=await until(async()=>{
+      const x=await fixedClock();
+      return x?.paused&&!x.seeking&&x.seekEpoch>prior.seekEpoch&&
+        Math.abs(x.currentTime-original)<0.005?x:null;
+    },'paused cue returned with newer seek epoch');
+    const guardedCue=async(epoch,target,expected)=>{
+      const c=await controls(address);
+      try{
+        c.ws.send(JSON.stringify({type:'video-control-v1',playerId:1,
+          generation:grant.generation,token:grant.token,action:'seek',
+          time:target,expectedSeekEpoch:epoch}));
+        assert.equal(JSON.parse((await c.next()).data).status,expected);
+      }finally{c.ws.close();}
+    };
+    const target=original+0.5;
+    await guardedCue(prior.seekEpoch,target,'unavailable');
+    assert.ok(Math.abs(await a.$eval('video',v=>v.currentTime)-original)<0.005);
+    await guardedCue(returned.seekEpoch,target,'accepted');
+    await a.waitForFunction(time=>{
+      const v=document.querySelector('video');
+      return v.paused&&!v.seeking&&Math.abs(v.currentTime-time)<0.005;
+    },{},target);
+    position=target;
+    const corrected=await until(async()=>{
+      const x=await fixedClock();
+      return x?.paused&&!x.seeking&&x.seekEpoch>returned.seekEpoch&&
+        Math.abs(x.currentTime-target)<0.005?x:null;
+    },'fresh accepted guarded paused cue');
+    t.diagnostic('Paused cue seek history: '+JSON.stringify({original,returned:returned.currentTime,
+      target:corrected.currentTime,priorEpoch:prior.seekEpoch,returnedEpoch:returned.seekEpoch,
+      correctedEpoch:corrected.seekEpoch,staleRejected:true,remainedPaused:true}));
     await assertVideoIdentity();
     await assertB();
     av.drain();
