@@ -705,6 +705,23 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
   t.diagnostic(await browser.version());
   const extension=await browser.installExtension(clockProbe||readerProbe||audioTrackProbe||callbackCadenceProbe ? await stageProbeExtension(dir) : extensionDir);
   assert.ok(extension.id);
+  // Observe Chrome's actual loading boundary, without altering assignment
+  // state or permissions. A loading notification is conservatively treated
+  // as a new document by the product; same-document events without one may
+  // rebind under the existing selection.
+  let pageUpdateWorker;
+  if(pageIdentityProbe){
+    const target=await browser.waitForTarget(t=>t.type()==='service_worker'&&t.url()===`chrome-extension://${extension.id}/background.js`,{timeout:10000});
+    pageUpdateWorker=await target.worker();
+    await pageUpdateWorker.evaluate(()=>{
+      globalThis.__canonicalFixtureUpdates=[];
+      chrome.tabs.onUpdated.addListener((id,change,tab)=>{
+        if((globalThis.__canonicalFixtureTab===id||tab.url?.startsWith('https://www.youtube.com/watch?'))&&globalThis.__canonicalFixtureUpdates.length<100){
+          globalThis.__canonicalFixtureUpdates.push({id,status:change.status??null,url:tab.url??null});
+        }
+      });
+    });
+  }
   const [initial]=await browser.pages();
   const a=initial || await browser.newPage();
   const audioPaths=[[],[]], audioGraph=[[],[]], fingerprintPairs=[[],[]], droppedPcm=[[],[]];
@@ -952,9 +969,34 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
     });
     // Change only history. Do not dispatch a YouTube navigate event,
     // change the video element/resource or issue a playback command.
+    await pageUpdateWorker.evaluate(async()=>{
+      const [tab]=await chrome.tabs.query({active:true,currentWindow:true});
+      if(!tab.url?.startsWith('https://www.youtube.com/watch?')) throw Error('Fixture A is not active');
+      globalThis.__canonicalFixtureTab=tab.id;
+      globalThis.__canonicalFixtureUpdates.length=0;
+    });
     await a.evaluate(id=>history.replaceState(null,'','/watch?v='+id),fixtureVideoIds[1]);
     await until(()=>av.closed()&&aw.closed(),'old canonical A video and PCM watches retired');
     await staleGrantRejected(address,grant);
+    // The only canonical test tab is A. A loading notification can carry
+    // either the old or new tab URL; keep the observed event itself.
+    const loadingFor=async()=> (await pageUpdateWorker.evaluate(()=>globalThis.__canonicalFixtureUpdates)).some(event=>event.status==='loading');
+    let observedLoading=false;
+    // Old scopes must end in either case. If Chrome reports loading, the
+    // selection is retired as a document boundary; require the actual
+    // toolbar gesture again before any new Watch can appear.
+    const updates=await pageUpdateWorker.evaluate(()=>globalThis.__canonicalFixtureUpdates);
+    t.diagnostic('Chrome A page update events: '+JSON.stringify(updates));
+    if(await loadingFor()){
+      observedLoading=true;
+      assert.equal((await sourceList(address,'video')).sources.some(row=>row.playerId===1),false);
+      const toolbar=await popupFor(browser,extension,a);
+      const assignments=await toolbar.evaluate(async()=>(await chrome.runtime.sendMessage({type:'GET_STATUS'})).assignments);
+      assert.equal(assignments[1].tabId,null,'loading must retire the selected capture');
+      await assign(toolbar,1); await closePopup(toolbar);
+      const grants=await controls(address);
+      assert.equal(grants.list.sources.length,0,'reassignment never reissues the old grant'); grants.ws.close();
+    }
     let fresh;
     try {
       fresh=await until(async()=>{
@@ -988,25 +1030,40 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
     ]);
     // A query/fragment change preserving the exact page keeps the video
     // Watch alive; this is not a claim of continuous audio permission.
+    await pageUpdateWorker.evaluate(()=>{globalThis.__canonicalFixtureUpdates.length=0});
     await a.evaluate(id=>history.replaceState(null,'','/watch?v='+id+'&t=2#fixture'),fixtureVideoIds[1]);
     newAV.drain();bv.drain();bw.drain();
     await wait(1000);
     const videoRows=(await sourceList(address,'video')).sources;
-    assert.equal(videoRows.find(row=>row.playerId===1)?.generation,newAV.source.generation);
+    const sameIdLoading=await loadingFor();
+    if(sameIdLoading){
+      await until(()=>newAV.closed(),'same-ID Chrome loading retires A explicitly');
+      assert.equal((await sourceList(address,'video')).sources.some(row=>row.playerId===1),false);
+      const toolbar=await popupFor(browser,extension,a);
+      const assignments=await toolbar.evaluate(async()=>(await chrome.runtime.sendMessage({type:'GET_STATUS'})).assignments);
+      assert.equal(assignments[1].tabId,null);
+      await assign(toolbar,1);await closePopup(toolbar);
+      const replacement=await until(()=>watch(address,'video',1,{allowRebind:true}),'same-ID explicitly reassigned video');t.after(()=>replacement.ws.close());
+      assert.notEqual(replacement.source.generation,newAV.source.generation);
+      assert.equal(replacement.source.youtubePageVideoId,fixtureVideoIds[1]);
+      await until(()=>replacement.drain().some(raw=>videoEvidence(raw,1)),'same-ID explicit reassignment keyframe');
+    } else {
+      assert.equal(videoRows.find(row=>row.playerId===1)?.generation,newAV.source.generation);
+      assert.equal(newAV.closed(),false);
+      await until(()=>newAV.drain().some(raw=>videoEvidence(raw,1)),'same-ID A continuing keyframe');
+    }
     assert.equal(videoRows.find(row=>row.playerId===2)?.generation,bv.source.generation);
-    assert.equal(newAV.closed(),false);
     assert.equal(bv.closed(),false);
     const bAudio=(await sourceList(address,'audio')).sources.find(row=>row.playerId===2);
     assert.equal(bAudio?.generation,bw.source.generation,'independent B audio generation');
     assert.equal(bw.closed(),false);
     await Promise.all([
-      until(()=>newAV.drain().some(raw=>videoEvidence(raw,1)),'same-ID A continuing keyframe'),
       until(()=>bv.drain().some(raw=>videoEvidence(raw,2)),'unchanged B keyframe'),
       until(()=>bw.drain().some(raw=>pcmEvidence(raw,2)),'unchanged B PCM'),
     ]);
     assert.equal(netA.created.size,0);assert.equal(netB.created.size,0);
     assert.deepEqual(canonicalErrors,[]);
-    t.diagnostic('Synthetic canonical origin (no external network): different-ID A old video/audio/grant retired, new identity with same element; same-ID query preserved A video and independent B watches.');
+    t.diagnostic(`Synthetic canonical origin (no external network): old A video/audio/grant retired, new ID and same element; Chrome loading boundary new-ID=${observedLoading} same-ID=${sameIdLoading}; explicit reassignment only after loading. B video/PCM stayed independent.`);
     return;
   }
   if(assignmentGrantProbe){
