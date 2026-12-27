@@ -23,6 +23,8 @@ assert.ok(['','1','stall'].includes(readerArm));
 const readerProbe = readerArm !== '';
 const readerStall = readerArm === 'stall';
 const pauseProbe = process.env.BROWSER_PORT_CHROME_PAUSE_PROBE === '1';
+const pausePairProbe = process.env.BROWSER_PORT_CHROME_PAUSE_PAIR_PROBE === '1';
+assert.ok(!pausePairProbe || pauseProbe, 'paired readiness is measured only after the guarded pause/resume fixture');
 const loopProbe = process.env.BROWSER_PORT_CHROME_LOOP_PROBE === '1';
 const assignmentGrantProbe=process.env.BROWSER_PORT_CHROME_ASSIGN_GRANT_PROBE==='1';
 const pageIdentityProbe=process.env.BROWSER_PORT_CHROME_PAGE_IDENTITY_PROBE==='1';
@@ -1555,6 +1557,53 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
     await assertVideoIdentity();
     await assertB();
     t.diagnostic('Actual A pause/resume passed: same grant/video/media, new scoped PCM at resumed time; B untouched.');
+    if(pausePairProbe){
+      // Legacy fixed Watch expires at 22s. Bind fresh, explicit 31s watches
+      // after the guarded Play, and measure contiguous samples (not merely
+      // wall time or packet counts). Never rebind during this measurement.
+      resumed.ws.close();
+      const taps=[];
+      try {
+        for(const [player,expected] of [[1,resumed.source],[2,bw.source]]){
+          const tap=await watch(address,'audio',player,{pair:true});
+          taps.push(tap);
+          assert.equal(tap.source.generation,expected.generation);
+          assert.equal(tap.source.mediaIdentity,expected.mediaIdentity);
+        }
+        const meters=[pcmContinuity(1),pcmContinuity(2)];
+        const heard=[false,false];
+        const drain=()=>taps.forEach((tap,i)=>tap.drain().forEach(raw=>{
+          meters[i].accept(raw);
+          if(!heard[i]){
+            const pcm=pcmEvidence(raw,i+1);
+            heard[i]=!!pcm&&(i===0?pcm.hz>200&&pcm.hz<650:pcm.hz>650&&pcm.hz<1150);
+          }
+        }));
+        const started=performance.now();
+        while(performance.now()-started<35000){
+          drain();
+          if(taps.every(tap=>tap.closed()))break;
+          await wait(60);
+        }
+        drain();
+        const list=await sourceList(address,'audio');
+        const evidence=taps.map((tap,i)=>({player:i+1,...meters[i].stats(),closed:tap.closed(),
+          sameGeneration:list.sources.find(x=>x.playerId===i+1)?.generation===tap.source.generation,
+          heard:heard[i]}));
+        const ready=evidence.every(row=>row.sameGeneration&&!row.closed&&row.longestSec>=31&&row.gaps===0&&row.heard);
+        t.diagnostic('Guarded Play 35s paired PCM after resume: '+JSON.stringify(evidence));
+        // This is a reproducible readiness diagnostic, not permission to
+        // weaken the consumer's sample-clock guard when Chrome drops PCM.
+        t.diagnostic('Guarded Play 31s pair-ready A/B: '+ready);
+        assert.ok(evidence.every(row=>row.sameGeneration&&row.heard),'independent sources and expected PCM');
+        const video=await sourceList(address,'video');
+        for(const [player,tap] of [[1,av],[2,bv]]){
+          assert.equal(video.sources.find(x=>x.playerId===player)?.generation,tap.source.generation);
+        }
+        assert.equal(await a.$eval('video',v=>v.paused),false);
+        assert.equal(await b.$eval('video',v=>v.paused),false);
+      }finally{taps.forEach(tap=>tap.ws.close());}
+    }
     return;
   }
   if(audioTrackProbe){
