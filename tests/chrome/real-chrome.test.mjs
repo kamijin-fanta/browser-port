@@ -738,6 +738,11 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
   observeAudioPath(a,0);
   const netA=await pageRelaySockets(a,address);
   const canonicalErrors=pageIdentityProbe?await interceptCanonicalFixture(a,media):[];
+  const canonicalTrace=[];
+  if(pageIdentityProbe) a.on('console',message=>{
+    const value=message.text();
+    if(canonicalTrace.length<80&&value.startsWith('[BrowserPort]')) canonicalTrace.push({level:message.type(),message:value.slice(0,500)});
+  });
   await a.goto(pageIdentityProbe?fixtureYoutubeOrigin+'/watch?v='+fixtureVideoIds[0]:web+'/A');
   await a.click('#start');
   await a.waitForFunction(()=>{const v=document.querySelector('video');return !v.paused&&v.readyState>=2});
@@ -950,11 +955,20 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
     await a.evaluate(id=>history.replaceState(null,'','/watch?v='+id),fixtureVideoIds[1]);
     await until(()=>av.closed()&&aw.closed(),'old canonical A video and PCM watches retired');
     await staleGrantRejected(address,grant);
-    const fresh=await until(async()=>{
-      const rows=(await sourceList(address,'video')).sources;
-      return rows.find(row=>row.playerId===1&&row.youtubePageVideoId===fixtureVideoIds[1]
-        &&row.generation!==av.source.generation);
-    },'new canonical A page identity',20000);
+    let fresh;
+    try {
+      fresh=await until(async()=>{
+        const rows=(await sourceList(address,'video')).sources;
+        return rows.find(row=>row.playerId===1&&row.youtubePageVideoId===fixtureVideoIds[1]
+          &&row.generation!==av.source.generation);
+      },'new canonical A page identity',20000);
+    }catch(error){
+      t.diagnostic('Canonical fixture trace: '+JSON.stringify(canonicalTrace));
+      t.diagnostic('Canonical video: '+JSON.stringify(await a.$eval('video',v=>({page:location.href,src:v.currentSrc,paused:v.paused,time:v.currentTime,ready:v.readyState}))));
+      t.diagnostic('Relay video rows: '+JSON.stringify((await sourceList(address,'video')).sources.map(({playerId,generation,youtubePageVideoId})=>({playerId,generation,youtubePageVideoId}))));
+      t.diagnostic('Relay audio players: '+JSON.stringify((await sourceList(address,'audio')).sources.map(({playerId,generation})=>({playerId,generation}))));
+      throw error;
+    }
     const newAV=await watch(address,'video',1);
     t.after(()=>newAV.ws.close());
     assert.equal(newAV.source.generation,fresh.generation);
