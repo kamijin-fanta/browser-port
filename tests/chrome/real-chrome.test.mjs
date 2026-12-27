@@ -1007,7 +1007,47 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
     // retire the old media. This is not an implicit playback-control grant.
     t.diagnostic('Candidate handoff: explicit next-tab assignment');
     const toolbar=await popupFor(browser,extension,next);
-    await assign(toolbar,1);await closePopup(toolbar);
+    const selectedTab=await toolbar.evaluate(async()=>{
+      const [tab]=await chrome.tabs.query({active:true,currentWindow:true});
+      const status=(await chrome.runtime.sendMessage({type:'GET_STATUS'})).assignments;
+      return {tabId:tab.id,tabUrl:tab.url,previousId:status[1].tabId,bId:status[2].tabId};
+    });
+    assert.equal(selectedTab.tabUrl,fixtureYoutubeOrigin+'/watch?v='+fixtureVideoIds[2]);
+    assert.notEqual(selectedTab.tabId,selectedTab.previousId);
+    // Replacement of an already active deck has a real native confirm()
+    // dialog. The old assign helper only waits for is-active, which is
+    // already true for the previous assignment. Explicitly model both the
+    // operator declining and accepting the actual replacement dialog.
+    const confirmReplacement=async(accept)=>{
+      let timer;
+      const dialog=new Promise((resolve,reject)=>{
+        timer=setTimeout(()=>reject(Error('replacement confirmation dialog not shown')),10000);
+        toolbar.once('dialog',async d=>{
+          try{
+            assert.equal(d.type(),'confirm');
+            assert.ok(d.message().includes('プレイヤー 1')&&d.message().includes('切り替えますか'));
+            if(accept) await d.accept(); else await d.dismiss();
+            resolve();
+          }catch(error){await d.dismiss().catch(()=>{});reject(error);}
+        });
+      });
+      try{await Promise.all([dialog,toolbar.click('.bp-deck-card__header')]);}
+      finally{clearTimeout(timer);}
+    };
+    await confirmReplacement(false);
+    t.diagnostic('Candidate handoff: declined replacement confirmation');
+    assert.equal((await sourceList(address,'video')).sources.find(x=>x.playerId===1)?.generation,oldVideo.source.generation);
+    assert.equal(oldVideo.closed(),false);assert.equal(oldAudio.closed(),false);
+    const afterDecline=await controls(address);
+    try{assert.equal(afterDecline.list.sources[0].token,previousGrant.token);}
+    finally{afterDecline.ws.close();}
+    await confirmReplacement(true);
+    t.diagnostic('Candidate handoff: accepted replacement confirmation');
+    await toolbar.waitForFunction(async({tabId,bId})=>{
+      const rows=(await chrome.runtime.sendMessage({type:'GET_STATUS'})).assignments;
+      return rows[1].tabId===tabId&&rows[2].tabId===bId&&!document.querySelector('.bp-deck-card__header').disabled;
+    },{timeout:15000},selectedTab);
+    await closePopup(toolbar);
     await until(()=>oldVideo.closed()&&oldAudio.closed(),'previous candidate A watches retired');
     await staleGrantRejected(address,previousGrant);
     t.diagnostic('Candidate handoff: previous Watch ended and grant retired');
