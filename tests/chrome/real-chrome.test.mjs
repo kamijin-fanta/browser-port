@@ -26,6 +26,8 @@ const pauseProbe = process.env.BROWSER_PORT_CHROME_PAUSE_PROBE === '1';
 const loopProbe = process.env.BROWSER_PORT_CHROME_LOOP_PROBE === '1';
 const assignmentGrantProbe=process.env.BROWSER_PORT_CHROME_ASSIGN_GRANT_PROBE==='1';
 const pageIdentityProbe=process.env.BROWSER_PORT_CHROME_PAGE_IDENTITY_PROBE==='1';
+const crossTabProbe=process.env.BROWSER_PORT_CHROME_CROSS_TAB_PROBE==='1';
+const canonicalProbe=pageIdentityProbe||crossTabProbe;
 const audioTrackProbe=process.env.BROWSER_PORT_CHROME_AUDIO_TRACK_PROBE==='1';
 const callbackCadenceProbe=process.env.BROWSER_PORT_CHROME_CALLBACK_CADENCE_PROBE==='1';
 const hdCadenceProfile=process.env.BROWSER_PORT_CHROME_HD_CADENCE_PROBE||'';
@@ -35,7 +37,7 @@ assert.ok(!hdCadenceProbe||!callbackCadenceProbe,'HD fixture uses the unmodified
 const videoCadenceProbe=process.env.BROWSER_PORT_CHROME_VIDEO_CADENCE_PROBE==='1'||callbackCadenceProbe||hdCadenceProbe;
 const cadenceTarget=hdCadenceProbe?60:callbackCadenceProbe?15:30;
 const fixtureSize=hdCadenceProbe?(hdCadenceProfile==='720'?[1280,720]:[1920,1080]):[320,180];
-assert.ok([clockProbe,readerProbe,pauseProbe,loopProbe,assignmentGrantProbe,audioTrackProbe,videoCadenceProbe,pageIdentityProbe].filter(Boolean).length <= 1,'test arms use independent profiles');
+assert.ok([clockProbe,readerProbe,pauseProbe,loopProbe,assignmentGrantProbe,audioTrackProbe,videoCadenceProbe,pageIdentityProbe,crossTabProbe].filter(Boolean).length <= 1,'test arms use independent profiles');
 const audioProbePath = process.env.BROWSER_PORT_CHROME_PROBE_AUDIO_PATH || 'default';
 assert.ok(['default','webaudio','track-buffer32'].includes(audioProbePath));
 assert.ok(clockProbe || audioProbePath==='default','alternate capture path is fixture-only');
@@ -641,6 +643,7 @@ async function staleGrantRejected(address,grant) {
 }
 
 test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local playback grant'
+  : crossTabProbe ? 'real Chrome explicit candidate handoff to a separate canonical tab'
   : pageIdentityProbe ? 'real Chrome synthetic canonical watch page identity rollover without SPA events'
   : loopProbe ? 'real Chrome natural EOF wrap retires only the looping deck PCM'
   : pauseProbe ? 'real Chrome pause and resume preserve video, fresh clock and independent fixed PCM'
@@ -671,7 +674,7 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
   assert.equal(manifest.content_scripts,undefined);
   const media={}, fingerprintReference=[];
   const mediaSeconds=hdCadenceProbe?40:clockProbe&&audioProbeSeconds===35?120:90;
-  for(const [deck,hz] of [['A',440],['B',880],...(pageIdentityProbe?[['C',660]]:[])]){
+  for(const [deck,hz] of [['A',440],['B',880],...(crossTabProbe?[['C',660]]:[])]){
     const path=join(dir,deck+'.mp4');
     const audio=fingerprintProbe
       ? `anoisesrc=color=white:amplitude=0.25:sample_rate=48000:duration=${mediaSeconds}:seed=${hz},lowpass=f=3500`
@@ -697,7 +700,7 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
   // Headful inside Xvfb in CI: the toolbar action is an actual popup.
   // Chrome's sandbox stays enabled by default; only ephemeral CI opts out.
   const args=['--no-first-run','--disable-background-networking','--disable-sync','--no-proxy-server','--disable-background-timer-throttling','--disable-renderer-backgrounding','--disable-backgrounding-occluded-windows'];
-  if(pageIdentityProbe) args.push('--host-resolver-rules=MAP www.youtube.com ~NOTFOUND');
+  if(canonicalProbe) args.push('--host-resolver-rules=MAP www.youtube.com ~NOTFOUND');
   if(process.env.BROWSER_PORT_CHROME_NO_SANDBOX==='1') args.push('--no-sandbox','--disable-setuid-sandbox');
   browser=await puppeteer.launch({
     executablePath:process.env.BROWSER_PORT_CHROME_BINARY || undefined,
@@ -756,13 +759,13 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
   observeCadence(a,1);
   observeAudioPath(a,0);
   const netA=await pageRelaySockets(a,address);
-  const canonicalErrors=pageIdentityProbe?await interceptCanonicalFixture(a,media):[];
+  const canonicalErrors=canonicalProbe?await interceptCanonicalFixture(a,media):[];
   const canonicalTrace=[];
   if(pageIdentityProbe) a.on('console',message=>{
     const value=message.text();
     if(canonicalTrace.length<80&&value.startsWith('[BrowserPort]')) canonicalTrace.push({level:message.type(),message:value.slice(0,500)});
   });
-  await a.goto(pageIdentityProbe?fixtureYoutubeOrigin+'/watch?v='+fixtureVideoIds[0]:web+'/A');
+  await a.goto(canonicalProbe?fixtureYoutubeOrigin+'/watch?v='+fixtureVideoIds[0]:web+'/A');
   await a.click('#start');
   await a.waitForFunction(()=>{const v=document.querySelector('video');return !v.paused&&v.readyState>=2});
   let popup=await popupFor(browser,extension,a);
@@ -953,6 +956,91 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
     assert.equal(netA.created.size,0);assert.equal(netB.created.size,0);
     return;
   }
+  if(crossTabProbe){
+    // A separate candidate tab is the browser-side handoff boundary. Opening
+    // the URL is not consent to capture it or a grant to control playback.
+    // Keep the prior candidate open and playing during the handoff.
+    t.diagnostic('Candidate handoff: explicit original A playback grant');
+    const previousControl=await grantPlayer(browser,extension,a,address,1);
+    const previousGrant=previousControl.list.sources[0];previousControl.ws.close();
+    await a.bringToFront();
+    const [oldVideo,bv,oldAudio,bw]=await dualEvidence(t,address,null,'original candidate A and independent B');
+    t.diagnostic('Candidate handoff: original A/B Watches bound');
+    assert.equal(oldVideo.source.generation,previousGrant.generation);
+    assert.equal(oldVideo.source.youtubePageVideoId,fixtureVideoIds[0]);
+    assert.equal(oldAudio.source.mediaIdentity,oldVideo.source.mediaIdentity);
+    const bTime=await b.$eval('video',v=>v.currentTime);
+    const verifyB=async(label)=>{
+      for(const [kind,w] of [['video',bv],['audio',bw]]){
+        const row=(await sourceList(address,kind)).sources.find(x=>x.playerId===2);
+        assert.equal(row?.generation,w.source.generation,label+' B '+kind+' generation');
+        assert.equal(row?.mediaIdentity,w.source.mediaIdentity,label+' B '+kind+' media');
+        assert.equal(w.closed(),false,label+' B original watch');
+      }
+      bv.drain();bw.drain();
+      await Promise.all([
+        until(()=>bv.drain().some(raw=>videoEvidence(raw,2)),label+' fresh B keyframe'),
+        until(()=>bw.drain().map(raw=>pcmEvidence(raw,2)).find(e=>e&&Math.abs(e.hz-880)<100),label+' fresh B PCM'),
+      ]);
+    };
+    t.diagnostic('Candidate handoff: opening isolated candidate tab');
+    const next=await browser.newPage();
+    const nextNet=await pageRelaySockets(next,address);
+    const nextErrors=await interceptCanonicalFixture(next,{...media,A:media.C});
+    await next.goto(fixtureYoutubeOrigin+'/watch?v='+fixtureVideoIds[2]);
+    await next.click('#start');
+    await next.waitForFunction(()=>{const v=document.querySelector('video');return !v.paused&&v.readyState>=2;});
+    t.diagnostic('Candidate handoff: next tab playing without assignment');
+    await verifyB('candidate opened but unassigned');
+    const aBefore=(await sourceList(address,'video')).sources.find(x=>x.playerId===1);
+    assert.equal(aBefore?.generation,oldVideo.source.generation);
+    assert.equal(aBefore?.youtubePageVideoId,fixtureVideoIds[0]);
+    assert.equal((await sourceList(address,'audio')).sources.find(x=>x.playerId===1)?.generation,oldAudio.source.generation);
+    assert.equal(oldVideo.closed(),false);assert.equal(oldAudio.closed(),false);
+    const beforeAssign=await controls(address);
+    try{
+      assert.equal(beforeAssign.list.sources.length,1);
+      assert.equal(beforeAssign.list.sources[0].token,previousGrant.token);
+      assert.equal(beforeAssign.list.sources[0].generation,previousGrant.generation);
+    }finally{beforeAssign.ws.close();}
+    // Only the actual Chrome toolbar gesture and explicit A assignment can
+    // retire the old media. This is not an implicit playback-control grant.
+    t.diagnostic('Candidate handoff: explicit next-tab assignment');
+    const toolbar=await popupFor(browser,extension,next);
+    await assign(toolbar,1);await closePopup(toolbar);
+    await until(()=>oldVideo.closed()&&oldAudio.closed(),'previous candidate A watches retired');
+    await staleGrantRejected(address,previousGrant);
+    t.diagnostic('Candidate handoff: previous Watch ended and grant retired');
+    const nextV=await until(()=>watch(address,'video',1,{allowRebind:true}),'new candidate A video');
+    const nextA=await until(()=>watch(address,'audio',1,{allowRebind:true}),'new candidate A PCM');
+    t.after(()=>[nextV,nextA].forEach(w=>w.ws.close()));
+    assert.equal(nextV.source.youtubePageVideoId,fixtureVideoIds[2]);
+    assert.equal(nextA.source.mediaIdentity,nextV.source.mediaIdentity);
+    assert.notEqual(nextV.source.mediaIdentity,oldVideo.source.mediaIdentity);
+    assert.notEqual(nextV.source.generation,oldVideo.source.generation);
+    assert.notEqual(nextA.source.generation,oldAudio.source.generation);
+    const [,nextTone]=await Promise.all([
+      until(()=>nextV.drain().some(raw=>videoEvidence(raw,1)),'new candidate keyframe'),
+      until(()=>nextA.drain().map(raw=>pcmEvidence(raw,1)).find(Boolean),'new candidate PCM'),
+    ]);
+    assert.ok(Math.abs(nextTone.hz-660)<80,'fresh A audio is the newly selected 660 Hz fixture');
+    assert.equal(await a.$eval('video',v=>v.paused),false,'prior candidate not paused by reassignment');
+    assert.equal(await next.$eval('video',v=>v.paused),false,'stale control cannot pause new candidate');
+    t.diagnostic('Candidate handoff: new video and PCM received, explicitly review playback control');
+    const freshControl=await grantPlayer(browser,extension,next,address,1);
+    try{
+      assert.notEqual(freshControl.list.sources[0].token,previousGrant.token);
+      assert.equal(freshControl.list.sources[0].generation,nextV.source.generation);
+    }finally{freshControl.ws.close();}
+    await verifyB('new candidate explicitly assigned and granted');
+    assert.ok((await b.$eval('video',v=>v.currentTime))>bTime,'B playhead advanced across handoff');
+    assert.equal(nextNet.created.size,0);
+    assert.deepEqual(nextErrors,[]);
+    assert.deepEqual(canonicalErrors,[]);
+    assert.equal(netA.created.size,0);assert.equal(netB.created.size,0);
+    t.diagnostic(`Separate canonical candidate tab: no automatic capture/control, old A scope retired only on explicit assignment, new A tone ${Math.round(nextTone.hz)} Hz, fresh grant only after permission, original B video/PCM continued.`);
+    return;
+  }
   if(pageIdentityProbe){
     // YouTube grants and scoped PCM deliberately require an actual player
     // ancestor; reproduce that DOM boundary without weakening product guards.
@@ -1067,81 +1155,6 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
     assert.deepEqual(canonicalErrors,[]);
     t.diagnostic(`Synthetic canonical origin (no external network): old A video/audio/grant retired, new ID and same element; Chrome loading boundary new-ID=${observedLoading} same-ID=${sameIdLoading}; explicit reassignment only after loading. B video/PCM stayed independent.`);
 
-    // A separate candidate tab is the browser-side handoff boundary. Opening
-    // the URL is not consent to capture it or a grant to control playback.
-    // Keep the prior candidate open and playing during the handoff.
-    const previousControl=await grantPlayer(browser,extension,a,address,1);
-    const previousGrant=previousControl.list.sources[0];previousControl.ws.close();
-    await a.bringToFront();
-    const oldVideo=await watch(address,'video',1);
-    const oldAudio=await until(()=>watch(address,'audio',1,{allowRebind:true}),'prior candidate A PCM');
-    t.after(()=>[oldVideo,oldAudio].forEach(w=>w.ws.close()));
-    assert.equal(oldVideo.source.generation,previousGrant.generation);
-    assert.equal(oldVideo.source.youtubePageVideoId,fixtureVideoIds[1]);
-    assert.equal(oldAudio.source.mediaIdentity,oldVideo.source.mediaIdentity);
-    const bTime=await b.$eval('video',v=>v.currentTime);
-    const verifyB=async(label)=>{
-      for(const [kind,w] of [['video',bv],['audio',bw]]){
-        const row=(await sourceList(address,kind)).sources.find(x=>x.playerId===2);
-        assert.equal(row?.generation,w.source.generation,label+' B '+kind+' generation');
-        assert.equal(row?.mediaIdentity,w.source.mediaIdentity,label+' B '+kind+' media');
-        assert.equal(w.closed(),false,label+' B original watch');
-      }
-      bv.drain();bw.drain();
-      await Promise.all([
-        until(()=>bv.drain().some(raw=>videoEvidence(raw,2)),label+' fresh B keyframe'),
-        until(()=>bw.drain().map(raw=>pcmEvidence(raw,2)).find(e=>e&&Math.abs(e.hz-880)<100),label+' fresh B PCM'),
-      ]);
-    };
-    const next=await browser.newPage();
-    const nextNet=await pageRelaySockets(next,address);
-    const nextErrors=await interceptCanonicalFixture(next,{...media,A:media.C});
-    await next.goto(fixtureYoutubeOrigin+'/watch?v='+fixtureVideoIds[2]);
-    await next.click('#start');
-    await next.waitForFunction(()=>{const v=document.querySelector('video');return !v.paused&&v.readyState>=2;});
-    await verifyB('candidate opened but unassigned');
-    const aBefore=(await sourceList(address,'video')).sources.find(x=>x.playerId===1);
-    assert.equal(aBefore?.generation,oldVideo.source.generation);
-    assert.equal(aBefore?.youtubePageVideoId,fixtureVideoIds[1]);
-    assert.equal((await sourceList(address,'audio')).sources.find(x=>x.playerId===1)?.generation,oldAudio.source.generation);
-    assert.equal(oldVideo.closed(),false);assert.equal(oldAudio.closed(),false);
-    const beforeAssign=await controls(address);
-    try{
-      assert.equal(beforeAssign.list.sources.length,1);
-      assert.equal(beforeAssign.list.sources[0].token,previousGrant.token);
-      assert.equal(beforeAssign.list.sources[0].generation,previousGrant.generation);
-    }finally{beforeAssign.ws.close();}
-    // Only the actual Chrome toolbar gesture and explicit A assignment can
-    // retire the old media. This is not an implicit playback-control grant.
-    const toolbar=await popupFor(browser,extension,next);
-    await assign(toolbar,1);await closePopup(toolbar);
-    await until(()=>oldVideo.closed()&&oldAudio.closed(),'previous candidate A watches retired');
-    await staleGrantRejected(address,previousGrant);
-    const nextV=await until(()=>watch(address,'video',1,{allowRebind:true}),'new candidate A video');
-    const nextA=await until(()=>watch(address,'audio',1,{allowRebind:true}),'new candidate A PCM');
-    t.after(()=>[nextV,nextA].forEach(w=>w.ws.close()));
-    assert.equal(nextV.source.youtubePageVideoId,fixtureVideoIds[2]);
-    assert.equal(nextA.source.mediaIdentity,nextV.source.mediaIdentity);
-    assert.notEqual(nextV.source.mediaIdentity,oldVideo.source.mediaIdentity);
-    assert.notEqual(nextV.source.generation,oldVideo.source.generation);
-    assert.notEqual(nextA.source.generation,oldAudio.source.generation);
-    const [,nextTone]=await Promise.all([
-      until(()=>nextV.drain().some(raw=>videoEvidence(raw,1)),'new candidate keyframe'),
-      until(()=>nextA.drain().map(raw=>pcmEvidence(raw,1)).find(Boolean),'new candidate PCM'),
-    ]);
-    assert.ok(Math.abs(nextTone.hz-660)<80,'fresh A audio is the newly selected 660 Hz fixture');
-    assert.equal(await a.$eval('video',v=>v.paused),false,'prior candidate not paused by reassignment');
-    assert.equal(await next.$eval('video',v=>v.paused),false,'stale control cannot pause new candidate');
-    const freshControl=await grantPlayer(browser,extension,next,address,1);
-    try{
-      assert.notEqual(freshControl.list.sources[0].token,previousGrant.token);
-      assert.equal(freshControl.list.sources[0].generation,nextV.source.generation);
-    }finally{freshControl.ws.close();}
-    await verifyB('new candidate explicitly assigned and granted');
-    assert.ok((await b.$eval('video',v=>v.currentTime))>bTime,'B playhead advanced across handoff');
-    assert.equal(nextNet.created.size,0);
-    assert.deepEqual(nextErrors,[]);
-    t.diagnostic(`Separate canonical candidate tab: no automatic capture/control, old A scope retired only on explicit assignment, new A tone ${Math.round(nextTone.hz)} Hz, fresh grant only after permission, original B video/PCM continued.`);
     return;
   }
   if(assignmentGrantProbe){
