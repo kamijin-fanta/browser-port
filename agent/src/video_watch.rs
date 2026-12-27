@@ -58,6 +58,7 @@ struct Source {
     generation: u64,
     title: String,
     media_identity: Option<String>,
+    youtube_page_video_id: Option<String>,
     controls: Option<Controls>,
     stopped: Arc<AtomicBool>,
     frames: broadcast::Sender<Bytes>,
@@ -218,7 +219,7 @@ impl Registry {
 
     #[cfg(test)]
     pub(crate) fn start(&mut self, player: u32, owner: ConnId, title: &str) {
-        self.start_with_media(player, owner, title, None);
+        self.start_with_media(player, owner, title, None, None);
     }
 
     pub(crate) fn start_with_media(
@@ -227,6 +228,7 @@ impl Registry {
         owner: ConnId,
         title: &str,
         key: Option<&str>,
+        youtube_page_video_id: Option<&str>,
     ) {
         let Some(idx) = index(player) else { return };
         let Some(generation) = self.generation.checked_add(1) else {
@@ -239,6 +241,14 @@ impl Registry {
             generation,
             title: title.chars().take(96).filter(|c| !c.is_control()).collect(),
             media_identity: crate::watch_media_identity(owner, key),
+            youtube_page_video_id: youtube_page_video_id
+                .filter(|id| {
+                    id.len() == 11
+                        && id
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                })
+                .map(str::to_owned),
             controls: None,
             stopped: Arc::new(AtomicBool::new(false)),
             frames,
@@ -287,6 +297,9 @@ impl Registry {
                 });
                 if let Some(identity) = &source.media_identity {
                     row["mediaIdentity"] = json!(identity);
+                }
+                if let Some(id) = &source.youtube_page_video_id {
+                    row["youtubePageVideoId"] = json!(id);
                 }
                 Some(row)
             })
@@ -592,6 +605,41 @@ pub(crate) async fn serve_control(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn youtube_page_hint_is_bounded_generation_scoped_and_not_a_control_grant() {
+        let mut r = Registry::default();
+        let a = "Abc123DEF_-";
+        let b = "XYZ012abc_-";
+        r.start_with_media(1, 10, "A", None, Some(a));
+        r.start_with_media(2, 20, "B", None, Some(b));
+        let old_a = r.list()[0]["generation"].clone();
+        let old_b = r.list()[1]["generation"].clone();
+        assert_eq!(r.list()[0]["youtubePageVideoId"], a);
+        assert_eq!(r.list()[1]["youtubePageVideoId"], b);
+        assert!(r.list_controls().is_empty());
+        for invalid in [
+            "",
+            "short",
+            "Abc123DEF_!",
+            "Abc123DEF_日本",
+            "https://youtu.be/Abc123DEF_-",
+        ] {
+            r.start_with_media(1, 11, "new A", None, Some(invalid));
+            assert!(r.list()[0].get("youtubePageVideoId").is_none());
+            assert_ne!(r.list()[0]["generation"], old_a);
+            assert_eq!(r.list()[1]["generation"], old_b);
+            assert_eq!(r.list()[1]["youtubePageVideoId"], b);
+        }
+        r.start_with_media(1, 11, "new A", None, Some(a));
+        r.stop(1, 10);
+        assert_eq!(r.list()[0]["youtubePageVideoId"], a);
+        r.stop(1, 11);
+        assert_eq!(r.list().len(), 1);
+        assert_eq!(r.list()[0]["youtubePageVideoId"], b);
+        r.disconnect(20);
+        assert!(r.list().is_empty());
+    }
 
     #[tokio::test]
     async fn tracks_are_independent_and_replacement_is_terminal() {
@@ -998,7 +1046,7 @@ mod tests {
         for player in [1, 2] {
             send(
                 &mut publisher,
-                json!({"type":"video-source-v1","playerId":player,"state":"start","title":"Test"}),
+                json!({"type":"video-source-v1","playerId":player,"state":"start","title":"Test","youtubePageVideoId":if player == 1 {"Abc123DEF_-"} else {"XYZ012abc_-"}}),
             )
             .await;
         }
@@ -1139,6 +1187,8 @@ mod tests {
         let offered: Value =
             serde_json::from_str(&read(&mut receiver).await.into_text().unwrap()).unwrap();
         assert_eq!(offered["sources"].as_array().unwrap().len(), 2);
+        assert_eq!(offered["sources"][0]["youtubePageVideoId"], "Abc123DEF_-");
+        assert_eq!(offered["sources"][1]["youtubePageVideoId"], "XYZ012abc_-");
         assert_eq!(offered["instance"], list["instance"]);
         assert_ne!(
             Registry::default().instance,
@@ -1170,7 +1220,10 @@ mod tests {
         assert!(read(&mut receiver).await.is_close());
 
         let (mut stale, _) = connect_async(&watch).await.unwrap();
-        let _ = read(&mut stale).await;
+        let replaced: Value =
+            serde_json::from_str(&read(&mut stale).await.into_text().unwrap()).unwrap();
+        assert!(replaced["sources"][0].get("youtubePageVideoId").is_none());
+        assert_eq!(replaced["sources"][1]["youtubePageVideoId"], "XYZ012abc_-");
         send(
             &mut stale,
             json!({"type":"video-bind-v1","playerId":1,"generation":generation}),

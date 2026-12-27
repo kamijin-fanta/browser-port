@@ -70,6 +70,17 @@ Protocol: open `ws://127.0.0.1:1844/video-control-v1` without an Origin header. 
 
 This is a loopback-only interface for trusted local apps, not an authentication boundary against other software on the computer. It does not change the older BrowserPort control protocol or the read-only video watch. Do not log the per-capture token.
 
+### Capture-scoped video page hint (v1)
+
+The local `/video-watch-v1` source list can optionally include a
+`youtubePageVideoId` (11 ASCII characters) for an explicitly captured
+canonical HTTPS YouTube watch page on the same machine. It is a page
+context hint scoped to that capture generation, not proof of the content
+currently decoded or heard. Never infer matching audio, playback
+authorization, or Program routing from it. A replacement capture cannot
+inherit the previous hint; older clients may ignore the field. No URL,
+other query parameters, fragment or browsing history is sent by this field.
+
 ### Capture-scoped audio watch (v1)
 
 Native clients can use `ws://127.0.0.1:1844/audio-watch-v1` with no Origin

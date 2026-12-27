@@ -934,14 +934,29 @@ if (!window.__BrowserPort_listener) {
     }
   }
 
+  // Only a bounded watch-page hint from the already captured page.
+  // This does not identify the decoded content or establish audio alignment.
+  function currentYoutubePageVideoId() {
+    if (scopedAudioCapturePage !== location.href) return null;
+    try {
+      const url = new URL(location.href);
+      if (!['https://www.youtube.com', 'https://youtube.com', 'https://m.youtube.com'].includes(url.origin)
+        || url.username || url.password || url.pathname !== '/watch') return null;
+      const ids = url.searchParams.getAll('v');
+      return ids.length === 1 && ids[0].length === 11 && /^[A-Za-z0-9_-]{11}$/.test(ids[0]) ? ids[0] : null;
+    } catch { return null; }
+  }
+
   function announceVideoSource() {
     if (!currentPlayerId || !captureActive || !videoWatchSupported || !controlMediaId
       || !capturedVideoIsCurrent(videoElement)
       || !webSocket || webSocket.readyState !== WebSocket.OPEN
       || !encoder || encoder.state !== 'configured' || announcedVideoEncoder === encoder) return;
+    const youtubePageVideoId = currentYoutubePageVideoId();
     webSocket.send(JSON.stringify({
       type: 'video-source-v1', playerId: currentPlayerId, state: 'start',
       ...(watchMediaKey ? { mediaKey: watchMediaKey } : {}),
+      ...(youtubePageVideoId ? { youtubePageVideoId } : {}),
       title: typeof document.title === 'string' ? document.title.slice(0, 96) : '',
     }));
     announcedVideoEncoder = encoder;

@@ -184,7 +184,7 @@ test('track timestamp pacing is not reset by callback-only seek state', () => {
   assert.deepEqual(a.accepted, [[10_000_000, true], [10_040_000, false]]);
 });
 
-function encoderFixture() {
+function encoderFixture(page = 'https://www.youtube.com/watch?v=fixture') {
   const checks = [];
   const configured = [];
   let selectedVideo;
@@ -194,7 +194,7 @@ function encoderFixture() {
   const timers = new Map();
   const ctx = {
     console,
-    URL, location: { href: 'https://www.youtube.com/watch?v=fixture' },
+    URL, location: { href: page },
     document: { body: {}, addEventListener: (type, fn) => events.set(type, fn), querySelector: () => selectedVideo },
     MutationObserver: class { observe() {} },
     chrome: { runtime: { onMessage: { addListener() {} }, sendMessage: () => Promise.resolve() } },
@@ -224,6 +224,7 @@ function encoderFixture() {
       videoElement = { videoWidth: width, currentSrc: 'fixture-' + player, requestVideoFrameCallback: () => 1 };
       selectVideo(videoElement);
       lastVideoSrc = videoElement.currentSrc;
+      scopedAudioCapturePage = location.href;
       currentCaptureId = 'capture-' + player;
       controlMediaId = 'media-' + player;
       currentPlayerId = player;
@@ -237,7 +238,7 @@ function encoderFixture() {
   };
 }`;
   runInNewContext(source.slice(0, -entry.length) + inject, ctx);
-  return { ...ctx.videoEncoding, checks, configured, encoders, sent, events, timers };
+  return { ...ctx.videoEncoding, checks, configured, encoders, sent, events, timers, navigate: href => { ctx.location.href = href; } };
 }
 
 test('slow support detection cannot configure the replacement encoder', async () => {
@@ -450,4 +451,59 @@ test('reported sender metrics are unmeasured at start, exact over a second and z
   a.resetMetrics();
   assert.equal(a.stats().fps,null,'replaced encoder does not inherit measurements');
   assert.equal(a.stats().bitrate,null);
+});
+
+
+test('only the captured canonical YouTube watch page contributes an exact ID, never the URL', async () => {
+  const id = 'Abc123DEF_-';
+  const other = 'XYZ012abc_-';
+  const valid = [
+    'https://www.youtube.com/watch?v=' + id + '&list=private-query#private-fragment',
+    'https://youtube.com/watch?v=' + id,
+    'https://m.youtube.com/watch?v=' + id,
+  ];
+  const invalid = [
+    'https://www.youtube.com/watch?v=' + id + '&v=' + other,
+    'https://www.youtube.com/watch?v=short',
+    'https://www.youtube.com/watch?v=Abc123DEF_!',
+    'https://www.youtube.com/watch?v=' + id + '%0A',
+    'https://www.youtube.com/watch?V=' + id,
+    'https://www.youtube.com/shorts/' + id,
+    'https://www.youtube.com.evil.invalid/watch?v=' + id,
+    'http://www.youtube.com/watch?v=' + id,
+    'https://www.youtube.com:8443/watch?v=' + id,
+    'https://www.youtube.com@evil.invalid/watch?v=' + id,
+    'https://user:secret@www.youtube.com/watch?v=' + id,
+    'https://example.invalid/?v=' + id,
+  ];
+  const start = async (f, player = 1) => {
+    const capture = f.begin(player, 320);
+    f.checks.at(-1)();
+    await capture;
+    f.optIn();
+    return f.sent.filter(s => typeof s === 'string')
+      .map(JSON.parse).filter(m => m.type === 'video-source-v1' && m.state === 'start').at(-1);
+  };
+  for (const page of valid) {
+    const msg = await start(encoderFixture(page));
+    assert.equal(msg.youtubePageVideoId, id);
+    assert.ok(!JSON.stringify(msg).includes('private-query'));
+    assert.ok(!JSON.stringify(msg).includes('private-fragment'));
+    assert.ok(!JSON.stringify(msg).includes('https://'));
+  }
+  for (const page of invalid) {
+    const msg = await start(encoderFixture(page));
+    assert.ok(!Object.hasOwn(msg, 'youtubePageVideoId'), page);
+  }
+  const delayed = encoderFixture(valid[0]);
+  const pending = delayed.begin(1, 320);
+  delayed.navigate('https://www.youtube.com/watch?v=' + other);
+  delayed.checks[0]();
+  await pending;
+  delayed.optIn();
+  const msg = delayed.sent.filter(s => typeof s === 'string')
+    .map(JSON.parse).find(m => m.type === 'video-source-v1' && m.state === 'start');
+  assert.ok(msg && !Object.hasOwn(msg, 'youtubePageVideoId'));
+  delayed.retire();
+  assert.equal((await start(delayed)).youtubePageVideoId, other);
 });

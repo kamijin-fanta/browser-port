@@ -1382,6 +1382,9 @@ async fn handle_text_message(
                         conn_id,
                         value["title"].as_str().unwrap_or(""),
                         local.then(|| value["mediaKey"].as_str()).flatten(),
+                        local
+                            .then(|| value["youtubePageVideoId"].as_str())
+                            .flatten(),
                     ),
                     Some("stop") => registry.stop(player, conn_id),
                     _ => {}
@@ -2194,7 +2197,7 @@ mod watch_identity_tests {
         let mut a = state.audio_sources.write().await;
         assert_eq!(a.instance(), v.instance());
         assert_ne!(v.instance(), video_watch::Registry::default().instance());
-        v.start_with_media(1, 10, "same title", Some(MEDIA));
+        v.start_with_media(1, 10, "same title", Some(MEDIA), None);
         a.start_with_media(1, 10, "same title", Some(MEDIA));
         let identity = |rows: Vec<Value>| rows[0]["mediaIdentity"].as_str().map(str::to_owned);
         assert!(identity(a.list()).is_some());
@@ -2206,7 +2209,7 @@ mod watch_identity_tests {
         a.start_with_media(1, 10, "same title", Some(MEDIA));
         assert_ne!(a.list()[0]["generation"], v.list()[0]["generation"]);
         assert_eq!(identity(a.list()), first);
-        v.start_with_media(1, 10, "same title", Some(NEW_MEDIA));
+        v.start_with_media(1, 10, "same title", Some(NEW_MEDIA), None);
         assert_ne!(identity(a.list()), identity(v.list()));
         a.start_with_media(1, 11, "same title", Some(NEW_MEDIA));
         assert_ne!(
@@ -2218,7 +2221,7 @@ mod watch_identity_tests {
         assert_eq!(identity(a.list()), identity(v.list()));
         a.start_with_media(1, 10, "same title", Some("not a media UUID"));
         assert!(identity(a.list()).is_none());
-        v.start_with_media(1, 10, "same title", None);
+        v.start_with_media(1, 10, "same title", None, None);
         assert!(
             identity(v.list()).is_none(),
             "old extensions stay supported without identity"
