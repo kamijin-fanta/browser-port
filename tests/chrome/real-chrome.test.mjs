@@ -23,6 +23,7 @@ assert.ok(['','1','stall'].includes(readerArm));
 const readerProbe = readerArm !== '';
 const readerStall = readerArm === 'stall';
 const pauseProbe = process.env.BROWSER_PORT_CHROME_PAUSE_PROBE === '1';
+const loopProbe = process.env.BROWSER_PORT_CHROME_LOOP_PROBE === '1';
 const assignmentGrantProbe=process.env.BROWSER_PORT_CHROME_ASSIGN_GRANT_PROBE==='1';
 const pageIdentityProbe=process.env.BROWSER_PORT_CHROME_PAGE_IDENTITY_PROBE==='1';
 const audioTrackProbe=process.env.BROWSER_PORT_CHROME_AUDIO_TRACK_PROBE==='1';
@@ -34,7 +35,7 @@ assert.ok(!hdCadenceProbe||!callbackCadenceProbe,'HD fixture uses the unmodified
 const videoCadenceProbe=process.env.BROWSER_PORT_CHROME_VIDEO_CADENCE_PROBE==='1'||callbackCadenceProbe||hdCadenceProbe;
 const cadenceTarget=hdCadenceProbe?60:callbackCadenceProbe?15:30;
 const fixtureSize=hdCadenceProbe?(hdCadenceProfile==='720'?[1280,720]:[1920,1080]):[320,180];
-assert.ok([clockProbe,readerProbe,pauseProbe,assignmentGrantProbe,audioTrackProbe,videoCadenceProbe,pageIdentityProbe].filter(Boolean).length <= 1,'test arms use independent profiles');
+assert.ok([clockProbe,readerProbe,pauseProbe,loopProbe,assignmentGrantProbe,audioTrackProbe,videoCadenceProbe,pageIdentityProbe].filter(Boolean).length <= 1,'test arms use independent profiles');
 const audioProbePath = process.env.BROWSER_PORT_CHROME_PROBE_AUDIO_PATH || 'default';
 assert.ok(['default','webaudio','track-buffer32'].includes(audioProbePath));
 assert.ok(clockProbe || audioProbePath==='default','alternate capture path is fixture-only');
@@ -641,6 +642,7 @@ async function staleGrantRejected(address,grant) {
 
 test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local playback grant'
   : pageIdentityProbe ? 'real Chrome synthetic canonical watch page identity rollover without SPA events'
+  : loopProbe ? 'real Chrome natural EOF wrap retires only the looping deck PCM'
   : pauseProbe ? 'real Chrome pause and resume preserve video, fresh clock and independent fixed PCM'
   : audioTrackProbe ? 'real Chrome capture audio track removal and replacement preserves video and other deck'
   : callbackCadenceProbe ? 'real Chrome video callback fallback at 2x and 0.5x with independent video watches'
@@ -1097,6 +1099,97 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
     assert.equal(av.closed(),false);assert.equal(bv.closed(),false);
     assert.equal(netA.created.size,0);assert.equal(netB.created.size,0);
     t.diagnostic('Combined B assignment granted only ordinary controls; A ungranted, both played before explicit B pause/resume.');
+    return;
+  }
+  if(loopProbe){
+    // Give B explicit loop permission before binding the old audio scope.
+    // Only the synthetic page seeks; the extension must not seek or play
+    // at the wrap. Both fixture videos remain independently assigned.
+    await b.bringToFront();
+    await b.$eval('video',v=>{v.loop=false;v.currentTime=v.duration-16;});
+    await b.waitForFunction(()=>{
+      const v=document.querySelector('video');
+      return !v.seeking&&!v.paused&&v.currentTime>v.duration-17;
+    });
+    popup=await popupFor(browser,extension,b);
+    await popup.waitForSelector('#allow-native-loop',{visible:true});
+    await popup.click('#allow-native-loop');
+    await popup.waitForFunction(()=>document.querySelector('#playback-result').textContent.includes('許可しました'),{timeout:6000});
+    await closePopup(popup);
+    const readClock=async()=>{
+      const c=await controls(address);
+      try{return c.list.sources.find(x=>x.playerId===2&&x.loopAllowed===true&&x.playback);}
+      finally{c.ws.close();}
+    };
+    const grant=await until(readClock,'B explicit loop grant and fresh clock');
+    assert.equal(grant.playback.loop,false);
+    const c=await controls(address);
+    try{
+      c.ws.send(JSON.stringify({type:'video-control-v1',playerId:2,
+        generation:grant.generation,token:grant.token,action:'loop',loop:true}));
+      assert.equal(JSON.parse((await c.next()).data).status,'accepted');
+    }finally{c.ws.close();}
+    const before=await until(async()=>{
+      const row=await readClock();
+      return row?.playback.loop===true&&row.playback.currentTime>row.playback.duration-17?row:null;
+    },'fresh B loop clock before natural wrap');
+    assert.equal(before.token,grant.token);
+    const [av,bv,aw,bw]=await dualEvidence(t,address,null,'before B natural EOF wrap');
+    assert.equal(bv.source.generation,grant.generation);
+    // Prove this is PCM near EOF, not queued audio from before the seek.
+    await until(()=>bw.drain().some(raw=>pcmEvidence(raw,2)&&
+      Number(Buffer.from(raw).readBigUInt64LE(8))/1e6>before.playback.duration-17),
+      'B PCM near EOF',6000);
+    const near=await b.$eval('video',v=>v.currentTime);
+    assert.ok(near>before.playback.duration-17,'pre-wrap playhead was near EOF');
+    await b.waitForFunction(()=>{
+      const v=document.querySelector('video');
+      return v.loop&&!v.paused&&!v.ended&&!v.seeking&&v.currentTime<4;
+    },{timeout:20000});
+    await until(()=>bw.closed(),'B old PCM Watch retires on natural wrap');
+    const after=await until(async()=>{
+      const row=await readClock();
+      return row?.token===grant.token&&row.generation===grant.generation&&
+        row.playback.loop===true&&!row.playback.seeking&&row.playback.currentTime<10?row:null;
+    },'new playhead on same B video grant');
+    // A stale generation may not be rebound after looping.
+    const stale=nativeSocket(address+'/audio-watch-v1');
+    try{
+      await stale.next();
+      stale.ws.send(JSON.stringify({type:'audio-bind-v1',playerId:2,generation:bw.source.generation}));
+      const reply=JSON.parse((await stale.next()).data);
+      assert.equal(reply.type,'audio-ended-v1');
+      assert.equal(reply.reason,'selection no longer available');
+    }finally{stale.ws.close();}
+    const fresh=await until(async()=>{
+      const list=await sourceList(address,'audio');
+      if(!list.sources.some(x=>x.playerId===2&&x.generation!==bw.source.generation))return null;
+      return watch(address,'audio',2,{allowRebind:true});
+    },'B new PCM generation after wrap');
+    t.after(()=>fresh.ws.close());
+    assert.notEqual(fresh.source.generation,bw.source.generation);
+    assert.equal(fresh.source.mediaIdentity,bw.source.mediaIdentity);
+    const first=await until(()=>fresh.drain().map(raw=>{
+      const pcm=pcmEvidence(raw,2);
+      return pcm?{...pcm,time:Number(Buffer.from(raw).readBigUInt64LE(8))/1e6}:null;
+    }).find(x=>x&&x.time<15),'B fresh beginning PCM');
+    assert.ok(first.hz>650&&first.hz<1150,'B tone after wrap');
+    const videos=await sourceList(address,'video');
+    for(const [i,tap] of [av,bv].entries()){
+      assert.equal(videos.sources.find(x=>x.playerId===i+1)?.generation,tap.source.generation);
+      assert.equal(tap.closed(),false);
+    }
+    const audios=await sourceList(address,'audio');
+    assert.equal(audios.sources.find(x=>x.playerId===1)?.generation,aw.source.generation);
+    assert.equal(aw.closed(),false);
+    av.drain();bv.drain();aw.drain();
+    await Promise.all([
+      until(()=>av.drain().some(raw=>videoEvidence(raw,1)),'A continuing keyframe'),
+      until(()=>bv.drain().some(raw=>videoEvidence(raw,2)),'B continuing keyframe'),
+      until(()=>aw.drain().map(raw=>pcmEvidence(raw,1)).find(x=>x&&x.hz>200&&x.hz<650),'A continuing PCM'),
+    ]);
+    t.diagnostic('Natural B loop: '+JSON.stringify({before:near,after:after.playback.currentTime,
+      firstPcm:first.time,oldPcmRetired:true,staleBindRejected:true,sameVideoGrant:true,unaffectedA:true}));
     return;
   }
   if(pauseProbe){
