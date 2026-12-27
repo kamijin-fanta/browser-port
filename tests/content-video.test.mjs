@@ -157,6 +157,35 @@ test('callback capture limits actual frame cadence independently of playback spe
   }
 });
 
+test('slow callback playback retains eligible frames through display-time jitter', () => {
+  const f=fixture();f.target(15);
+  // Half-speed 30fps content produces one real picture per 66.67ms.
+  // Alternate realistic display/callback phase offsets without altering
+  // the original media timestamps. The budget is still 15 per wall second.
+  for(let n=0;n<150;n++){
+    const wallMs=n*1000/15 + (n%3===1?-15: n%3===2? 8:0);
+    f.clock(wallMs);
+    f.callback(n/30,wallMs);
+  }
+  assert.equal(f.accepted.length,150,'no early callback is systematically discarded');
+  assert.ok(f.accepted.every(([pts],i,rows)=>!i || pts>rows[i-1][0]));
+  const before=f.accepted.length;
+  f.callback(149/30,10_010);
+  f.callback(148/30,10_020);
+  assert.equal(f.accepted.length,before,'old or duplicate media pictures remain ineligible');
+});
+
+test('callback early allowance cannot grow the long-run target budget', () => {
+  const f=fixture();f.target(15);
+  for(let n=0;n<600;n++){
+    const wallMs=n*1000/60+3*Math.sin(n*1.19);
+    f.clock(wallMs);
+    f.callback(n/30,wallMs);
+  }
+  assert.ok(f.accepted.length>=149&&f.accepted.length<=151,
+    `bounded 15fps over ten wall seconds: ${f.accepted.length}`);
+});
+
 test('phase pacing withstands bounded timestamp jitter without accumulating missed frames', () => {
   const f=fixture(); f.target(60);
   for(let n=0;n<600;n++) {

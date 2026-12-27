@@ -2385,12 +2385,18 @@ if (!window.__BrowserPort_listener) {
     // Keep the target cadence independent of each accepted frame's jitter.
     // Rounded integer microseconds at 30/60 fps otherwise fall just below
     // a fractional minimum interval and systematically lose valid frames.
-    // One microsecond is only a timestamp-rounding allowance. Reject stale
-    // or duplicate PTS and guard against short bursts after a late frame.
+    // Track timestamps need only integer rounding tolerance. The DOM
+    // callback clock also has presentation/dispatch jitter (especially at
+    // 0.5x, when each actual picture is near the 15fps budget). Allow an
+    // early callback by at most a quarter slot and one 60Hz display tick.
+    // Keep the due phase fixed below, so accepting early never adds budget.
+    // PTS ordering and the inter-frame burst guard remain independent.
+    const earlyUs = Number.isFinite(forcedCadenceUs)
+      ? Math.min(intervalUs / 4, 16_667) + 1 : 1;
     if (lastEncodedTimestampUs !== null && (timestampUs <= lastEncodedTimestampUs
       || cadenceUs <= lastEncodeCadenceUs
       || cadenceUs - lastEncodeCadenceUs < intervalUs / 2 - 1
-      || cadenceUs + 1 < nextEncodeTimestampUs)) return;
+      || cadenceUs + earlyUs < nextEncodeTimestampUs)) return;
 
     // Keep the user-selected frame interval as an upper bound, but also
     // cap elapsed time. A 5 fps source with the default 120-frame GOP
