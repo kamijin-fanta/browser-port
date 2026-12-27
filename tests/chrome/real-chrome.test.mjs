@@ -1016,6 +1016,26 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
         until(()=>bw.drain().map(raw=>pcmEvidence(raw,2)).find(e=>e&&Math.abs(e.hz-880)<100),label+' fresh B PCM'),
       ]);
     };
+    // A recommendation/thumbnail video inside the same page is not a
+    // replacement of the exact assigned media, even after the debounce.
+    await a.evaluate(()=>{
+      const preview=document.createElement('video');
+      preview.id='unrelated-preview';
+      preview.hidden=true;
+      document.body.append(preview);
+    });
+    await wait(750);
+    await a.$eval('#unrelated-preview',v=>v.remove());
+    await wait(750);
+    for(const [kind,w] of [['video',oldVideo],['audio',oldAudio]]){
+      const row=(await sourceList(address,kind)).sources.find(x=>x.playerId===1);
+      assert.equal(row?.generation,w.source.generation,'unrelated preview preserves A '+kind);
+      assert.equal(w.closed(),false,'unrelated preview preserves original A '+kind+' Watch');
+    }
+    const afterPreview=await controls(address);
+    try{assert.equal(afterPreview.list.sources[0]?.token,previousGrant.token,'unrelated preview preserves A grant');}
+    finally{afterPreview.ws.close();}
+    t.diagnostic('Candidate handoff: unrelated same-page video inserted and removed without scope changes');
     t.diagnostic('Candidate handoff: opening isolated candidate tab');
     handoffEvent('test','opening candidate');
     const next=await browser.newPage();

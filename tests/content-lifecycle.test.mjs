@@ -30,7 +30,7 @@ function fixture(youtube = false) {
   }
   let listener, starts = 0, closes = 0, tracksStopped = 0;
   const video = {
-    readyState: 4, currentSrc: 'a.mp4',
+    readyState: 4, currentSrc: 'a.mp4', srcObject: null,
     closest: () => youtube ? moviePlayer : null,
     addEventListener(type, handler) { if (type === 'loadeddata') delayed.push(handler); },
     removeEventListener() {},
@@ -74,6 +74,7 @@ function fixture(youtube = false) {
       controlMediaId = 'media-a';
       videoElement = video;
       lastVideoSrc = video.currentSrc;
+      lastVideoStream = video.srcObject;
       webSocket = socket;
       videoTrack = track;
       audioTrack = track;
@@ -128,6 +129,33 @@ function fixture(youtube = false) {
     select: value => { selectedVideo = value; },
     starts: () => starts, closes: () => closes, tracksStopped: () => tracksStopped };
 }
+
+test('unrelated video insertions do not retire an assigned current media scope', () => {
+  const f=fixture();f.ctx.attachCapture('A');f.ctx.configuredCapture();f.ctx.instrumentStart();
+  const backgroundVideo={nodeName:'VIDEO'};
+  f.observers[0].callback([{addedNodes:[backgroundVideo],removedNodes:[]}]);
+  assert.equal(f.ctx.recapturePending(),null);
+  assert.equal(f.ctx.retained().grant,true);
+  assert.equal(f.frames.length,0);
+  const next={...f.video,currentSrc:'b.mp4'};
+  f.select(next);
+  f.observers[0].callback([{addedNodes:[{nodeName:'DIV',querySelector:()=>next}],removedNodes:[]}]);
+  const timer=f.ctx.recapturePending();
+  assert.ok(timer,'a genuinely changed selected video still requests recapture');
+  f.timers.get(timer)();
+  assert.equal(f.starts(),1);
+  assert.equal(f.ctx.retained().grant,false);
+});
+
+test('removing the selected video detects the replacement without an added node', () => {
+  const f=fixture();f.ctx.attachCapture('A');f.ctx.configuredCapture();f.ctx.instrumentStart();
+  f.select({...f.video,currentSrc:'b.mp4'});
+  f.observers[0].callback([{addedNodes:[],removedNodes:[{nodeName:'VIDEO'}]}]);
+  assert.ok(f.ctx.recapturePending());
+  f.timers.get(f.ctx.recapturePending())();
+  assert.equal(f.starts(),1);
+  assert.equal(f.ctx.retained().grant,false);
+});
 
 test('pagehide closes live transport and revokes its grant; pageshow never restarts it', () => {
   const f = fixture();

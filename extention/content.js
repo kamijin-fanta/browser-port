@@ -264,13 +264,14 @@ if (!window.__BrowserPort_listener) {
   }
 
   const observer = new MutationObserver((mutations) => {
-    for (const mutation of mutations) {
-      for (const node of mutation.addedNodes) {
-        if (node.nodeName === 'VIDEO' || node.querySelector?.('video')) {
-          scheduleRecapture();
-        }
-      }
-    }
+    if (!isCurrentCapture(currentCaptureId)) return;
+    const changedVideoTree = mutations.some(mutation =>
+      [...mutation.addedNodes, ...mutation.removedNodes].some(node =>
+        node.nodeName === 'VIDEO' || node.querySelector?.('video')));
+    // A recommendation/preview video elsewhere in the DOM is not a new
+    // capture target. Retain the exact existing media, grant and Watches.
+    // Removal also matters: the next selected video may already exist.
+    if (changedVideoTree && !capturedVideoIsCurrent(videoElement)) scheduleRecapture();
   });
   observer.observe(document.body, { childList: true, subtree: true });
 
