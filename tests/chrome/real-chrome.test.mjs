@@ -279,7 +279,9 @@ function responseFor(request, response, media) {
   if (!movie) {
     const text = '<!doctype html><meta charset=utf-8><title>Synthetic ' + deck +
       '</title><button id="start" onclick="document.querySelector(\'video\').play()">Play fixture</button>' +
-      '<video id="fixture" controls playsinline loop width=320 height=180 src="/' + deck + '.mp4"></video>';
+      (request.canonicalWatch ? '<div id="movie_player">' : '') +
+      '<video id="fixture" controls playsinline loop width=320 height=180 src="/' + deck + '.mp4"></video>' +
+      (request.canonicalWatch ? '</div>' : '');
     response.writeHead(200, {'Content-Type':'text/html','Cache-Control':'no-store'});
     response.end(request.method === 'HEAD' ? undefined : text);
     return;
@@ -324,7 +326,7 @@ async function interceptCanonicalFixture(page,media){
       writeHead(code,fields={}){status=code;headers=Object.fromEntries(Object.entries(fields).map(([key,value])=>[key,String(value)]));return this;},
       end(body){void request.respond({status,headers,body}).catch(error=>errors.push(String(error)));},
     };
-    responseFor({url:isPage?'/A':'/A.mp4',method:request.method(),headers:request.headers()},response,media);
+    responseFor({url:isPage?'/A':'/A.mp4',method:request.method(),headers:request.headers(),canonicalWatch:isPage},response,media);
   });
   return errors;
 }
@@ -610,7 +612,9 @@ async function grantPlayer(browser,extension,page,address,player) {
   const popup=await popupFor(browser,extension,page);
   await popup.waitForSelector('#allow-native-playback',{visible:true});
   await popup.click('#allow-native-playback');
-  await popup.waitForFunction(()=>document.querySelector('#playback-result').textContent.includes('許可しました'));
+  await popup.waitForFunction(()=>document.querySelector('#playback-result').textContent.trim().length>0,{timeout:10000});
+  const result=await popup.$eval('#playback-result',node=>node.textContent);
+  assert.ok(result.includes('許可しました'),`native grant for player ${player}: ${result}`);
   await closePopup(popup);
   const c=await until(async()=>{
     const candidate=await controls(address);
@@ -926,6 +930,9 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
     return;
   }
   if(pageIdentityProbe){
+    // YouTube grants and scoped PCM deliberately require an actual player
+    // ancestor; reproduce that DOM boundary without weakening product guards.
+    assert.equal(await a.$eval('video',v=>v.closest('#movie_player')?.id),'movie_player');
     const c=await grantPlayer(browser,extension,a,address,1);
     const grant=c.list.sources[0];c.ws.close();
     await a.bringToFront();
@@ -1743,3 +1750,4 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
 
 
 });
+
