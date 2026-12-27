@@ -24,6 +24,7 @@ const readerProbe = readerArm !== '';
 const readerStall = readerArm === 'stall';
 const pauseProbe = process.env.BROWSER_PORT_CHROME_PAUSE_PROBE === '1';
 const assignmentGrantProbe=process.env.BROWSER_PORT_CHROME_ASSIGN_GRANT_PROBE==='1';
+const pageIdentityProbe=process.env.BROWSER_PORT_CHROME_PAGE_IDENTITY_PROBE==='1';
 const audioTrackProbe=process.env.BROWSER_PORT_CHROME_AUDIO_TRACK_PROBE==='1';
 const callbackCadenceProbe=process.env.BROWSER_PORT_CHROME_CALLBACK_CADENCE_PROBE==='1';
 const hdCadenceProfile=process.env.BROWSER_PORT_CHROME_HD_CADENCE_PROBE||'';
@@ -33,7 +34,7 @@ assert.ok(!hdCadenceProbe||!callbackCadenceProbe,'HD fixture uses the unmodified
 const videoCadenceProbe=process.env.BROWSER_PORT_CHROME_VIDEO_CADENCE_PROBE==='1'||callbackCadenceProbe||hdCadenceProbe;
 const cadenceTarget=hdCadenceProbe?60:callbackCadenceProbe?15:30;
 const fixtureSize=hdCadenceProbe?(hdCadenceProfile==='720'?[1280,720]:[1920,1080]):[320,180];
-assert.ok([clockProbe,readerProbe,pauseProbe,assignmentGrantProbe,audioTrackProbe,videoCadenceProbe].filter(Boolean).length <= 1,'test arms use independent profiles');
+assert.ok([clockProbe,readerProbe,pauseProbe,assignmentGrantProbe,audioTrackProbe,videoCadenceProbe,pageIdentityProbe].filter(Boolean).length <= 1,'test arms use independent profiles');
 const audioProbePath = process.env.BROWSER_PORT_CHROME_PROBE_AUDIO_PATH || 'default';
 assert.ok(['default','webaudio','track-buffer32'].includes(audioProbePath));
 assert.ok(clockProbe || audioProbePath==='default','alternate capture path is fixture-only');
@@ -300,6 +301,32 @@ function responseFor(request, response, media) {
   if (range) headers['Content-Range'] = `bytes ${start}-${end}/${body.length}`;
   response.writeHead(range ? 206 : 200, headers);
   response.end(request.method === 'HEAD' ? undefined : body.subarray(start,end+1));
+}
+
+// The canonical watch origin is synthetic: request interception serves only
+// the generated fixture, never sends a request to YouTube, and the Chrome
+// resolver is separately blocked for this origin in the dedicated profile.
+const fixtureYoutubeOrigin='https://www.youtube.com';
+const fixtureVideoIds=['Abc123DEF_-','XYZ012abc_-'];
+async function interceptCanonicalFixture(page,media){
+  const errors=[];
+  await page.setRequestInterception(true);
+  page.on('request',request=>{
+    const url=new URL(request.url());
+    const isPage=url.pathname==='/watch'&&fixtureVideoIds.includes(url.searchParams.get('v'));
+    if(url.origin!==fixtureYoutubeOrigin||(!isPage&&url.pathname!=='/A.mp4')){
+      void request.abort().catch(error=>errors.push(String(error)));
+      return;
+    }
+    // Preserve the same range handling as the normal loopback fixture.
+    let status=200,headers={};
+    const response={
+      writeHead(code,fields={}){status=code;headers=Object.fromEntries(Object.entries(fields).map(([key,value])=>[key,String(value)]));return this;},
+      end(body){void request.respond({status,headers,body}).catch(error=>errors.push(String(error)));},
+    };
+    responseFor({url:isPage?'/A':'/A.mp4',method:request.method(),headers:request.headers()},response,media);
+  });
+  return errors;
 }
 
 async function startAgent(t) {
@@ -609,6 +636,7 @@ async function staleGrantRejected(address,grant) {
 }
 
 test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local playback grant'
+  : pageIdentityProbe ? 'real Chrome synthetic canonical watch page identity rollover without SPA events'
   : pauseProbe ? 'real Chrome pause and resume preserve video, fresh clock and independent fixed PCM'
   : audioTrackProbe ? 'real Chrome capture audio track removal and replacement preserves video and other deck'
   : callbackCadenceProbe ? 'real Chrome video callback fallback at 2x and 0.5x with independent video watches'
@@ -663,6 +691,7 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
   // Headful inside Xvfb in CI: the toolbar action is an actual popup.
   // Chrome's sandbox stays enabled by default; only ephemeral CI opts out.
   const args=['--no-first-run','--disable-background-networking','--disable-sync','--no-proxy-server','--disable-background-timer-throttling','--disable-renderer-backgrounding','--disable-backgrounding-occluded-windows'];
+  if(pageIdentityProbe) args.push('--host-resolver-rules=MAP www.youtube.com ~NOTFOUND');
   if(process.env.BROWSER_PORT_CHROME_NO_SANDBOX==='1') args.push('--no-sandbox','--disable-setuid-sandbox');
   browser=await puppeteer.launch({
     executablePath:process.env.BROWSER_PORT_CHROME_BINARY || undefined,
@@ -704,7 +733,8 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
   observeCadence(a,1);
   observeAudioPath(a,0);
   const netA=await pageRelaySockets(a,address);
-  await a.goto(web+'/A');
+  const canonicalErrors=pageIdentityProbe?await interceptCanonicalFixture(a,media):[];
+  await a.goto(pageIdentityProbe?fixtureYoutubeOrigin+'/watch?v='+fixtureVideoIds[0]:web+'/A');
   await a.click('#start');
   await a.waitForFunction(()=>{const v=document.querySelector('video');return !v.paused&&v.readyState>=2});
   let popup=await popupFor(browser,extension,a);
@@ -893,6 +923,69 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
       for(const [j,w] of watches.entries())assert.equal(list.sources.find(x=>x.playerId===j+1)?.generation,w.source.generation);
     }
     assert.equal(netA.created.size,0);assert.equal(netB.created.size,0);
+    return;
+  }
+  if(pageIdentityProbe){
+    const c=await grantPlayer(browser,extension,a,address,1);
+    const grant=c.list.sources[0];c.ws.close();
+    await a.bringToFront();
+    await wait(800);
+    const [av,bv,aw,bw]=await dualEvidence(t,address,null,'canonical synthetic A and loopback B');
+    assert.equal(av.source.youtubePageVideoId,fixtureVideoIds[0]);
+    assert.equal(bv.source.youtubePageVideoId,undefined);
+    assert.equal(av.source.generation,grant.generation);
+    const originalElement=await a.$eval('video',v=>{
+      v.dataset.canonicalFixture='original';
+      return {src:v.currentSrc,time:v.currentTime};
+    });
+    // Change only history. Do not dispatch a YouTube navigate event,
+    // change the video element/resource or issue a playback command.
+    await a.evaluate(id=>history.replaceState(null,'','/watch?v='+id),fixtureVideoIds[1]);
+    await until(()=>av.closed()&&aw.closed(),'old canonical A video and PCM watches retired');
+    await staleGrantRejected(address,grant);
+    const fresh=await until(async()=>{
+      const rows=(await sourceList(address,'video')).sources;
+      return rows.find(row=>row.playerId===1&&row.youtubePageVideoId===fixtureVideoIds[1]
+        &&row.generation!==av.source.generation);
+    },'new canonical A page identity',20000);
+    const newAV=await watch(address,'video',1);
+    t.after(()=>newAV.ws.close());
+    assert.equal(newAV.source.generation,fresh.generation);
+    assert.notEqual(newAV.source.mediaIdentity,av.source.mediaIdentity);
+    const actual=await a.$eval('video',v=>({marker:v.dataset.canonicalFixture,src:v.currentSrc,paused:v.paused,time:v.currentTime}));
+    assert.equal(actual.marker,'original');
+    assert.equal(actual.src,originalElement.src);
+    assert.equal(actual.paused,false,'stale grant cannot pause the same element');
+    assert.ok(actual.time>=originalElement.time,'no implicit seek on page rollover');
+    const newAW=await until(()=>watch(address,'audio',1,{allowRebind:true}),'new canonical A PCM');
+    t.after(()=>newAW.ws.close());
+    assert.notEqual(newAW.source.generation,aw.source.generation);
+    assert.equal(newAW.source.mediaIdentity,newAV.source.mediaIdentity);
+    await Promise.all([
+      until(()=>newAV.drain().some(raw=>videoEvidence(raw,1)),'new canonical A keyframe'),
+      until(()=>newAW.drain().some(raw=>pcmEvidence(raw,1)),'new canonical A PCM frames'),
+    ]);
+    // A query/fragment change preserving the exact page keeps the video
+    // Watch alive; this is not a claim of continuous audio permission.
+    await a.evaluate(id=>history.replaceState(null,'','/watch?v='+id+'&t=2#fixture'),fixtureVideoIds[1]);
+    newAV.drain();bv.drain();bw.drain();
+    await wait(1000);
+    const videoRows=(await sourceList(address,'video')).sources;
+    assert.equal(videoRows.find(row=>row.playerId===1)?.generation,newAV.source.generation);
+    assert.equal(videoRows.find(row=>row.playerId===2)?.generation,bv.source.generation);
+    assert.equal(newAV.closed(),false);
+    assert.equal(bv.closed(),false);
+    const bAudio=(await sourceList(address,'audio')).sources.find(row=>row.playerId===2);
+    assert.equal(bAudio?.generation,bw.source.generation,'independent B audio generation');
+    assert.equal(bw.closed(),false);
+    await Promise.all([
+      until(()=>newAV.drain().some(raw=>videoEvidence(raw,1)),'same-ID A continuing keyframe'),
+      until(()=>bv.drain().some(raw=>videoEvidence(raw,2)),'unchanged B keyframe'),
+      until(()=>bw.drain().some(raw=>pcmEvidence(raw,2)),'unchanged B PCM'),
+    ]);
+    assert.equal(netA.created.size,0);assert.equal(netB.created.size,0);
+    assert.deepEqual(canonicalErrors,[]);
+    t.diagnostic('Synthetic canonical origin (no external network): different-ID A old video/audio/grant retired, new identity with same element; same-ID query preserved A video and independent B watches.');
     return;
   }
   if(assignmentGrantProbe){
