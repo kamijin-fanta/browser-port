@@ -112,6 +112,9 @@ jobs:
           BROWSER_PORT_CHROME_PAUSE_PAIR_PROBE: '1'
         run: xvfb-run -a npm test
       - name: Real Chrome 63-second continuous Audio Watch diagnostic
+        # Preserve earlier test failures, but run this independent measurement
+        # if the actual Agent and isolated browser were both prepared.
+        if: ${{ !cancelled() && steps.relay_build.outcome == 'success' && steps.chrome_fixture_setup.outcome == 'success' }}
         working-directory: tests/chrome
         timeout-minutes: 3
         env:
