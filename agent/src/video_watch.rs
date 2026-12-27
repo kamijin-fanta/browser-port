@@ -84,6 +84,7 @@ struct PlaybackState {
     seeking: bool,
     ended: bool,
     looping: Option<bool>,
+    seek_epoch: Option<u64>,
 }
 
 impl PlaybackState {
@@ -105,6 +106,10 @@ impl PlaybackState {
             paused: value["paused"].as_bool()?,
             seeking: value["seeking"].as_bool()?,
             ended: value["ended"].as_bool()?,
+            seek_epoch: match value.get("seekEpoch") {
+                Some(v) => Some(v.as_u64().filter(|n| *n <= 9_007_199_254_740_991)?),
+                None => None,
+            },
             looping: match value.get("loop") {
                 Some(v) => Some(v.as_bool()?),
                 None => None,
@@ -122,6 +127,9 @@ impl PlaybackState {
             "paused":self.paused, "seeking":self.seeking, "ended":self.ended,
             "ageMs":u64::try_from(age.as_millis()).ok()?,
         });
+        if let Some(epoch) = self.seek_epoch {
+            state["seekEpoch"] = json!(epoch);
+        }
         if let Some(looping) = self.looping {
             state["loop"] = json!(looping);
         }
@@ -138,6 +146,7 @@ struct Command {
     time: Option<f64>,
     rate: Option<f64>,
     looping: Option<bool>,
+    expected_seek_epoch: Option<u64>,
 }
 
 impl Command {
@@ -147,7 +156,15 @@ impl Command {
         if fields.keys().any(|key| {
             !matches!(
                 key.as_str(),
-                "type" | "playerId" | "generation" | "token" | "action" | "time" | "rate" | "loop"
+                "type"
+                    | "playerId"
+                    | "generation"
+                    | "token"
+                    | "action"
+                    | "time"
+                    | "rate"
+                    | "loop"
+                    | "expectedSeekEpoch"
             )
         }) {
             return None;
@@ -164,6 +181,10 @@ impl Command {
             },
             rate: match fields.get("rate") {
                 Some(value) => Some(value.as_f64()?),
+                None => None,
+            },
+            expected_seek_epoch: match fields.get("expectedSeekEpoch") {
+                Some(v) => Some(v.as_u64().filter(|n| *n <= 9_007_199_254_740_991)?),
                 None => None,
             },
             looping: match fields.get("loop") {
@@ -440,6 +461,9 @@ impl Registry {
             ("loop", None, None, Some(_)) => {}
             _ => return None,
         }
+        if cmd.expected_seek_epoch.is_some() && !matches!(cmd.action.as_str(), "seek" | "rate") {
+            return None;
+        }
         let source = self.players[index(cmd.player_id)?].as_mut()?;
         if cmd.generation != source.generation.to_string() {
             return None;
@@ -448,6 +472,14 @@ impl Registry {
         if cmd.token != grant.token
             || (cmd.action == "rate" && !grant.rate_allowed)
             || (cmd.action == "loop" && !grant.loop_allowed)
+            || cmd.expected_seek_epoch.is_some_and(|epoch| {
+                !grant.playback.as_ref().is_some_and(|p| {
+                    p.seek_epoch == Some(epoch)
+                        && !p.seeking
+                        && !p.ended
+                        && p.fresh(Instant::now()).is_some()
+                })
+            })
             || grant
                 .pending
                 .as_ref()
@@ -476,6 +508,9 @@ impl Registry {
         }
         if let Some(looping) = cmd.looping {
             payload["loop"] = json!(looping);
+        }
+        if let Some(epoch) = cmd.expected_seek_epoch {
+            payload["expectedSeekEpoch"] = json!(epoch);
         }
         // A command can change media time/state even if its reply is lost.
         grant.playback = None;
@@ -865,6 +900,7 @@ mod tests {
             time,
             rate: None,
             looping: None,
+            expected_seek_epoch: None,
         };
         assert!(registry.list_controls().is_empty());
         registry.grant(1, 20, Some(A), false, false, &sender_b);
@@ -924,11 +960,36 @@ mod tests {
         let list = registry.list_controls_at(now + Duration::from_millis(100));
         assert_eq!(list[0]["playback"]["currentTime"], 12.0);
         assert_eq!(list[0]["playback"]["ageMs"], 100);
+        assert!(list[0]["playback"].get("seekEpoch").is_none());
+        let mut moved = sample(a, 12.0);
+        moved["seekEpoch"] = json!(2);
+        registry.observe_playback_at(1, 10, &moved, now);
+        assert_eq!(
+            registry.list_controls_at(now)[0]["playback"]["seekEpoch"],
+            2
+        );
+        moved["seekEpoch"] = json!(-1);
+        registry.observe_playback_at(1, 10, &moved, now);
+        assert!(registry.list_controls_at(now)[0]["playback"].is_null());
+        registry.observe_playback_at(1, 10, &sample(a, 12.0), now);
         assert!(list[1]["playback"].is_null());
         assert!(registry.list_controls_at(now + PLAYBACK_FRESH)[0]["playback"].is_null());
         registry.observe_playback_at(1, 10, &sample(a, 100.0), now);
         assert!(registry.list_controls_at(now)[0]["playback"].is_null());
         registry.observe_playback_at(1, 10, &sample(a, 12.0), now);
+        let stale = json!({"type":"video-control-v1","playerId":1,"generation":"1",
+            "token":a,"action":"seek","time":45.0,"expectedSeekEpoch":0});
+        assert!(registry
+            .dispatch(Command::parse(&stale.to_string()).unwrap())
+            .is_none());
+        assert!(wire.try_recv().is_err());
+        let mut current = sample(a, 12.0);
+        current["seekEpoch"] = json!(2);
+        registry.observe_playback_at(1, 10, &current, Instant::now());
+        assert!(registry
+            .dispatch(Command::parse(&stale.to_string()).unwrap())
+            .is_none());
+        assert!(wire.try_recv().is_err());
         let request = registry
             .dispatch(Command {
                 kind: "video-control-v1".into(),
@@ -939,6 +1000,7 @@ mod tests {
                 time: Some(45.0),
                 rate: None,
                 looping: None,
+                expected_seek_epoch: Some(2),
             })
             .unwrap();
         assert!(registry.list_controls_at(now)[0]["playback"].is_null());
@@ -946,6 +1008,7 @@ mod tests {
         assert!(registry.list_controls_at(now)[0]["playback"].is_null());
         let sent: Value =
             serde_json::from_str(wire.try_recv().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(sent["expectedSeekEpoch"], 2);
         registry.resolve(
             1,
             10,

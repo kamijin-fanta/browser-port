@@ -102,6 +102,7 @@ test('native transport requires opt-in, exact tab media and fresh commands', asy
     globalThis.grant = setNativeGrant;
     globalThis.command = receiveNativePlayback;
     globalThis.pollPlayback = () => reportPlayback(false);
+    globalThis.observeTransportEvent = type => onPlaybackEvent({ type, currentTarget: tab });
     globalThis.useRelay = url => CONFIG.WS_URL = url;
     globalThis.stateCapability = enabled => nativePlaybackStateSupported = enabled;
   }`, ctx);
@@ -125,13 +126,27 @@ test('native transport requires opt-in, exact tab media and fresh commands', asy
   const results = () => frames.filter(m => m.type === 'video-control-result-v1');
   assert.deepEqual(states(), [{ type: 'video-control-state-v1', playerId: 1,
     token: command.token, currentTime: 5, duration: 90, playbackRate: 1,
-    paused: true, seeking: false, ended: false }]);
+    paused: true, seeking: false, ended: false, seekEpoch: 0 }]);
   ctx.pollPlayback();
   assert.equal(states().length, 1, 'bounded reporting');
   clock += 250;
   ctx.pollPlayback();
   assert.equal(states().length, 2, 'stationary pause heartbeats even when basic playback is unchanged');
   assert.equal(states().at(-1).currentTime, 5);
+  // Two completed seeks between two consumer polls can end at the same media
+  // time; the next regular heartbeat must still expose the event history.
+  ctx.observeTransportEvent('seeking');
+  ctx.observeTransportEvent('seeked');
+  ctx.observeTransportEvent('seeking');
+  ctx.observeTransportEvent('seeked');
+  clock += 250;
+  ctx.pollPlayback();
+  assert.equal(states().at(-1).seekEpoch, 4);
+  assert.equal(states().at(-1).currentTime, 5);
+  assert.equal(states().at(-1).seeking, false);
+  await ctx.command({ ...command, action: 'seek', time: 62.5, expectedSeekEpoch: 0 }, socket);
+  assert.equal(results().at(-1).status, 'rejected');
+  assert.equal(tab.currentTime, 5, 'a completed hidden seek invalidates the dispatch snapshot');
   await ctx.command({ ...command, playerId: 2 }, socket);
   await ctx.command({ ...command, expiresMs: Date.now() - 1 }, socket);
   await ctx.command(command, { ...socket });
@@ -141,7 +156,7 @@ test('native transport requires opt-in, exact tab media and fresh commands', asy
   assert.equal(results().at(-1).status, 'accepted');
   await ctx.command({ ...command, action: 'seek', time: 89 }, socket);
   assert.equal(results().at(-1).status, 'not-seekable');
-  await ctx.command({ ...command, action: 'seek', time: 62.5 }, socket);
+  await ctx.command({ ...command, action: 'seek', time: 62.5, expectedSeekEpoch: 4 }, socket);
   assert.equal(tab.currentTime, 62.5);
   assert.equal(states().at(-1).currentTime, 62.5);
   assert.equal(plays, 0);

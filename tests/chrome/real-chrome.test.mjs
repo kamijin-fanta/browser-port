@@ -1134,6 +1134,7 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
       return row?.playback.loop===true&&row.playback.currentTime>row.playback.duration-17?row:null;
     },'fresh B loop clock before natural wrap');
     assert.equal(before.token,grant.token);
+    assert.ok(Number.isSafeInteger(before.playback.seekEpoch));
     const [av,bv,aw,bw]=await dualEvidence(t,address,null,'before B natural EOF wrap');
     assert.equal(bv.source.generation,grant.generation);
     // Prove this is PCM near EOF, not queued audio from before the seek.
@@ -1152,6 +1153,15 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
       return row?.token===grant.token&&row.generation===grant.generation&&
         row.playback.loop===true&&!row.playback.seeking&&row.playback.currentTime<10?row:null;
     },'new playhead on same B video grant');
+    assert.ok(after.playback.seekEpoch>before.playback.seekEpoch,'EOF wrap changes the exact grant seek epoch');
+    const staleCommand=await controls(address);
+    try{
+      staleCommand.ws.send(JSON.stringify({type:'video-control-v1',playerId:2,
+        generation:grant.generation,token:grant.token,action:'seek',time:45,
+        expectedSeekEpoch:before.playback.seekEpoch}));
+      assert.equal(JSON.parse((await staleCommand.next()).data).status,'unavailable');
+      assert.ok(await b.$eval('video',v=>v.currentTime)<12,'pre-wrap command cannot jump the new playback');
+    }finally{staleCommand.ws.close();}
     // A stale generation may not be rebound after looping.
     const stale=nativeSocket(address+'/audio-watch-v1');
     try{
@@ -1189,7 +1199,7 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
       until(()=>aw.drain().map(raw=>pcmEvidence(raw,1)).find(x=>x&&x.hz>200&&x.hz<650),'A continuing PCM'),
     ]);
     t.diagnostic('Natural B loop: '+JSON.stringify({before:near,after:after.playback.currentTime,
-      firstPcm:first.time,oldPcmRetired:true,staleBindRejected:true,sameVideoGrant:true,unaffectedA:true}));
+      firstPcm:first.time,seekEpochBefore:before.playback.seekEpoch,seekEpochAfter:after.playback.seekEpoch,staleCommandRejected:true,oldPcmRetired:true,staleBindRejected:true,sameVideoGrant:true,unaffectedA:true}));
     return;
   }
   if(pauseProbe){

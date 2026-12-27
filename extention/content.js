@@ -806,7 +806,7 @@ if (!window.__BrowserPort_listener) {
     clearNativeGrant();
     nativeGrant = { token: crypto.randomUUID(), socket: webSocket, video: videoElement,
       src: lastVideoSrc, stream: lastVideoStream, captureId, mediaId, pageUrl, youtubePlayer,
-      rateAllowed: allowRate === true, loopAllowed: allowLoop === true, assignmentGrantRequest };
+      rateAllowed: allowRate === true, loopAllowed: allowLoop === true, assignmentGrantRequest, seekEpoch: 0 };
     if (youtubePlayer) observeYouTubeGrant(nativeGrant);
     sendJsonMessage({ type: 'video-control-grant-v1', playerId: currentPlayerId, token: nativeGrant.token,
       ...(nativeGrant.rateAllowed ? {rateAllowed:true} : {}),
@@ -829,6 +829,15 @@ if (!window.__BrowserPort_listener) {
       || (message.action === 'loop' && (!grant.loopAllowed || !nativePlaybackLoopSupported
         || message.time !== undefined || typeof message.loop !== 'boolean'))
       || (message.action !== 'loop' && message.loop !== undefined)) return;
+    if (message.expectedSeekEpoch !== undefined
+      && (!['seek', 'rate'].includes(message.action)
+        || !Number.isSafeInteger(message.expectedSeekEpoch)
+        || message.expectedSeekEpoch !== grant.seekEpoch
+        || grant.video.seeking || grant.video.ended)) {
+      sendJsonMessage({ type: 'video-control-result-v1', playerId: currentPlayerId,
+        token: grant.token, requestId: message.requestId, status: 'rejected' });
+      return;
+    }
     nativePlaybackPending = grant;
     let result;
     try {
@@ -2531,6 +2540,11 @@ if (!window.__BrowserPort_listener) {
       return;
     }
     if (event?.type === 'emptied') clearNativeGrant();
+    // A jump can finish between Agent polls (including native EOF loop).
+    // Retain the event epoch with this exact grant even while a command is pending.
+    if (['seeking', 'seeked'].includes(event?.type) && nativeGrant && isNativeGrantCurrent(nativeGrant)) {
+      nativeGrant.seekEpoch += 1;
+    }
     if (['pause', 'seeking', 'seeked', 'ratechange', 'ended', 'loadedmetadata', 'emptied'].includes(event?.type)) {
       retireAudioSource('playback-' + event.type);
       if (audioReaderHealth) audioReaderHealth.progress = null;
@@ -2573,6 +2587,7 @@ if (!window.__BrowserPort_listener) {
       duration: Number.isFinite(video.duration) ? video.duration : null,
       playbackRate: Number.isFinite(video.playbackRate) ? video.playbackRate : null,
       paused: !!video.paused, seeking: !!video.seeking, ended: !!video.ended,
+      seekEpoch: grant.seekEpoch,
       ...(nativePlaybackLoopSupported && typeof video.loop === 'boolean' ? {loop:video.loop} : {}),
     });
   }
