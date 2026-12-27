@@ -760,6 +760,34 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
         cadenceMessages.push({player,type:m.type(),text:m.text().slice(0,1000)});
     });
   }
+  const handoffTrace=[];
+  const handoffStart=Date.now();
+  function handoffEvent(player,event){
+    if(!crossTabProbe)return;
+    handoffTrace.push({ms:Date.now()-handoffStart,player,event});
+    if(handoffTrace.length>160)handoffTrace.shift();
+  }
+  async function observeHandoff(page,player){
+    if(!crossTabProbe)return;
+    page.on('console',message=>{
+      const value=message.text();
+      if(value.startsWith('[BrowserPort]')||value.startsWith('[Handoff fixture]'))
+        handoffEvent(player,value.slice(0,500));
+    });
+    await page.evaluateOnNewDocument(()=>{
+      const record=(event,v)=>console.log('[Handoff fixture] '+JSON.stringify({
+        event,visibility:document.visibilityState,paused:v?.paused,readyState:v?.readyState
+      }));
+      document.addEventListener('visibilitychange',()=>record('visibility',document.querySelector('video')));
+      for(const event of ['play','playing','pause','ended','loadedmetadata','emptied','seeking','seeked','ratechange']){
+        document.addEventListener(event,e=>{
+          if(e.target instanceof HTMLVideoElement)record(event,e.target);
+        },true);
+      }
+    });
+  }
+  if(crossTabProbe)t.after(()=>t.diagnostic('Candidate handoff lifecycle trace: '+JSON.stringify(handoffTrace)));
+  await observeHandoff(a,'A');
   observeCadence(a,1);
   observeAudioPath(a,0);
   const netA=await pageRelaySockets(a,address);
@@ -779,6 +807,7 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
   await closePopup(popup);
   await until(async()=> (await sourceList(address,'video')).sources.some(x=>x.playerId===1), 'A video source',20000);
   const b=await browser.newPage();
+  await observeHandoff(b,'B');
   observeCadence(b,2);
   observeAudioPath(b,1);
   const bAudioRetirements=[];
@@ -988,13 +1017,16 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
       ]);
     };
     t.diagnostic('Candidate handoff: opening isolated candidate tab');
+    handoffEvent('test','opening candidate');
     const next=await browser.newPage();
+    await observeHandoff(next,'candidate');
     const nextNet=await pageRelaySockets(next,address);
     const nextErrors=await interceptCanonicalFixture(next,{...media,A:media.C});
     await next.goto(fixtureYoutubeOrigin+'/watch?v='+fixtureVideoIds[2]);
     await next.click('#start');
     await next.waitForFunction(()=>{const v=document.querySelector('video');return !v.paused&&v.readyState>=2;});
     t.diagnostic('Candidate handoff: next tab playing without assignment');
+    handoffEvent('test','candidate playing, not assigned');
     await verifyB('candidate opened but unassigned');
     const aBefore=(await sourceList(address,'video')).sources.find(x=>x.playerId===1);
     assert.equal(aBefore?.generation,oldVideo.source.generation);
@@ -1010,6 +1042,7 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
     // Only the actual Chrome toolbar gesture and explicit A assignment can
     // retire the old media. This is not an implicit playback-control grant.
     t.diagnostic('Candidate handoff: explicit next-tab assignment');
+    handoffEvent('test','explicit assignment starts');
     const toolbar=await popupFor(browser,extension,next);
     const selectedTab=await toolbar.evaluate(async()=>{
       const [tab]=await chrome.tabs.query({active:true,currentWindow:true});
@@ -1045,6 +1078,7 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
     const afterDecline=await controls(address);
     try{assert.equal(afterDecline.list.sources[0].token,previousGrant.token);}
     finally{afterDecline.ws.close();}
+    handoffEvent('test','accept replacement');
     await confirmReplacement(true);
     t.diagnostic('Candidate handoff: accepted replacement confirmation');
     await toolbar.waitForFunction(async({tabId,bId})=>{
