@@ -85,6 +85,7 @@ struct PlaybackState {
     ended: bool,
     looping: Option<bool>,
     seek_epoch: Option<u64>,
+    guarded_play: bool,
 }
 
 impl PlaybackState {
@@ -110,6 +111,7 @@ impl PlaybackState {
                 Some(v) => Some(v.as_u64().filter(|n| *n <= 9_007_199_254_740_991)?),
                 None => None,
             },
+            guarded_play: value["guardedPlayV1"] == true,
             looping: match value.get("loop") {
                 Some(v) => Some(v.as_bool()?),
                 None => None,
@@ -129,6 +131,9 @@ impl PlaybackState {
         });
         if let Some(epoch) = self.seek_epoch {
             state["seekEpoch"] = json!(epoch);
+            if self.guarded_play {
+                state["guardedPlayV1"] = json!(true);
+            }
         }
         if let Some(looping) = self.looping {
             state["loop"] = json!(looping);
@@ -147,6 +152,7 @@ struct Command {
     rate: Option<f64>,
     looping: Option<bool>,
     expected_seek_epoch: Option<u64>,
+    expected_paused_position_cs: Option<u64>,
 }
 
 impl Command {
@@ -165,6 +171,7 @@ impl Command {
                     | "rate"
                     | "loop"
                     | "expectedSeekEpoch"
+                    | "expectedPausedPositionCs"
             )
         }) {
             return None;
@@ -185,6 +192,10 @@ impl Command {
             },
             expected_seek_epoch: match fields.get("expectedSeekEpoch") {
                 Some(v) => Some(v.as_u64().filter(|n| *n <= 9_007_199_254_740_991)?),
+                None => None,
+            },
+            expected_paused_position_cs: match fields.get("expectedPausedPositionCs") {
+                Some(v) => Some(v.as_u64().filter(|n| *n <= 60_480_000)?),
                 None => None,
             },
             looping: match fields.get("loop") {
@@ -461,7 +472,16 @@ impl Registry {
             ("loop", None, None, Some(_)) => {}
             _ => return None,
         }
-        if cmd.expected_seek_epoch.is_some() && !matches!(cmd.action.as_str(), "seek" | "rate") {
+        // A guarded play is a separate opt-in command shape. Both exact
+        // paused position and seek epoch are mandatory; legacy Play is unchanged.
+        let guarded_play = cmd.action == "play"
+            && cmd.expected_paused_position_cs.is_some()
+            && cmd.expected_seek_epoch.is_some();
+        if (cmd.expected_paused_position_cs.is_some() && !guarded_play)
+            || (cmd.expected_seek_epoch.is_some()
+                && !guarded_play
+                && !matches!(cmd.action.as_str(), "seek" | "rate"))
+        {
             return None;
         }
         let source = self.players[index(cmd.player_id)?].as_mut()?;
@@ -478,6 +498,13 @@ impl Registry {
                         && !p.seeking
                         && !p.ended
                         && p.fresh(Instant::now()).is_some()
+                        && (!guarded_play
+                            || (p.guarded_play
+                                && p.paused
+                                && (p.rate - 1.0).abs() <= 0.000_001
+                                && p.current_time < p.duration
+                                && Some((p.current_time * 100.0).round() as u64)
+                                    == cmd.expected_paused_position_cs))
                 })
             })
             || grant
@@ -511,6 +538,9 @@ impl Registry {
         }
         if let Some(epoch) = cmd.expected_seek_epoch {
             payload["expectedSeekEpoch"] = json!(epoch);
+        }
+        if let Some(position) = cmd.expected_paused_position_cs {
+            payload["expectedPausedPositionCs"] = json!(position);
         }
         // A command can change media time/state even if its reply is lost.
         grant.playback = None;
@@ -901,6 +931,7 @@ mod tests {
             rate: None,
             looping: None,
             expected_seek_epoch: None,
+            expected_paused_position_cs: None,
         };
         assert!(registry.list_controls().is_empty());
         registry.grant(1, 20, Some(A), false, false, &sender_b);
@@ -1001,6 +1032,7 @@ mod tests {
                 rate: None,
                 looping: None,
                 expected_seek_epoch: Some(2),
+                expected_paused_position_cs: None,
             })
             .unwrap();
         assert!(registry.list_controls_at(now)[0]["playback"].is_null());
@@ -1027,6 +1059,76 @@ mod tests {
         registry.observe_playback_at(1, 10, &sample(b, 45.0), now);
         assert_eq!(registry.list_controls_at(now).len(), 1);
         assert_eq!(registry.list_controls_at(now)[0]["playerId"], 2);
+    }
+
+    #[tokio::test]
+    async fn guarded_play_requires_supported_fresh_paused_exact_position_and_epoch() {
+        const A: &str = "10000000-0000-4000-8000-000000000001";
+        const B: &str = "10000000-0000-4000-8000-000000000002";
+        let (tx_a, mut wire_a) = mpsc::unbounded_channel();
+        let (tx_b, mut wire_b) = mpsc::unbounded_channel();
+        let mut registry = Registry::default();
+        registry.start(1, 10, "A");
+        registry.start(2, 20, "B");
+        registry.grant(1, 10, Some(A), false, false, &tx_a);
+        registry.grant(2, 20, Some(B), false, false, &tx_b);
+        let sample = json!({"token":A,"currentTime":12.0,"duration":90.0,
+            "playbackRate":1.0,"paused":true,"seeking":false,"ended":false,
+            "seekEpoch":7,"guardedPlayV1":true});
+        let command = json!({"type":"video-control-v1","playerId":1,"generation":"1",
+            "token":A,"action":"play","expectedSeekEpoch":7,"expectedPausedPositionCs":1200});
+        let parse = |v: &Value| Command::parse(&v.to_string()).unwrap();
+        for (field, value) in [
+            ("guardedPlayV1", json!(false)),
+            ("seekEpoch", json!(8)),
+            ("currentTime", json!(12.02)),
+            ("paused", json!(false)),
+            ("playbackRate", json!(1.04)),
+            ("seeking", json!(true)),
+            ("ended", json!(true)),
+            ("duration", json!(12.0)),
+        ] {
+            let mut changed = sample.clone();
+            changed[field] = value;
+            registry.observe_playback(1, 10, &changed);
+            assert!(registry.dispatch(parse(&command)).is_none(), "{field}");
+            assert!(wire_a.try_recv().is_err());
+        }
+        let stale_at = Instant::now() - PLAYBACK_FRESH;
+        registry.observe_playback_at(1, 10, &sample, stale_at);
+        assert!(registry.dispatch(parse(&command)).is_none());
+        registry.observe_playback(1, 10, &sample);
+        assert_eq!(
+            registry.list_controls()[0]["playback"]["guardedPlayV1"],
+            true
+        );
+        for missing in ["expectedSeekEpoch", "expectedPausedPositionCs"] {
+            let mut incomplete = command.clone();
+            incomplete.as_object_mut().unwrap().remove(missing);
+            assert!(registry.dispatch(parse(&incomplete)).is_none(), "{missing}");
+        }
+        let mut fake = command.clone();
+        fake["action"] = json!("pause");
+        assert!(registry.dispatch(parse(&fake)).is_none());
+        fake = command.clone();
+        fake["expectedPausedPositionCs"] = json!(-1);
+        assert!(Command::parse(&fake.to_string()).is_none());
+        let pending = registry.dispatch(parse(&command)).unwrap();
+        assert!(registry.dispatch(parse(&command)).is_none());
+        assert!(registry.list_controls()[0]["playback"].is_null());
+        let sent: Value =
+            serde_json::from_str(wire_a.try_recv().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(sent["action"], "play");
+        assert_eq!(sent["expectedPausedPositionCs"], 1200);
+        assert_eq!(sent["expectedSeekEpoch"], 7);
+        registry.resolve(
+            1,
+            10,
+            &json!({"token":A,"requestId":sent["requestId"],"status":"accepted"}),
+        );
+        assert_eq!(pending.await.unwrap(), "accepted");
+        assert!(wire_a.try_recv().is_err() && wire_b.try_recv().is_err());
+        assert_eq!(registry.list_controls()[1]["token"], B);
     }
 
     #[tokio::test]

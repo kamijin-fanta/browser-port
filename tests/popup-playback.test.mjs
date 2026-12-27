@@ -126,7 +126,7 @@ test('native transport requires opt-in, exact tab media and fresh commands', asy
   const results = () => frames.filter(m => m.type === 'video-control-result-v1');
   assert.deepEqual(states(), [{ type: 'video-control-state-v1', playerId: 1,
     token: command.token, currentTime: 5, duration: 90, playbackRate: 1,
-    paused: true, seeking: false, ended: false, seekEpoch: 0 }]);
+    paused: true, seeking: false, ended: false, seekEpoch: 0, guardedPlayV1: true }]);
   ctx.pollPlayback();
   assert.equal(states().length, 1, 'bounded reporting');
   clock += 250;
@@ -160,8 +160,34 @@ test('native transport requires opt-in, exact tab media and fresh commands', asy
   assert.equal(tab.currentTime, 62.5);
   assert.equal(states().at(-1).currentTime, 62.5);
   assert.equal(plays, 0);
-  const pending = ctx.command({ ...command, action: 'play' }, socket);
+  const guarded = { ...command, action: 'play', expectedPausedPositionCs: 6250, expectedSeekEpoch: 4 };
+  for (const invalid of [
+    { ...guarded, expectedSeekEpoch: 0 },
+    { ...guarded, expectedSeekEpoch: undefined },
+    { ...guarded, expectedPausedPositionCs: undefined },
+    { ...guarded, expectedPausedPositionCs: 6251 },
+    { ...guarded, expectedPausedPositionCs: -1 },
+    { ...guarded, action: 'pause' },
+  ]) {
+    await ctx.command(invalid, socket);
+    assert.equal(results().at(-1).status, 'rejected');
+  }
+  for (const [field, value] of [['paused', false], ['seeking', true], ['ended', true],
+    ['playbackRate', 1.04], ['currentTime', 62.52]]) {
+    const previous = tab[field];
+    tab[field] = value;
+    await ctx.command(guarded, socket);
+    assert.equal(results().at(-1).status, 'rejected');
+    tab[field] = previous;
+  }
+  assert.equal(plays, 0, 'guard rejection never touches playback');
+  const accepted = ctx.command(guarded, socket);
   assert.equal(plays, 1);
+  finishPlay();
+  await accepted;
+  assert.equal(results().at(-1).status, 'accepted');
+  const pending = ctx.command({ ...command, action: 'play' }, socket);
+  assert.equal(plays, 2);
   const inFlight = states().length;
   clock += 500; ctx.pollPlayback();
   assert.equal(states().length, inFlight, 'do not sample a pending native command');

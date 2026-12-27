@@ -829,11 +829,22 @@ if (!window.__BrowserPort_listener) {
       || (message.action === 'loop' && (!grant.loopAllowed || !nativePlaybackLoopSupported
         || message.time !== undefined || typeof message.loop !== 'boolean'))
       || (message.action !== 'loop' && message.loop !== undefined)) return;
-    if (message.expectedSeekEpoch !== undefined
-      && (!['seek', 'rate'].includes(message.action)
-        || !Number.isSafeInteger(message.expectedSeekEpoch)
-        || message.expectedSeekEpoch !== grant.seekEpoch
-        || grant.video.seeking || grant.video.ended)) {
+    const guardedPlay = message.action === 'play'
+      && message.expectedPausedPositionCs !== undefined && message.expectedSeekEpoch !== undefined;
+    if ((message.expectedPausedPositionCs !== undefined && !guardedPlay)
+      || (message.expectedSeekEpoch !== undefined
+        && ((!guardedPlay && !['seek', 'rate'].includes(message.action))
+          || !Number.isSafeInteger(message.expectedSeekEpoch)
+          || message.expectedSeekEpoch !== grant.seekEpoch
+          || grant.video.seeking || grant.video.ended))
+      || (guardedPlay && (message.time !== undefined
+        || !Number.isSafeInteger(message.expectedPausedPositionCs)
+        || message.expectedPausedPositionCs < 0 || message.expectedPausedPositionCs > 60480000
+        || !grant.video.paused || !Number.isFinite(grant.video.playbackRate)
+        || Math.abs(grant.video.playbackRate - 1) > 0.000001
+        || !Number.isFinite(grant.video.currentTime) || !Number.isFinite(grant.video.duration)
+        || grant.video.currentTime < 0 || grant.video.currentTime >= grant.video.duration
+        || Math.round(grant.video.currentTime * 100) !== message.expectedPausedPositionCs))) {
       sendJsonMessage({ type: 'video-control-result-v1', playerId: currentPlayerId,
         token: grant.token, requestId: message.requestId, status: 'rejected' });
       return;
@@ -2587,7 +2598,7 @@ if (!window.__BrowserPort_listener) {
       duration: Number.isFinite(video.duration) ? video.duration : null,
       playbackRate: Number.isFinite(video.playbackRate) ? video.playbackRate : null,
       paused: !!video.paused, seeking: !!video.seeking, ended: !!video.ended,
-      seekEpoch: grant.seekEpoch,
+      seekEpoch: grant.seekEpoch, guardedPlayV1: true,
       ...(nativePlaybackLoopSupported && typeof video.loop === 'boolean' ? {loop:video.loop} : {}),
     });
   }

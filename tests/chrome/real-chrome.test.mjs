@@ -1510,7 +1510,22 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
     await assertVideoIdentity();
     await assertB();
     av.drain();
-    await command('play');
+    assert.equal(corrected.guardedPlayV1,true,'both the extension and Agent advertise guarded Play');
+    const guardedPlay=async(epoch,positionCs,expected)=>{
+      const c=await controls(address);
+      try{
+        c.ws.send(JSON.stringify({type:'video-control-v1',playerId:1,
+          generation:grant.generation,token:grant.token,action:'play',
+          expectedSeekEpoch:epoch,expectedPausedPositionCs:positionCs}));
+        assert.equal(JSON.parse((await c.next()).data).status,expected);
+      }finally{c.ws.close();}
+    };
+    const positionCs=Math.round(corrected.currentTime*100);
+    await guardedPlay(returned.seekEpoch,positionCs,'unavailable');
+    await guardedPlay(corrected.seekEpoch,positionCs+1,'unavailable');
+    assert.ok(await a.$eval('video',v=>v.paused),'stale epoch or position cannot resume media');
+    await assertB();
+    await guardedPlay(corrected.seekEpoch,positionCs,'accepted');
     await until(()=>a.$eval('video',v=>!v.paused),'actual A resumed');
     const moving=await until(async()=>{const x=await fixedClock();return x&&!x.paused&&!x.seeking&&x.currentTime>position+0.12&&x;},
       'fresh advancing A clock',5000);
