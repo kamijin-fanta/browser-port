@@ -936,10 +936,10 @@ if (!window.__BrowserPort_listener) {
 
   // Only a bounded watch-page hint from the already captured page.
   // This does not identify the decoded content or establish audio alignment.
-  function currentYoutubePageVideoId() {
-    if (scopedAudioCapturePage !== location.href) return null;
+  function canonicalYoutubePageVideoId(page) {
+    if (typeof page !== 'string') return null;
     try {
-      const url = new URL(location.href);
+      const url = new URL(page);
       if (!['https://www.youtube.com', 'https://youtube.com', 'https://m.youtube.com'].includes(url.origin)
         || url.username || url.password || url.pathname !== '/watch') return null;
       const ids = url.searchParams.getAll('v');
@@ -947,7 +947,30 @@ if (!window.__BrowserPort_listener) {
     } catch { return null; }
   }
 
+  function currentYoutubePageVideoId() {
+    return scopedAudioCapturePage === location.href
+      ? canonicalYoutubePageVideoId(scopedAudioCapturePage) : null;
+  }
+
+  // A same-document history change can arrive without a YouTube event or a
+  // resource replacement. Never keep the previous page ID attached to an
+  // active Watch after observing a different (or invalid) watch-page ID.
+  // Query/fragment edits that preserve the exact ID keep the picture alive.
+  function retireChangedYoutubePage() {
+    if (!captureActive || !currentPlayerId || !scopedAudioCapturePage
+      || scopedAudioCapturePage === location.href) return false;
+    const previous = canonicalYoutubePageVideoId(scopedAudioCapturePage);
+    if (!previous || previous === canonicalYoutubePageVideoId(location.href)) return false;
+    controlMediaId = null;
+    watchMediaKey = null;
+    retireVideoSource();
+    retireAudioSource('youtube-page-changed');
+    if (!recaptureTimer) scheduleRecapture();
+    return true;
+  }
+
   function announceVideoSource() {
+    if (retireChangedYoutubePage()) return;
     if (!currentPlayerId || !captureActive || !videoWatchSupported || !controlMediaId
       || !capturedVideoIsCurrent(videoElement)
       || !webSocket || webSocket.readyState !== WebSocket.OPEN
@@ -1362,7 +1385,7 @@ if (!window.__BrowserPort_listener) {
     encoder = instance;
 
     const config = await selectEncoderConfig(video, current);
-    if (!current() || !config || instance.state === 'closed') return;
+    if (!current() || !config || instance.state === 'closed' || retireChangedYoutubePage()) return;
     instance.configure(config);
     activeEncoderConfig = config;
     currentCodec = typeof config.codec === 'string' ? config.codec : null;
@@ -1530,6 +1553,7 @@ if (!window.__BrowserPort_listener) {
   }
 
   function handleEncodedChunk(chunk, metadata) {
+    if (retireChangedYoutubePage()) return;
     if (!webSocket || webSocket.readyState !== WebSocket.OPEN) return;
     // An encoder may deliver an already queued callback before the DOM's
     // recapture timer runs. Retire the old video watch before more packets.
@@ -2554,6 +2578,7 @@ if (!window.__BrowserPort_listener) {
   }
 
   function reportPlayback(force) {
+    if (retireChangedYoutubePage()) return;
     if (nativeGrant && !isNativeGrantCurrent(nativeGrant)) clearNativeGrant();
     if (audioScope && !scopedAudioMediaIsCurrent(audioScope)) retireAudioSource('scope-no-longer-current');
     if (!currentPlayerId || !controlMediaId || !capturedVideoIsCurrent(videoElement)

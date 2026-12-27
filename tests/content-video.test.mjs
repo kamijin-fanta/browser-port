@@ -503,7 +503,58 @@ test('only the captured canonical YouTube watch page contributes an exact ID, ne
   delayed.optIn();
   const msg = delayed.sent.filter(s => typeof s === 'string')
     .map(JSON.parse).find(m => m.type === 'video-source-v1' && m.state === 'start');
-  assert.ok(msg && !Object.hasOwn(msg, 'youtubePageVideoId'));
+  assert.equal(msg, undefined, 'a delayed old encoder must not announce after the page changes');
+  assert.equal(delayed.timers.size, 1);
   delayed.retire();
   assert.equal((await start(delayed)).youtubePageVideoId, other);
+});
+
+test('a silent change to another YouTube page retires the exact old Watch on frame or heartbeat', async () => {
+  const oldId = 'Abc123DEF_-', newId = 'XYZ012abc_-';
+  const page = id => 'https://www.youtube.com/watch?v=' + id;
+  const chunk = { byteLength: 1, copyTo: dest => dest.set([1]), type: 'key', timestamp: 42 };
+  const events = f => f.sent.filter(p => typeof p === 'string').map(JSON.parse)
+    .filter(m => m.type === 'video-source-v1').map(m => [m.playerId,m.state,m.youtubePageVideoId]);
+  const pictures = f => f.sent.filter(p => typeof p !== 'string').length;
+  const start = async (f, player) => {
+    const ready = f.begin(player, 320);
+    f.checks.at(-1)();
+    await ready;
+    f.optIn();
+  };
+  for (const [trigger, changedPage] of [
+    ['frame', page(newId)], ['heartbeat', page(newId)], ['announcement', page(newId)],
+    ['heartbeat', 'https://www.youtube.com/'], ['frame', page(oldId) + '&v=' + newId],
+  ]) {
+    const a = encoderFixture(page(oldId)), b = encoderFixture(page(newId));
+    await start(a, 1);
+    await start(b, 2);
+    a.encoders[0].output(chunk);
+    // Changing only a query parameter on the same video ID must not
+    // cause the on-air picture to stop.
+    a.navigate(page(oldId) + '&t=12');
+    a.report();
+    a.encoders[0].output(chunk);
+    assert.deepEqual(events(a), [[1,'start',oldId]]);
+    assert.equal(pictures(a),2);
+    a.navigate(changedPage); // no yt-navigate-* event, no DOM replacement
+    if (trigger === 'frame') a.encoders[0].output(chunk);
+    else if (trigger === 'heartbeat') a.report();
+    else a.optIn();
+    assert.deepEqual(events(a), [[1,'start',oldId],[1,'stop',undefined]],trigger);
+    assert.equal(pictures(a),2);
+    assert.equal(a.timers.size,1);
+    // Returning to the same URL cannot revive an already retired encoder.
+    a.navigate(page(oldId));
+    a.optIn();
+    a.encoders[0].output(chunk);
+    a.report();
+    assert.equal(pictures(a),2);
+    assert.equal(events(a).length,2);
+    assert.equal(a.timers.size,1);
+    b.encoders[0].output(chunk);
+    b.report();
+    assert.deepEqual(events(b),[[2,'start',newId]]);
+    assert.equal(pictures(b),1);
+  }
 });
