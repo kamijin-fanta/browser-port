@@ -21,9 +21,10 @@ const CAPACITY: usize = 16;
 const CHOOSE: Duration = Duration::from_secs(30);
 const SEND: Duration = Duration::from_millis(250);
 const MAX_WATCH: Duration = Duration::from_secs(22);
-// An explicit paired 31-second capture may need a short startup margin.
-// Never extend legacy binds, accept arbitrary durations, or renew a watch.
+// Explicit 31- and 63-second captures have the same seven-second
+// startup margin as the legacy watch. No arbitrary duration or renewal.
 const MAX_PAIR_WATCH: Duration = Duration::from_secs(38);
+const MAX_LONG_WATCH: Duration = Duration::from_secs(70);
 const PCM_GAP: Duration = Duration::from_millis(1500);
 
 pub(crate) struct Registry {
@@ -229,6 +230,7 @@ fn valid_pcm(bytes: &[u8]) -> bool {
 enum WatchMode {
     Single,
     Pair,
+    Long,
 }
 
 impl WatchMode {
@@ -236,6 +238,15 @@ impl WatchMode {
         match self {
             Self::Single => MAX_WATCH,
             Self::Pair => MAX_PAIR_WATCH,
+            Self::Long => MAX_LONG_WATCH,
+        }
+    }
+
+    fn capture_seconds(self) -> Option<u32> {
+        match self {
+            Self::Single => None,
+            Self::Pair => Some(31),
+            Self::Long => Some(63),
         }
     }
 }
@@ -254,6 +265,9 @@ fn reviewed_request<'a>(choice: &'a Value, list: &[Value]) -> Option<(u32, &'a s
         Some(value) if value.as_u64() == Some(31) && row["mediaIdentity"].is_string() => {
             WatchMode::Pair
         }
+        Some(value) if value.as_u64() == Some(63) && row["mediaIdentity"].is_string() => {
+            WatchMode::Long
+        }
         _ => return None,
     };
     Some((player, generation, mode))
@@ -267,7 +281,7 @@ pub(crate) async fn serve(
         let registry = registry.read().await;
         (registry.list(), registry.instance().to_owned())
     };
-    let hello = json!({"type":"audio-sources-v1","protocolVersion":PROTOCOL_VERSION,"instance":instance,"pairedCaptureV1":true,"sources":list});
+    let hello = json!({"type":"audio-sources-v1","protocolVersion":PROTOCOL_VERSION,"instance":instance,"pairedCaptureV1":true,"longCaptureV1":true,"sources":list});
     timeout(SEND, ws.send(Message::Text(hello.to_string().into()))).await??;
     let choice = match timeout(CHOOSE, ws.next()).await {
         Ok(Some(Ok(Message::Text(text)))) if text.len() <= 256 => {
@@ -293,8 +307,8 @@ pub(crate) async fn serve(
         return Ok(());
     };
     let mut bound = json!({"type":"audio-bound-v1","playerId":player,"generation":generation});
-    if mode == WatchMode::Pair {
-        bound["captureSeconds"] = json!(31);
+    if let Some(seconds) = mode.capture_seconds() {
+        bound["captureSeconds"] = json!(seconds);
     }
     timeout(SEND, ws.send(Message::Text(bound.to_string().into()))).await??;
     let end = Instant::now() + mode.limit();
@@ -365,11 +379,23 @@ mod tests {
         );
         assert_eq!(WatchMode::Pair.limit(), Duration::from_secs(38));
         assert!(reviewed_request(&choice, &[json!({"playerId":1,"generation":"1"})]).is_none());
+        choice["captureSeconds"] = json!(63);
+        assert_eq!(
+            reviewed_request(&choice, &list),
+            Some((1, "1", WatchMode::Long))
+        );
+        assert_eq!(WatchMode::Long.limit(), Duration::from_secs(70));
+        assert_eq!(WatchMode::Long.capture_seconds(), Some(63));
+        assert!(reviewed_request(&choice, &[json!({"playerId":1,"generation":"1"})]).is_none());
         for invalid in [
             json!(0),
             json!(15),
             json!(30),
             json!(32),
+            json!(62),
+            json!(64),
+            json!("63"),
+            json!(63.5),
             json!(9999),
             json!("31"),
             json!(null),
@@ -378,7 +404,7 @@ mod tests {
             choice["captureSeconds"] = invalid;
             assert!(reviewed_request(&choice, &list).is_none());
         }
-        choice["captureSeconds"] = json!(31);
+        choice["captureSeconds"] = json!(63);
         choice["generation"] = json!("2");
         assert!(reviewed_request(&choice, &list).is_none());
     }
@@ -514,6 +540,7 @@ mod tests {
             serde_json::from_str(receive(&mut listen).await.to_text().unwrap()).unwrap();
         assert_eq!(list["type"], "audio-sources-v1");
         assert_eq!(list["pairedCaptureV1"], true);
+        assert_eq!(list["longCaptureV1"], true);
         assert_eq!(list["sources"].as_array().unwrap().len(), 2);
         let choice = json!({"type":"audio-bind-v1","playerId":1,"generation":list["sources"][0]["generation"]});
         send(&mut listen, choice.clone()).await;
@@ -531,6 +558,24 @@ mod tests {
         assert_eq!(pair_bound["type"], "audio-bound-v1");
         assert_eq!(pair_bound["captureSeconds"], 31);
         assert_eq!(pair_bound["generation"], bound["generation"]);
+        let (mut long, _) = connect_async(&endpoint).await.unwrap();
+        let _: Value = serde_json::from_str(receive(&mut long).await.to_text().unwrap()).unwrap();
+        let mut long_choice = choice.clone();
+        long_choice["captureSeconds"] = json!(63);
+        send(&mut long, long_choice.clone()).await;
+        let long_bound: Value =
+            serde_json::from_str(receive(&mut long).await.to_text().unwrap()).unwrap();
+        assert_eq!(long_bound["type"], "audio-bound-v1");
+        assert_eq!(long_bound["captureSeconds"], 63);
+        assert_eq!(long_bound["generation"], bound["generation"]);
+        let (mut other, _) = connect_async(&endpoint).await.unwrap();
+        let _: Value = serde_json::from_str(receive(&mut other).await.to_text().unwrap()).unwrap();
+        let other_choice = json!({"type":"audio-bind-v1","playerId":2,
+            "generation":list["sources"][1]["generation"],"captureSeconds":63});
+        send(&mut other, other_choice).await;
+        let other_bound: Value =
+            serde_json::from_str(receive(&mut other).await.to_text().unwrap()).unwrap();
+        assert_eq!(other_bound["captureSeconds"], 63);
         b.send(Message::Binary(pcm(1, 1.0).into())).await.unwrap();
         b.send(Message::Binary(pcm(2, 1.0).into())).await.unwrap();
         pong(&mut b).await;
@@ -552,6 +597,9 @@ mod tests {
             receive(&mut paired).await.into_data().as_ref(),
             pcm(1, 0.25)
         );
+        assert_eq!(receive(&mut long).await, clock);
+        assert_eq!(receive(&mut long).await.into_data().as_ref(), pcm(1, 0.25));
+        assert_eq!(receive(&mut other).await.into_data().as_ref(), pcm(2, 1.0));
         let (mut stale, _) = connect_async(&endpoint).await.unwrap();
         let _ = receive(&mut stale).await;
         send(&mut a, announce(1)).await;
@@ -559,7 +607,11 @@ mod tests {
         a.send(Message::Binary(pcm(1, -0.25).into())).await.unwrap();
         assert!(receive(&mut listen).await.is_close());
         assert!(receive(&mut paired).await.is_close());
-        send(&mut stale, choice).await;
+        assert!(receive(&mut long).await.is_close());
+        b.send(Message::Binary(pcm(2, -0.5).into())).await.unwrap();
+        assert_eq!(receive(&mut other).await.into_data().as_ref(), pcm(2, -0.5));
+        // A subsequent bind is still not permission to follow a new source.
+        send(&mut stale, long_choice).await;
         let ended: Value =
             serde_json::from_str(receive(&mut stale).await.to_text().unwrap()).unwrap();
         assert_eq!(ended["type"], "audio-ended-v1");

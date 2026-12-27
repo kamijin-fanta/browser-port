@@ -678,7 +678,7 @@ function realSocket(address) {
   };
 }
 
-async function nativeWatch(endpoint, kind, player) {
+async function nativeWatch(endpoint, kind, player, captureSeconds) {
   const untilBoth = async () => {
     const socket = realSocket(endpoint);
     const offer = await socket.next();
@@ -688,9 +688,13 @@ async function nativeWatch(endpoint, kind, player) {
     if (list.sources.length !== 2) { socket.ws.close(); return null; }
     const source = list.sources.find(x => x.playerId === player);
     assert.ok(source);
-    socket.ws.send(JSON.stringify({ type: kind + '-bind-v1', playerId: player, generation: source.generation }));
+    if (captureSeconds===63) assert.equal(list.longCaptureV1,true);
+    if (captureSeconds===31) assert.equal(list.pairedCaptureV1,true);
+    socket.ws.send(JSON.stringify({ type: kind + '-bind-v1', playerId: player, generation: source.generation,
+      ...(captureSeconds===undefined?{}:{captureSeconds}) }));
     const bound = JSON.parse((await socket.next()).data);
     assert.equal(bound.type, kind + '-bound-v1');
+    if (captureSeconds!==undefined) assert.equal(bound.captureSeconds,captureSeconds);
     return Object.assign(socket, { source, instance: list.instance });
   };
   return until(untilBoth, 'two native watch sources');
@@ -989,4 +993,70 @@ test('unknown sender metrics stay null, measured zero stays zero, and assignment
   assert.equal(current[1].stats.fps,0);
   assert.equal(current[1].stats.bitrate,0);
   assert.equal(current[2].stats.fps,30);
+});
+
+// Actual local Agent, real wall clock, synthetic publishers. No browser
+// permissions, real music, video, or hardware are involved in this test.
+test('63-second Audio Watch survives the legacy limit and retires exactly one generation', {
+  skip: !process.env.BROWSER_PORT_RELAY_AGENT || process.env.BROWSER_PORT_LONG_WATCH !== '1',
+  timeout: 85000,
+}, async t => {
+  const address=await startRealAgent(t);
+  const {a,b}=await realPublishers(t,address);
+  const endpoint=address+'/audio-watch-v1';
+  const longA=await nativeWatch(endpoint,'audio',1,63);
+  const longB=await nativeWatch(endpoint,'audio',2,63);
+  const pairB=await nativeWatch(endpoint,'audio',2,31);
+  t.after(()=>[longA,longB,pairB].forEach(w=>w.ws.close()));
+  const meters=[longA,longB,pairB].map((w,i)=>{
+    const state={count:0,wrong:false};
+    w.consume(raw=>{
+      if(!(raw instanceof ArrayBuffer)) return;
+      const data=Buffer.from(raw), player=i===0?1:2;
+      const expected=8_000_000n+BigInt(state.count)*250_000n;
+      if(data.readUInt32LE(4)!==player || data.readBigUInt64LE(8)!==expected ||
+        data.readUInt32LE(20)!==16000 || data.readUInt16LE(26)!==4000 ||
+        data.readFloatLE(28)!==(i===0?0.25:-0.25)) state.wrong=true;
+      state.count++;
+    });
+    return state;
+  });
+  const packet=(player,stamp,level)=>{
+    const data=Buffer.alloc(28+4000*4);
+    data[0]=2;data[1]=1;data.writeUInt32LE(player,4);data.writeBigUInt64LE(stamp,8);
+    data.writeUInt32LE(data.length-20,16);data.writeUInt32LE(16000,20);
+    data.writeUInt16LE(1,24);data.writeUInt16LE(4000,26);
+    for(let n=0;n<4000;n++) data.writeFloatLE(level,28+n*4);
+    return Array.from(data);
+  };
+  const play=(ctx,player,stamp)=>ctx.text({type:'playback',playerId:player,
+    currentTime:Number(stamp)/1e6,duration:120,playbackRate:1,paused:false,seeking:false});
+  const origin=performance.now();
+  // Keep sending B past both limits. The long A scope is replaced after
+  // 34s; the B scope must neither close with A nor follow the paired limit.
+  for(let n=0;n<286;n++){
+    const remaining=origin+n*250-performance.now();
+    if(remaining>0) await new Promise(r=>setTimeout(r,remaining));
+    const stamp=8_000_000n+BigInt(n)*250_000n;
+    if(n===136){
+      a.text({type:'audio-source-v1',state:'start',playerId:1,title:'Replacement',
+        mediaKey:'aabbccdd-1111-4444-8888-123456789abd'});
+    }
+    play(a,1,stamp);play(b,2,stamp);
+    a.binary(packet(1,stamp,n<136?0.25:0.75));b.binary(packet(2,stamp,-0.25));
+    if(n===160){
+      assert.ok(longA.closed() && pairB.closed(),'A generation and paired B must retire');
+      assert.ok(!longB.closed(),'the 63s Watch must survive both independent ends');
+    }
+    if(n===251){
+      await until(()=>meters[1].count>=252,'63 seconds of exact B PCM');
+      assert.ok(!longB.closed(),'no early close at the requested sample count');
+    }
+  }
+  await until(()=>longB.closed(),'70-second hard limit',2500);
+  assert.ok(meters.every(m=>!m.wrong),'no cross-player, duplicate, skipped or stale PCM');
+  assert.equal(meters[0].count,136,'A never follows its replacement');
+  assert.ok(meters[2].count>=124 && meters[2].count<=152,'31s remains bounded by 38s');
+  assert.ok(meters[1].count>=252 && meters[1].count<=280,'63s remains bounded by 70s');
+  t.diagnostic('Exact synthetic PCM accepted (A, B, paired B) in seconds: '+JSON.stringify(meters.map(m=>m.count/4)));
 });

@@ -44,7 +44,7 @@ const audioProbePath = process.env.BROWSER_PORT_CHROME_PROBE_AUDIO_PATH || 'defa
 assert.ok(['default','webaudio','track-buffer32'].includes(audioProbePath));
 assert.ok(clockProbe || audioProbePath==='default','alternate capture path is fixture-only');
 const audioProbeSeconds=Number(process.env.BROWSER_PORT_CHROME_PROBE_SECONDS || '17');
-assert.ok([17,35].includes(audioProbeSeconds),'bounded continuity probe length');
+assert.ok([17,35,67].includes(audioProbeSeconds),'bounded continuity probe length');
 assert.ok(clockProbe || audioProbeSeconds===17,'long capture is fixture-only');
 const fingerprintProbe=process.env.BROWSER_PORT_CHROME_FINGERPRINT_PROBE==='1';
 assert.ok(!fingerprintProbe||(clockProbe&&audioProbePath==='default'),'waveform diagnostics use the isolated normal track path');
@@ -387,7 +387,7 @@ async function sourceList(address, kind) {
     return list;
   } finally { socket.ws.close(); }
 }
-async function watch(address, kind, player, {allowRebind=false,pair=false}={}) {
+async function watch(address, kind, player, {allowRebind=false,pair=false,long=false}={}) {
   const socket = nativeSocket(address + '/' + kind + '-watch-v1');
   let keep=false;
   try {
@@ -396,19 +396,20 @@ async function watch(address, kind, player, {allowRebind=false,pair=false}={}) {
     const source = list.sources.find(x=>x.playerId===player);
     if(!source && allowRebind) return null;
     assert.ok(source, kind + ' source missing for ' + player);
-    if(pair){
+    assert.ok(!(pair&&long),'only one explicit capture duration');
+    const seconds=long?63:pair?31:undefined;
+    if(seconds!==undefined){
       assert.equal(kind,'audio');
-      assert.equal(list.pairedCaptureV1,true,'Agent must explicitly support paired capture');
-      assert.ok(source.mediaIdentity,'paired capture requires correlated media');
+      assert.equal(long?list.longCaptureV1:list.pairedCaptureV1,true,'Agent must explicitly support the requested capture');
+      assert.ok(source.mediaIdentity,'extended capture requires correlated media');
     }
     socket.ws.send(JSON.stringify({type:kind+'-bind-v1',playerId:player,generation:source.generation,
-      ...(pair?{captureSeconds:31}:{})}));
+      ...(seconds!==undefined?{captureSeconds:seconds}:{})}));
     const bound = JSON.parse((await socket.next()).data);
     if(allowRebind && bound.type===kind+'-ended-v1' && bound.reason==='selection no longer available') return null;
     assert.equal(bound.type, kind+'-bound-v1');
     assert.equal(bound.generation,source.generation);
-    if(pair) assert.equal(bound.captureSeconds,31,'Agent must confirm the requested bounded watch');
-    else assert.equal(bound.captureSeconds,undefined);
+    assert.equal(bound.captureSeconds,seconds,'Agent must confirm the requested bounded watch');
     keep=true;
     return {...socket, source, instance:list.instance};
   } finally {
@@ -474,7 +475,7 @@ async function measureFixedAudio(t,address,label,changeFocus){
   const taps=[];
   try {
     for(const player of [1,2]){
-      const tap=await until(()=>watch(address,'audio',player,{allowRebind:true,pair:audioProbeSeconds===35}),
+      const tap=await until(()=>watch(address,'audio',player,{allowRebind:true,pair:audioProbeSeconds===35,long:audioProbeSeconds===67}),
         label+' initial PCM bind for deck '+player);
       taps.push(tap);
     }
@@ -509,9 +510,10 @@ async function measureFixedAudio(t,address,label,changeFocus){
     }));
     assert.ok(toneSeen.every(Boolean),label+' must contain the expected non-silent PCM on both decks');
     t.diagnostic(label+' '+audioProbeSeconds+'s, fixed generations: '+JSON.stringify(result));
-    if(audioProbeSeconds===35){
-      const ready=result.every(row=>row.sameGeneration&&!row.closed&&row.longestSec>=31&&row.gaps===0);
-      t.diagnostic(label+' 31s pair-ready A/B: '+ready);
+    if(audioProbeSeconds===35 || audioProbeSeconds===67){
+      const requested=audioProbeSeconds===67?63:31;
+      const ready=result.every(row=>row.sameGeneration&&!row.closed&&row.longestSec>=requested&&row.gaps===0);
+      t.diagnostic(label+' '+requested+'s '+(requested===31?'pair-ready':'continuous-ready')+' A/B: '+ready);
     }
     if(changeFocus) assert.equal(nextFocus,4);
   } finally { taps.forEach(tap=>tap.ws.close()); }
@@ -675,7 +677,7 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
   assert.equal(manifest.host_permissions,undefined);
   assert.equal(manifest.content_scripts,undefined);
   const media={}, fingerprintReference=[];
-  const mediaSeconds=hdCadenceProbe?40:clockProbe&&audioProbeSeconds===35?120:90;
+  const mediaSeconds=hdCadenceProbe?40:clockProbe&&audioProbeSeconds>17?120:90;
   for(const [deck,hz] of [['A',440],['B',880],...(crossTabProbe?[['C',660]]:[])]){
     const path=join(dir,deck+'.mp4');
     const audio=fingerprintProbe
@@ -1755,10 +1757,12 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
           new Promise((_,reject)=>{timeout=setTimeout(()=>reject(new Error('Tab activation timed out')),4000);})]);
       } finally {clearTimeout(timeout);}
     };
-    for(const [label,focus] of [
-      ['Stationary foreground B',null],
-      ['Four A/B tab focus changes',boundedFocus],
-    ]){
+    // A 67-second run is one stationary, same-generation diagnostic.
+    // Do not accidentally schedule two long watches or rebind on loss.
+    const trials=audioProbeSeconds===67
+      ? [['Stationary foreground B',null]]
+      : [['Stationary foreground B',null],['Four A/B tab focus changes',boundedFocus]];
+    for(const [label,focus] of trials){
       if(focus===null){
         // Startup is itself an experimental outcome. Keep the default
         // transport acceptance strict and record a bounded no-start result.

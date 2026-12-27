@@ -101,7 +101,16 @@ and waits for an exact `audio-bound-v1` reply. The connection then carries
 canonical audio PCM packets and scoped `playback` clock reports with
 `currentTime`, `duration`, `playbackRate`, `paused`, `seeking` and
 `playerId`, without other tab metadata. The stream is bounded to 22 seconds
-per bind, ends if PCM is missing or the reader lags, and ends permanently
+per legacy bind. For correlated media only, an explicit request with
+`captureSeconds:31` is supported when the list advertises
+`pairedCaptureV1:true` (38 s hard watch limit). The new
+`longCaptureV1:true` negotiates exactly `captureSeconds:63` (70 s hard
+watch limit); the bound reply echoes the requested duration. The longer
+scope is one selected socket and generation, never a renewal or a fallback.
+It enables a continuous PCM comparison without joining separate watches.
+Client sample-clock continuity still has to be verified; a positive bind is
+not proof of a complete capture. Every mode ends if PCM is missing or the
+reader lags, and ends permanently
 on interruption, replacement or disconnect. Select afresh after an end;
 never reuse the previous capture. Audio timestamps are still estimates,
 not calibrated sample clocks. If a captured audio track is removed or
@@ -112,3 +121,9 @@ it does not change the video watch, playback permission or another deck.
 A missing previously selected track never falls back to the old audio
 graph. This does not join audio across the change or relax sample-clock
 continuity. The legacy protocol is unchanged.
+
+The synthetic Chrome clock probe accepts a 67-second stationary diagnostic (`BROWSER_PORT_CHROME_CLOCK_PROBE=1 BROWSER_PORT_CHROME_PROBE_SECONDS=67`) for the negotiated 63-second Watch on A/B. It reports continuity and generation without reconnecting; a negative readiness result is not a successful match.
+
+The paced loopback Agent regression uses synthetic PCM only: replacement
+ends A at 34 s, the legacy paired B watch ends at 38 s, and the continuous
+B watch receives exact uninterrupted samples through its 70 s hard limit.
