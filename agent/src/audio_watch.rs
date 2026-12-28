@@ -21,10 +21,16 @@ const CAPACITY: usize = 16;
 const CHOOSE: Duration = Duration::from_secs(30);
 const SEND: Duration = Duration::from_millis(250);
 const MAX_WATCH: Duration = Duration::from_secs(22);
-// Explicit 31- and 63-second captures have the same seven-second
-// startup margin as the legacy watch. No arbitrary duration or renewal.
+// Explicit captures have the same seven-second startup margin as the
+// legacy watch. The separately negotiated continuous mode is bounded,
+// with no renewal, transport, or fallback to a different source.
 const MAX_PAIR_WATCH: Duration = Duration::from_secs(38);
 const MAX_LONG_WATCH: Duration = Duration::from_secs(70);
+const CONTINUOUS_MIN_SECONDS: u32 = 60;
+const CONTINUOUS_MAX_SECONDS: u32 = 383;
+const CONTINUOUS_MARGIN_SECONDS: u64 = 7;
+const CONTINUOUS_BIND: &str = "audio-bind-continuous-v1";
+const CONTINUOUS_BOUND: &str = "audio-bound-continuous-v1";
 const PCM_GAP: Duration = Duration::from_millis(1500);
 
 pub(crate) struct Registry {
@@ -231,6 +237,7 @@ enum WatchMode {
     Single,
     Pair,
     Long,
+    Continuous(u32),
 }
 
 impl WatchMode {
@@ -239,6 +246,9 @@ impl WatchMode {
             Self::Single => MAX_WATCH,
             Self::Pair => MAX_PAIR_WATCH,
             Self::Long => MAX_LONG_WATCH,
+            Self::Continuous(seconds) => {
+                Duration::from_secs(u64::from(seconds) + CONTINUOUS_MARGIN_SECONDS)
+            }
         }
     }
 
@@ -247,12 +257,14 @@ impl WatchMode {
             Self::Single => None,
             Self::Pair => Some(31),
             Self::Long => Some(63),
+            Self::Continuous(seconds) => Some(seconds),
         }
     }
 }
 
 fn reviewed_request<'a>(choice: &'a Value, list: &[Value]) -> Option<(u32, &'a str, WatchMode)> {
-    if choice["type"] != "audio-bind-v1" {
+    let kind = choice["type"].as_str()?;
+    if kind != "audio-bind-v1" && kind != CONTINUOUS_BIND {
         return None;
     }
     let player = u32::try_from(choice["playerId"].as_u64()?).ok()?;
@@ -260,6 +272,18 @@ fn reviewed_request<'a>(choice: &'a Value, list: &[Value]) -> Option<(u32, &'a s
     let row = list
         .iter()
         .find(|row| row["playerId"] == player && row["generation"] == generation)?;
+    if kind == CONTINUOUS_BIND {
+        // A new message type prevents an older Agent from silently
+        // interpreting the request as a legacy single or 63-second bind.
+        let seconds = u32::try_from(choice["captureSeconds"].as_u64()?).ok()?;
+        let reviewed_identity = row["mediaIdentity"].as_str()?;
+        if !(CONTINUOUS_MIN_SECONDS..=CONTINUOUS_MAX_SECONDS).contains(&seconds)
+            || choice["mediaIdentity"].as_str() != Some(reviewed_identity)
+        {
+            return None;
+        }
+        return Some((player, generation, WatchMode::Continuous(seconds)));
+    }
     let mode = match choice.get("captureSeconds") {
         None => WatchMode::Single,
         Some(value) if value.as_u64() == Some(31) && row["mediaIdentity"].is_string() => {
@@ -281,7 +305,9 @@ pub(crate) async fn serve(
         let registry = registry.read().await;
         (registry.list(), registry.instance().to_owned())
     };
-    let hello = json!({"type":"audio-sources-v1","protocolVersion":PROTOCOL_VERSION,"instance":instance,"pairedCaptureV1":true,"longCaptureV1":true,"sources":list});
+    let hello = json!({"type":"audio-sources-v1","protocolVersion":PROTOCOL_VERSION,"instance":instance,"pairedCaptureV1":true,"longCaptureV1":true,
+        "continuousCaptureV1":{"minSeconds":CONTINUOUS_MIN_SECONDS,"maxSeconds":CONTINUOUS_MAX_SECONDS},
+        "sources":list});
     timeout(SEND, ws.send(Message::Text(hello.to_string().into()))).await??;
     let choice = match timeout(CHOOSE, ws.next()).await {
         Ok(Some(Ok(Message::Text(text)))) if text.len() <= 256 => {
@@ -307,6 +333,12 @@ pub(crate) async fn serve(
         return Ok(());
     };
     let mut bound = json!({"type":"audio-bound-v1","playerId":player,"generation":generation});
+    if matches!(mode, WatchMode::Continuous(_)) {
+        // Echo the exact identity the client reviewed. The immutable
+        // generation selected above pins it until the socket ends.
+        bound["type"] = json!(CONTINUOUS_BOUND);
+        bound["mediaIdentity"] = choice.as_ref().unwrap()["mediaIdentity"].clone();
+    }
     if let Some(seconds) = mode.capture_seconds() {
         bound["captureSeconds"] = json!(seconds);
     }
@@ -407,6 +439,55 @@ mod tests {
         choice["captureSeconds"] = json!(63);
         choice["generation"] = json!("2");
         assert!(reviewed_request(&choice, &list).is_none());
+    }
+
+    #[test]
+    fn continuous_watch_has_separate_exact_media_and_duration_negotiation() {
+        let source = json!({"playerId":1,"generation":"8","mediaIdentity":"1:reviewed"});
+        let list = [source.clone()];
+        let mut choice = json!({"type":CONTINUOUS_BIND,"playerId":1,"generation":"8",
+            "mediaIdentity":"1:reviewed","captureSeconds":60});
+        for seconds in [60, 63, 127, 191, 383] {
+            choice["captureSeconds"] = json!(seconds);
+            let mode = WatchMode::Continuous(seconds);
+            assert_eq!(reviewed_request(&choice, &list), Some((1, "8", mode)));
+            assert_eq!(mode.capture_seconds(), Some(seconds));
+            assert_eq!(mode.limit(), Duration::from_secs(u64::from(seconds) + 7));
+        }
+        for invalid in [
+            json!(0),
+            json!(31),
+            json!(59),
+            json!(384),
+            json!(700),
+            json!("191"),
+            json!(191.5),
+            json!(null),
+            json!(u64::MAX),
+        ] {
+            choice["captureSeconds"] = invalid;
+            assert!(reviewed_request(&choice, &list).is_none());
+        }
+        choice["captureSeconds"] = json!(191);
+        assert!(reviewed_request(&choice, &[json!({"playerId":1,"generation":"8"})]).is_none());
+        choice["mediaIdentity"] = json!("1:other");
+        assert!(reviewed_request(&choice, &list).is_none());
+        choice["mediaIdentity"] = json!("1:reviewed");
+        choice["generation"] = json!("9");
+        assert!(reviewed_request(&choice, &list).is_none());
+        choice["generation"] = json!("8");
+        choice["playerId"] = json!(2);
+        assert!(reviewed_request(&choice, &list).is_none());
+        choice["playerId"] = json!(1);
+        // No old message type may request an arbitrary duration.
+        choice["type"] = json!("audio-bind-v1");
+        assert!(reviewed_request(&choice, &list).is_none());
+        // Explicit legacy 63-second mode remains unchanged.
+        choice["captureSeconds"] = json!(63);
+        assert_eq!(
+            reviewed_request(&choice, &list),
+            Some((1, "8", WatchMode::Long))
+        );
     }
 
     #[tokio::test]
@@ -541,6 +622,10 @@ mod tests {
         assert_eq!(list["type"], "audio-sources-v1");
         assert_eq!(list["pairedCaptureV1"], true);
         assert_eq!(list["longCaptureV1"], true);
+        assert_eq!(
+            list["continuousCaptureV1"],
+            json!({"minSeconds":60,"maxSeconds":383})
+        );
         assert_eq!(list["sources"].as_array().unwrap().len(), 2);
         let choice = json!({"type":"audio-bind-v1","playerId":1,"generation":list["sources"][0]["generation"]});
         send(&mut listen, choice.clone()).await;
@@ -568,6 +653,28 @@ mod tests {
         assert_eq!(long_bound["type"], "audio-bound-v1");
         assert_eq!(long_bound["captureSeconds"], 63);
         assert_eq!(long_bound["generation"], bound["generation"]);
+        let (mut continuous, _) = connect_async(&endpoint).await.unwrap();
+        let _ = receive(&mut continuous).await;
+        let mut full_choice = choice.clone();
+        full_choice["type"] = json!(CONTINUOUS_BIND);
+        full_choice["captureSeconds"] = json!(383);
+        full_choice["mediaIdentity"] = list["sources"][0]["mediaIdentity"].clone();
+        send(&mut continuous, full_choice.clone()).await;
+        let full_bound: Value =
+            serde_json::from_str(receive(&mut continuous).await.to_text().unwrap()).unwrap();
+        assert_eq!(full_bound["type"], CONTINUOUS_BOUND);
+        assert_eq!(full_bound["captureSeconds"], 383);
+        assert_eq!(full_bound["generation"], bound["generation"]);
+        assert_eq!(full_bound["mediaIdentity"], full_choice["mediaIdentity"]);
+        let (mut wrong_identity, _) = connect_async(&endpoint).await.unwrap();
+        let _ = receive(&mut wrong_identity).await;
+        let mut wrong_choice = full_choice;
+        wrong_choice["mediaIdentity"] = list["sources"][1]["mediaIdentity"].clone();
+        send(&mut wrong_identity, wrong_choice).await;
+        let denied: Value =
+            serde_json::from_str(receive(&mut wrong_identity).await.to_text().unwrap()).unwrap();
+        assert_eq!(denied["type"], "audio-ended-v1");
+
         let (mut other, _) = connect_async(&endpoint).await.unwrap();
         let _: Value = serde_json::from_str(receive(&mut other).await.to_text().unwrap()).unwrap();
         let other_choice = json!({"type":"audio-bind-v1","playerId":2,
@@ -597,6 +704,11 @@ mod tests {
             receive(&mut paired).await.into_data().as_ref(),
             pcm(1, 0.25)
         );
+        assert_eq!(receive(&mut continuous).await, clock);
+        assert_eq!(
+            receive(&mut continuous).await.into_data().as_ref(),
+            pcm(1, 0.25)
+        );
         assert_eq!(receive(&mut long).await, clock);
         assert_eq!(receive(&mut long).await.into_data().as_ref(), pcm(1, 0.25));
         assert_eq!(receive(&mut other).await.into_data().as_ref(), pcm(2, 1.0));
@@ -608,6 +720,7 @@ mod tests {
         assert!(receive(&mut listen).await.is_close());
         assert!(receive(&mut paired).await.is_close());
         assert!(receive(&mut long).await.is_close());
+        assert!(receive(&mut continuous).await.is_close());
         b.send(Message::Binary(pcm(2, -0.5).into())).await.unwrap();
         assert_eq!(receive(&mut other).await.into_data().as_ref(), pcm(2, -0.5));
         // A subsequent bind is still not permission to follow a new source.

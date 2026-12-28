@@ -108,6 +108,21 @@ per legacy bind. For correlated media only, an explicit request with
 watch limit); the bound reply echoes the requested duration. The longer
 scope is one selected socket and generation, never a renewal or a fallback.
 It enables a continuous PCM comparison without joining separate watches.
+For a single longer receipt, the optional list capability
+`continuousCaptureV1:{"minSeconds":60,"maxSeconds":383}` uses a separate
+`audio-bind-continuous-v1` message with the selected `playerId`,
+`generation`, exact listed `mediaIdentity`, and integer `captureSeconds`
+in that range. The response must be `audio-bound-continuous-v1` and echo
+all four fields. Older Agents reject the new message type; clients must
+not downgrade or renew the Watch. The fixed hard lifetime is the
+requested duration plus seven seconds from bind, up to 390 seconds.
+The scope stays read-only and closes on any further client message,
+source retirement, missing PCM or reader lag; normal browser permission
+and playback-clock restrictions continue to apply. The Agent does not
+certify sample count, sample-clock continuity, matches or whole-song
+coverage: the receiving client must validate the entire bounded receipt.
+This is transport support, not automatic longer capture by the extension.
+
 Client sample-clock continuity still has to be verified; a positive bind is
 not proof of a complete capture. Every mode ends if PCM is missing or the
 reader lags, and ends permanently

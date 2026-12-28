@@ -1060,3 +1060,109 @@ test('63-second Audio Watch survives the legacy limit and retires exactly one ge
   assert.ok(meters[1].count>=252 && meters[1].count<=280,'63s remains bounded by 70s');
   t.diagnostic('Exact synthetic PCM accepted (A, B, paired B) in seconds: '+JSON.stringify(meters.map(m=>m.count/4)));
 });
+
+// Explicit new protocol, not a legacy duration override. The bounded
+// real-wall-clock run checks that PCM delivered after the old 70s limit
+// stays exact, while a replacement, an extra command, and the existing
+// shorter Watch all end independently. Optional 383s run is the max.
+test('continuous Audio Watch negotiated duration and independent scope', {
+  skip: !process.env.BROWSER_PORT_RELAY_AGENT || process.env.BROWSER_PORT_CONTINUOUS_WATCH !== '1',
+  timeout: 410000,
+}, async t => {
+  const seconds = Number(process.env.BROWSER_PORT_CONTINUOUS_WATCH_SECONDS || 75);
+  assert.ok(Number.isInteger(seconds) && seconds >= 75 && seconds <= 383);
+  const address = await startRealAgent(t);
+  const {a,b} = await realPublishers(t,address);
+  const endpoint = address+'/audio-watch-v1';
+  const continuous = async player => {
+    return until(async () => {
+      const socket = realSocket(endpoint);
+      const offer = JSON.parse((await socket.next()).data);
+      assert.deepEqual(offer.continuousCaptureV1,{minSeconds:60,maxSeconds:383});
+      if (offer.sources.length !== 2) { socket.ws.close(); return null; }
+      const source = offer.sources.find(row => row.playerId === player);
+      assert.ok(source.mediaIdentity);
+      socket.ws.send(JSON.stringify({type:'audio-bind-continuous-v1',playerId:player,
+        generation:source.generation,mediaIdentity:source.mediaIdentity,captureSeconds:seconds}));
+      const bound = JSON.parse((await socket.next()).data);
+      assert.deepEqual(bound,{type:'audio-bound-continuous-v1',playerId:player,
+        generation:source.generation,mediaIdentity:source.mediaIdentity,captureSeconds:seconds});
+      return Object.assign(socket,{source});
+    },'two reviewed continuous sources');
+  };
+  const readA = await continuous(1), readB = await continuous(2);
+  const short = await nativeWatch(endpoint,'audio',2,63);
+  const videoB = await nativeWatch(address+'/video-watch-v1','video',2);
+  const command = await continuous(1);
+  t.after(()=>[readA,readB,short,videoB,command].forEach(w=>w.ws.close()));
+  command.ws.send(JSON.stringify({type:'playback',playerId:1,currentTime:123}));
+  await until(()=>command.closed(),'continuous Watch refuses additional commands');
+  assert.equal(a.tab.currentTime,8);
+  const meters = [readA,readB,short].map((watch,i)=>{
+    const state={count:0,wrong:false};
+    watch.consume(raw=>{
+      if(!(raw instanceof ArrayBuffer)) return;
+      const data=Buffer.from(raw), player=i===0?1:2;
+      const expected=8_000_000n+BigInt(state.count)*250_000n;
+      if(data.readUInt32LE(4)!==player || data.readBigUInt64LE(8)!==expected ||
+          data.readUInt32LE(20)!==16000 || data.readUInt16LE(26)!==4000 ||
+          data.readFloatLE(28)!==(i===0?0.25:-0.25)) state.wrong=true;
+      state.count++;
+    });
+    return state;
+  });
+  let videoCount=0;
+  videoB.consume(raw=>{
+    if(raw instanceof ArrayBuffer){
+      const packet=Buffer.from(raw);
+      assert.equal(packet.readUInt32LE(4),2);
+      assert.equal(packet[20],0x55);
+      videoCount++;
+    }
+  });
+  const packet=(player,stamp,level)=>{
+    const data=Buffer.alloc(28+4000*4);
+    data[0]=2;data[1]=1;data.writeUInt32LE(player,4);data.writeBigUInt64LE(stamp,8);
+    data.writeUInt32LE(data.length-20,16);data.writeUInt32LE(16000,20);
+    data.writeUInt16LE(1,24);data.writeUInt16LE(4000,26);
+    for(let n=0;n<4000;n++) data.writeFloatLE(level,28+n*4);
+    return Array.from(data);
+  };
+  const videoPacket=Buffer.alloc(24);
+  videoPacket[0]=1;videoPacket[1]=1;videoPacket[2]=1;
+  videoPacket.writeUInt32LE(2,4);videoPacket.writeUInt32LE(4,16);videoPacket.fill(0x55,20);
+  const play=(ctx,player,stamp)=>ctx.text({type:'playback',playerId:player,currentTime:Number(stamp)/1e6,
+    duration:seconds+40,playbackRate:1,paused:false,seeking:false});
+  const origin=performance.now();
+  // Send past the exact hard deadline. The 7s margin begins at bind,
+  // not at first PCM; all required samples must arrive before it.
+  for(let n=0;n<(seconds+9)*4;n++){
+    const remaining=origin+n*250-performance.now();
+    if(remaining>0) await new Promise(r=>setTimeout(r,remaining));
+    const stamp=8_000_000n+BigInt(n)*250_000n;
+    if(n===136) a.text({type:'audio-source-v1',state:'start',playerId:1,title:'Replacement',
+      mediaKey:'aabbccdd-1111-4444-8888-123456789abd'});
+    play(a,1,stamp);play(b,2,stamp);
+    a.binary(packet(1,stamp,n<136?0.25:0.75));b.binary(packet(2,stamp,-0.25));
+    if(n%16===0){
+      videoPacket.writeBigUInt64LE(stamp,8);
+      b.binary(Array.from(videoPacket));
+    }
+    if(n===288) {
+      assert.ok(readA.closed() && short.closed(),'A replaced and legacy B expired independently');
+      assert.ok(!readB.closed(),'new B survives legacy 70s limit');
+    }
+    if(n===seconds*4-1){
+      await until(()=>meters[1].count>=seconds*4,'complete requested B PCM');
+      assert.ok(!readB.closed(),'no early end at requested sample count');
+    }
+  }
+  await until(()=>readB.closed(),'continuous hard limit',2500);
+  assert.ok(meters.every(m=>!m.wrong),'no stale, wrong, duplicated, or missing PCM');
+  assert.equal(meters[0].count,136,'A never follows replacement');
+  assert.ok(meters[1].count>=seconds*4 && meters[1].count<=(seconds+7)*4,'B exact bounded receipt');
+  assert.ok(meters[2].count>=252 && meters[2].count<=280,'legacy 63s unchanged');
+  assert.ok(!videoB.closed() && videoCount>seconds/4,'B video Watch remains independent');
+  t.diagnostic('Continuous watch seconds (A, B, legacy B): '+JSON.stringify(meters.map(m=>m.count/4))+
+    '; B video packets '+videoCount);
+});
