@@ -34,6 +34,8 @@ assert.ok(['','eof','tail','cancel'].includes(terminalProbe),'bounded terminal r
 const assignmentGrantProbe=process.env.BROWSER_PORT_CHROME_ASSIGN_GRANT_PROBE==='1';
 const pageIdentityProbe=process.env.BROWSER_PORT_CHROME_PAGE_IDENTITY_PROBE==='1';
 const crossTabProbe=process.env.BROWSER_PORT_CHROME_CROSS_TAB_PROBE==='1';
+const handoffClockProbe=process.env.BROWSER_PORT_CHROME_HANDOFF_CLOCK_PROBE==='1';
+assert.ok(!handoffClockProbe||crossTabProbe,'handoff clock trace uses a separate synthetic candidate tab');
 const canonicalProbe=pageIdentityProbe||crossTabProbe;
 const audioTrackProbe=process.env.BROWSER_PORT_CHROME_AUDIO_TRACK_PROBE==='1';
 const callbackCadenceProbe=process.env.BROWSER_PORT_CHROME_CALLBACK_CADENCE_PROBE==='1';
@@ -93,7 +95,7 @@ async function stageProbeExtension(dir) {
         onAudioProcess(event);
       };`);
   }
-  if(fingerprintProbe){
+  if(fingerprintProbe||handoffClockProbe){
     // Keep two already-extracted PCM frames only in the disposable
     // extension. Quantize/log only a bounded calibration or clock fault.
     // No reference samples, user media, grants or product logic are changed.
@@ -164,6 +166,50 @@ async function stageProbeExtension(dir) {
           &&fixtureLogPcmPair('product-jitter-accepted'))fixtureAccepted++;
         c.minStepUs = minStepUs;`);
     }
+  }
+  if(handoffClockProbe){
+    // Measure delivery independently of source timestamps. The last few
+    // actual AudioData reads are retained only in this synthetic profile.
+    // A long read can include either upstream inactivity or callback delay;
+    // the independent PCM fingerprint determines whether samples were lost.
+    replaceOnce('  async function processAudioFrames(reader, identity) {', `
+      let fixtureReadTrace=[], fixtureReadFaults=0, fixturePreviousRead=null;
+      function fixtureObserveRead(reader,frame,requested,received){
+        if(!frame) return;
+        const previous=fixturePreviousRead?.reader===reader?fixturePreviousRead:null;
+        const count=key=>Number.isSafeInteger(audioTrackProcessor?.[key])
+          ? audioTrackProcessor[key] : null;
+        const row={reader,received,timestamp:frame.timestamp,
+          total:count('totalFrames'),discarded:count('discardedFrames')};
+        if(!previous)fixtureReadTrace=[];
+        const delta=(a,b)=>Number.isFinite(a)&&Number.isFinite(b)?a-b:null;
+        fixtureReadTrace.push({
+          frames:frame.numberOfFrames,rate:frame.sampleRate,
+          sourceDeltaUs:previous?delta(row.timestamp,previous.timestamp):null,
+          callbackDeltaMs:previous?+(received-previous.received).toFixed(2):null,
+          readWaitMs:+(received-requested).toFixed(2),
+          betweenReadsMs:previous?+(requested-previous.received).toFixed(2):null,
+          totalDelta:previous?delta(row.total,previous.total):null,
+          discardDelta:previous?delta(row.discarded,previous.discarded):null,
+          visibility:document.visibilityState
+        });
+        if(fixtureReadTrace.length>8)fixtureReadTrace.shift();
+        fixturePreviousRead=row;
+      }
+  async function processAudioFrames(reader, identity) {`);
+    replaceOnce('const result = await reader.read();', `
+        const fixtureReadRequested=performance.now();
+        const result = await reader.read();
+        const fixtureReadReceived=performance.now();`);
+    replaceOnce('            handleAudioData(audioData);', `
+            fixtureObserveRead(reader,audioData,fixtureReadRequested,fixtureReadReceived);
+            handleAudioData(audioData);`);
+    replaceOnce('  function handleAudioClockFault(cause) {', `
+  function handleAudioClockFault(cause) {
+    if(audioScope&&audioCaptureMode==='track'&&fixtureReadFaults<8){
+      fixtureReadFaults++;
+      console.debug('[BrowserPort fixture] Handoff read fault '+JSON.stringify({cause,reads:fixtureReadTrace}));
+    }`);
   }
   if(callbackCadenceProbe){
     // Only the disposable fixture selects the existing real video callback
@@ -301,7 +347,7 @@ async function stageProbeExtension(dir) {
 
 // Exercise the actual staging hook even without a locally available Chrome.
 test('fixture-only capture variant preserves product source and clock guard', {
-  skip: !clockProbe && !audioTrackProbe && !callbackCadenceProbe,
+  skip: !clockProbe && !audioTrackProbe && !callbackCadenceProbe && !handoffClockProbe,
 }, async t => {
   const dir=await mkdtemp(join(tmpdir(),'browserport-probe-stage-'));
   t.after(()=>rm(dir,{recursive:true,force:true}));
@@ -310,7 +356,7 @@ test('fixture-only capture variant preserves product source and clock guard', {
   const code=await readFile(join(staged,'content.js'),'utf8');
   assert.equal(await readFile(join(extensionDir,'content.js'),'utf8'),source);
   assert.equal(code.includes('maxBufferSize: 32'), audioProbePath==='track-buffer32');
-  assert.equal(code.includes('fixtureObservePcm'),fingerprintProbe);
+  assert.equal(code.includes('fixtureObservePcm'),fingerprintProbe||handoffClockProbe);
   assert.ok(!source.includes('fixtureObservePcm'));
   assert.ok(code.includes('Math.abs(residualUs) > 2000'));
   assert.ok(code.includes('Math.abs(observedUs - predicted) > 200000'));
@@ -322,6 +368,8 @@ test('fixture-only capture variant preserves product source and clock guard', {
   assert.ok(!source.includes('Video callback counters'));
   assert.ok(!source.includes('fixture: use real video callback'));
   assert.ok(source.includes('audioScope.initialTrackDiscards'));
+  assert.equal(code.includes('fixtureObserveRead'),handoffClockProbe);
+  assert.ok(!source.includes('fixtureObserveRead'));
   execFileSync(process.execPath,['--check',join(staged,'content.js')]);
 });
 
@@ -732,9 +780,9 @@ async function dualEvidence(t,address,previous,label) {
   ]);
   const [,,toneA,toneB]=samples;
   assert.ok(toneA.hz>200&&toneA.hz<650,`A tone ${toneA.hz}`);
-  if(loopPairProbe)assert.ok(toneB.rms>0.003,'B nonperiodic fixture PCM');
+  if(loopPairProbe||handoffClockProbe)assert.ok(toneB.rms>0.003,'B nonperiodic fixture PCM');
   else assert.ok(toneB.hz>650&&toneB.hz<1150,`B tone ${toneB.hz}`);
-  t.diagnostic(loopPairProbe ? `${label}: two actual video keyframes, A tone ${Math.round(toneA.hz)} Hz and B nonperiodic PCM` :
+  t.diagnostic(loopPairProbe||handoffClockProbe ? `${label}: two actual video keyframes, A tone ${Math.round(toneA.hz)} Hz and B nonperiodic PCM` :
     `${label}: two actual video keyframes and distinct PCM tones ${Math.round(toneA.hz)}/${Math.round(toneB.hz)} Hz`);
   return w;
 }
@@ -770,6 +818,7 @@ async function staleGrantRejected(address,grant) {
 }
 
 test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local playback grant'
+  : handoffClockProbe ? 'real Chrome candidate handoff with independent B waveform and read diagnostics'
   : crossTabProbe ? 'real Chrome explicit candidate handoff to a separate canonical tab'
   : pageIdentityProbe ? 'real Chrome synthetic canonical watch page identity rollover without SPA events'
   : terminalProbe ? 'real Chrome terminal continuous receipt: '+terminalProbe
@@ -805,7 +854,7 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
   const mediaSeconds=hdCadenceProbe?40:(terminalProbe||loopPairProbe||clockProbe&&audioProbeSeconds>17)?120:90;
   for(const [deck,hz] of [['A',440],['B',880],...(crossTabProbe?[['C',660]]:[])]){
     const path=join(dir,deck+'.mp4');
-    const useFingerprint=fingerprintProbe||(loopPairProbe&&deck==='B');
+    const useFingerprint=fingerprintProbe||((loopPairProbe||handoffClockProbe)&&deck==='B');
     const audio=useFingerprint
       ? `anoisesrc=color=white:amplitude=0.25:sample_rate=48000:duration=${mediaSeconds}:seed=${hz},lowpass=f=3500`
       : `sine=f=${hz}:r=48000:d=${mediaSeconds}`;
@@ -838,7 +887,7 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
   });
 
   t.diagnostic(await browser.version());
-  const extension=await browser.installExtension(clockProbe||readerProbe||audioTrackProbe||callbackCadenceProbe ? await stageProbeExtension(dir) : extensionDir);
+  const extension=await browser.installExtension(clockProbe||readerProbe||audioTrackProbe||callbackCadenceProbe||handoffClockProbe ? await stageProbeExtension(dir) : extensionDir);
   assert.ok(extension.id);
   // Observe Chrome's actual loading boundary, without altering assignment
   // state or permissions. A loading notification is conservatively treated
@@ -861,14 +910,14 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
   const a=initial || await browser.newPage();
   const audioPaths=[[],[]], audioGraph=[[],[]], fingerprintPairs=[[],[]], droppedPcm=[[],[]];
   function observeAudioPath(page,i){
-    if(!clockProbe) return;
+    if(!clockProbe&&!handoffClockProbe) return;
     page.on('console',m=>{
       const match=/^\[BrowserPort fixture\] Audio path: (track|webaudio)$/.exec(m.text());
       if(match && audioPaths[i].length<32) audioPaths[i].push(match[1]);
       const graph=/^\[BrowserPort fixture\] Audio graph: (running|suspended|closed|interrupted|callback)$/.exec(m.text());
       if(graph && audioGraph[i].length<16) audioGraph[i].push(graph[1]);
       const prefix='[BrowserPort fixture] PCM pair ';
-      if(fingerprintProbe&&m.text().startsWith(prefix)&&fingerprintPairs[i].length<17){
+      if((fingerprintProbe||handoffClockProbe)&&m.text().startsWith(prefix)&&fingerprintPairs[i].length<17){
         try{fingerprintPairs[i].push(JSON.parse(m.text().slice(prefix.length)));}
         catch{fingerprintPairs[i].push({kind:'unreadable'});}
       }
@@ -903,8 +952,8 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
     if(!crossTabProbe)return;
     page.on('console',message=>{
       const value=message.text();
-      if(value.startsWith('[BrowserPort]')||value.startsWith('[Handoff fixture]'))
-        handoffEvent(player,value.slice(0,500));
+      if(value.startsWith('[BrowserPort]')||value.startsWith('[Handoff fixture]')||value.startsWith('[BrowserPort fixture] Handoff read fault '))
+        handoffEvent(player,value.slice(0,value.startsWith('[BrowserPort fixture] Handoff read fault ')?4000:500));
     });
     await page.evaluateOnNewDocument(()=>{
       const record=(event,v)=>console.log('[Handoff fixture] '+JSON.stringify({
@@ -919,6 +968,14 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
     });
   }
   if(crossTabProbe)t.after(()=>t.diagnostic('Candidate handoff lifecycle trace: '+JSON.stringify(handoffTrace)));
+  if(handoffClockProbe)t.after(()=>{
+    const summary=fingerprintPairs[1].map(pair=>({kind:pair.kind,...analyzeFixturePair(fingerprintReference[1],pair)}));
+    t.diagnostic('Candidate handoff B waveform evidence (synthetic reference): '+JSON.stringify(summary));
+    // No calibration means even a matching timestamp is not evidence of
+    // sample continuity. This diagnostic never overrides the strict Watch
+    // generation and media-identity assertions below.
+    t.diagnostic('Candidate handoff B waveform calibrated: '+summary.some(row=>row.kind==='calibration'&&row.category==='contiguous'));
+  });
   await observeHandoff(a,'A');
   observeCadence(a,1);
   observeAudioPath(a,0);
@@ -1254,6 +1311,23 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
     assert.equal(oldVideo.source.youtubePageVideoId,fixtureVideoIds[0]);
     assert.equal(oldAudio.source.mediaIdentity,oldVideo.source.mediaIdentity);
     const bTime=await b.$eval('video',v=>v.currentTime);
+    function correctB(raw){
+      const evidence=pcmEvidence(raw,2);
+      if(!evidence)return false;
+      if(!handoffClockProbe)return Math.abs(evidence.hz-880)<100;
+      // The diagnostic has a distinctive nonperiodic soundtrack on B.
+      // Verify the actual Agent packet against the independently decoded
+      // reference, instead of treating any non-silent PCM as that source.
+      const packet=Buffer.from(raw), rate=packet.readUInt32LE(20),
+        channels=packet.readUInt16LE(24), frames=packet.readUInt16LE(26);
+      if(rate!==48000||channels!==1||frames<512||frames>8192)return false;
+      const bytes=Buffer.alloc(Math.ceil(frames/4)*2);
+      for(let i=0;i<frames;i+=4)
+        bytes.writeInt16LE(Math.round(Math.max(-1,Math.min(0.999969,packet.readFloatLE(28+i*4)))*32768),i/2);
+      const timestamp=Number(packet.readBigUInt64LE(8));
+      return !!locateFixtureFrame(fingerprintReference[1],{rate,frames,timestamp,
+        position:timestamp/1e6,samples:bytes.toString('base64')});
+    }
     const verifyB=async(label)=>{
       for(const [kind,w] of [['video',bv],['audio',bw]]){
         const row=(await sourceList(address,kind)).sources.find(x=>x.playerId===2);
@@ -1264,7 +1338,7 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
       bv.drain();bw.drain();
       await Promise.all([
         until(()=>bv.drain().some(raw=>videoEvidence(raw,2)),label+' fresh B keyframe'),
-        until(()=>bw.drain().map(raw=>pcmEvidence(raw,2)).find(e=>e&&Math.abs(e.hz-880)<100),label+' fresh B PCM'),
+        until(()=>bw.drain().some(correctB),label+' fresh B PCM'),
       ]);
     };
     // A recommendation/thumbnail video inside the same page is not a
