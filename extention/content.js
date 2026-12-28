@@ -86,6 +86,7 @@ if (!window.__BrowserPort_listener) {
   let processorRunning = false;
   let lastEncodedTimestampUs = null;
   let lastEncodeCadenceUs = null;
+  let lastEncodeGapUs = null;
   let nextEncodeTimestampUs = null;
   let callbackClockIsMedia = null;
   let callbackSeekCompleted = false;
@@ -1417,6 +1418,7 @@ if (!window.__BrowserPort_listener) {
 
     lastEncodedTimestampUs = null;
     lastEncodeCadenceUs = null;
+    lastEncodeGapUs = null;
     nextEncodeTimestampUs = null;
     callbackClockIsMedia = null;
     callbackSeekCompleted = false;
@@ -2353,6 +2355,7 @@ if (!window.__BrowserPort_listener) {
       // the old frame-rate throttle discards video until it catches up.
       lastEncodedTimestampUs = null;
       lastEncodeCadenceUs = null;
+      lastEncodeGapUs = null;
       nextEncodeTimestampUs = null;
       forceNextKeyframe = true;
     }
@@ -2393,9 +2396,19 @@ if (!window.__BrowserPort_listener) {
     // PTS ordering and the inter-frame burst guard remain independent.
     const earlyUs = Number.isFinite(forcedCadenceUs)
       ? Math.min(intervalUs / 4, 16_667) + 1 : 1;
+    // Real slow-playback callbacks can arrive a display tick late, then
+    // recover the original phase on the next distinct picture. Permit one
+    // shorter gap only after an overlong *accepted* gap. The fixed due
+    // phase and strict PTS remain mandatory; no catch-up after suspension,
+    // no duplicate picture, and no change to TrackProcessor pacing.
+    const gapUs = lastEncodeCadenceUs === null ? null : cadenceUs - lastEncodeCadenceUs;
+    const compensated = Number.isFinite(forcedCadenceUs)
+      && lastEncodeGapUs !== null && lastEncodeGapUs > intervalUs + earlyUs
+      && gapUs !== null && gapUs >= 16666 && gapUs < intervalUs / 2 - 1;
+    const burstGap = gapUs !== null && gapUs < intervalUs / 2 - 1 && !compensated;
     if (lastEncodedTimestampUs !== null && (timestampUs <= lastEncodedTimestampUs
       || cadenceUs <= lastEncodeCadenceUs
-      || cadenceUs - lastEncodeCadenceUs < intervalUs / 2 - 1
+      || burstGap
       || cadenceUs + earlyUs < nextEncodeTimestampUs)) return;
 
     // Keep the user-selected frame interval as an upper bound, but also
@@ -2419,6 +2432,7 @@ if (!window.__BrowserPort_listener) {
     const dueUs = nextEncodeTimestampUs === null || cadenceUs - nextEncodeTimestampUs >= intervalUs
       ? cadenceUs : nextEncodeTimestampUs;
     nextEncodeTimestampUs = dueUs + intervalUs;
+    lastEncodeGapUs = gapUs;
     lastEncodeCadenceUs = cadenceUs;
     lastEncodedTimestampUs = timestampUs;
   }
@@ -2774,6 +2788,7 @@ if (!window.__BrowserPort_listener) {
     pendingDecoderConfig = null;
     lastEncodedTimestampUs = null;
     lastEncodeCadenceUs = null;
+    lastEncodeGapUs = null;
     nextEncodeTimestampUs = null;
     callbackClockIsMedia = null;
     callbackSeekCompleted = false;

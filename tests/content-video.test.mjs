@@ -175,6 +175,33 @@ test('slow callback playback retains eligible frames through display-time jitter
   assert.equal(f.accepted.length,before,'old or duplicate media pictures remain ineligible');
 });
 
+test('late slow callback recovers a single short real picture without scheduling debt', () => {
+  const f=fixture();f.target(15);
+  const walls=[];
+  for(let n=0;n<150;n++){
+    const wall=n*1000/15+(n%3===1?34:0);
+    f.clock(wall);f.callback(n/30,wall);walls.push(Math.round(wall*1000));
+  }
+  assert.equal(f.accepted.length,150,'late then short callback should retain all distinct pictures');
+  assert.ok(f.accepted.every(([pts],i)=>pts===Math.round(i*1e6/30)));
+  assert.ok(walls.slice(1).every((wall,i)=>wall-walls[i]>=16666));
+  for(let i=0;i<walls.length;i++){
+    assert.ok(walls.filter(w=>w>=walls[i]&&w<walls[i]+1e6).length<=16,'fixed phase budget');
+  }
+  const before=f.accepted.length;
+  // An accepted delayed frame after a long pause does not authorize a
+  // 1us burst, stale media frame, or a picture that is ahead of phase.
+  f.callback(5,20000);f.callback(5+1/30,20000.001);
+  f.callback(5,20016.666);f.callback(5+1/30,20016.667);
+  assert.equal(f.accepted.length,before+1);
+  f.callback(5+2/30,20066.667);
+  assert.equal(f.accepted.length,before+2);
+  // Track timestamps keep the existing half-interval guard.
+  const track=fixture();track.target(15);
+  for(let n=0;n<150;n++)track.track(walls[n]);
+  assert.ok(track.accepted.length<150,'callback-only recovery');
+});
+
 test('callback early allowance cannot grow the long-run target budget', () => {
   const f=fixture();f.target(15);
   for(let n=0;n<600;n++){

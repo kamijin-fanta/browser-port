@@ -172,7 +172,7 @@ async function stageProbeExtension(dir) {
     replaceOnce('  function scheduleVideoFrame() {', `
       const newFixtureCadence=()=>({callbacks:0, unavailable:0, seeking:0, attempts:0,
         ad:0, encoderUnavailable:0, queue:0, stale:0, burst:0, early:0,
-        encoded:0, chunks:0, sent:0, presentedGaps:0, lastPresented:null,
+        encoded:0, compensated:0, chunks:0, sent:0, presentedGaps:0, lastPresented:null,
         maxCallbackGapUs:0, lastCallbackUs:null, observations:[]});
       let fixtureCadence=newFixtureCadence();
       document.addEventListener('browserport-fixture-cadence-reset',()=>{
@@ -215,12 +215,12 @@ async function stageProbeExtension(dir) {
     replaceOnce('    if (lastEncodedTimestampUs !== null && (timestampUs <= lastEncodedTimestampUs', `
     if(lastEncodedTimestampUs!==null){
       if(timestampUs<=lastEncodedTimestampUs||cadenceUs<=lastEncodeCadenceUs)fixtureCadence.stale++;
-      else if(cadenceUs-lastEncodeCadenceUs<intervalUs/2-1)fixtureCadence.burst++;
+      else if(burstGap)fixtureCadence.burst++;
       else if(cadenceUs+earlyUs<nextEncodeTimestampUs)fixtureCadence.early++;
     }
     if (lastEncodedTimestampUs !== null && (timestampUs <= lastEncodedTimestampUs`);
     replaceOnce('    encoder.encode(frame, { keyFrame });',
-      '    encoder.encode(frame, { keyFrame });\n    fixtureCadence.encoded++;');
+      '    encoder.encode(frame, { keyFrame });\n    fixtureCadence.encoded++;\n    if(compensated)fixtureCadence.compensated++;');
     replaceOnce('  function handleEncodedChunk(chunk, metadata) {',
       '  function handleEncodedChunk(chunk, metadata) {\n    fixtureCadence.chunks++;');
     replaceOnce('    markVideoChunkEncoded(data.byteLength);',
