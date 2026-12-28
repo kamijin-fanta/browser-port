@@ -2159,8 +2159,24 @@ if (!window.__BrowserPort_listener) {
   // distinguishable from timestamp jitter; never claim sample-exact timing.
   function allowBoundedTrackClockJitter(c, intervalError, residualUs, minStepUs) {
     const boundedClockUs = Math.min(5000, Math.max(20, minStepUs * 0.25));
-    if (c.mode !== 'track' || Math.abs(intervalError) > boundedClockUs
-      || Math.abs(residualUs) > boundedClockUs) return false;
+    if (c.mode !== 'track' || Math.abs(residualUs) > boundedClockUs) return false;
+    // A late timestamp followed immediately by a shorter step can return
+    // to the original sample anchor even when that second interval is a
+    // fraction beyond the single-step bound. Only permit this compensating
+    // return from a previously accepted positive interval; never permit a
+    // larger positive gap, extend the cumulative envelope, or re-anchor.
+    // The extra interval allowance is at most 2ms and below a third of the
+    // smallest observed buffer period. This is still not sample-exact proof.
+    const strictReturnUs = Math.min(2000, Math.max(20, minStepUs * 0.2));
+    const previousResidualUs = residualUs - intervalError;
+    const compensatingReturn = intervalError < -boundedClockUs
+      && c.previousIntervalError > strictReturnUs
+      && c.previousIntervalError <= boundedClockUs
+      && previousResidualUs > strictReturnUs
+      && previousResidualUs <= boundedClockUs
+      && Math.abs(residualUs) <= strictReturnUs
+      && -intervalError <= Math.min(boundedClockUs + strictReturnUs, minStepUs / 3);
+    if (Math.abs(intervalError) > boundedClockUs && !compensatingReturn) return false;
     if (!audioWatchSupported || !audioScope || audioScope.mode !== 'track'
       || !scopedAudioMediaIsCurrent(audioScope)) return false;
     const count = readAudioTrackDiscardCount();
@@ -2190,7 +2206,8 @@ if (!window.__BrowserPort_listener) {
       audioMediaClock = { rate: sampleRate, mode: audioCaptureMode, socket: webSocket,
         capture: currentCaptureId, media: controlMediaId, key: watchMediaKey,
         mediaUs: observedUs, sourceUs: sourceClockUs, previousUs: sourceClockUs,
-        previousFrames: frames, inputFrames: frames, minStepUs: frames * 1e6 / sampleRate };
+        previousFrames: frames, inputFrames: frames, minStepUs: frames * 1e6 / sampleRate,
+        previousIntervalError: 0 };
       return observedUs;
     }
     const step = c.previousFrames * 1_000_000 / c.rate;
@@ -2225,6 +2242,7 @@ if (!window.__BrowserPort_listener) {
     c.minStepUs = minStepUs;
     c.previousUs = sourceClockUs;
     c.previousFrames = frames;
+    c.previousIntervalError = intervalError;
     c.inputFrames += frames;
     return predicted;
   }

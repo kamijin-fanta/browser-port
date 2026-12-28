@@ -570,6 +570,46 @@ test('reviewed TrackProcessor accepts bounded wobble only with unchanged usable 
   assert.equal(legacy.count.at(-1).positionUs,9e6);
 });
 
+test('a short clock step may compensate one bounded late step without widening the sample anchor', () => {
+  const rate=48000,frames=1024,step=frames*1e6/rate;
+  const setup=(discards=7)=>{
+    const f=scopedFixture();f.enable();f.trackClockFixture();f.trackDiscards(discards);
+    f.packet(rate,frames,1_000_000);
+    return f;
+  };
+  const emit=(f,i,ts)=>{f.tab.currentTime=8+i*frames/rate;f.packet(rate,frames,ts);};
+  // Reproduce the actual Chrome hidden-B 26.3ms then 16.2ms intervals:
+  // 4.967ms late then 5.133ms short, with the original residual restored.
+  const times=[1_020_633,1_046_933,1_063_133,1_085_333];
+  const ok=setup();times.forEach((ts,i)=>emit(ok,i+1,ts));
+  assert.deepEqual(ok.count.filter(m=>m.state==='start'||m.state==='stop').map(m=>m.state),['start']);
+  assert.deepEqual(ok.count.filter(m=>m.type==='pcm').map(m=>m.positionUs),
+    Array.from({length:5},(_,i)=>Math.round(8e6+i*step)));
+  // Neither a missing buffer nor an unpaired short interval gets this path.
+  for(const [ts,cause] of [[1_015_900,'short-interval'],[1_026_667,'long-interval'],[1_042_667,'long-interval']]){
+    const f=setup();emit(f,1,ts);
+    assert.equal(f.diagnostics.at(-1).at(2),cause);
+  }
+  for(const [ts,after,cause] of [
+    [times[2],8,'short-interval'], // discarded frame reported
+    [times[2],undefined,'short-interval'], // missing stats
+    [1_060_800,7,'short-interval'], // overshoot > 2ms and interval > 7ms
+    [1_061_900,7,'short-interval'], // interval within 7ms but residual > 2ms
+    [1_089_600,7,'long-interval'], // one full buffer lost after late step
+    [times[1],7,'duplicate'],
+    [times[1]-1,7,'backward'],
+  ]){
+    const f=setup();emit(f,1,times[0]);emit(f,2,times[1]);
+    assert.ok(!f.count.some(m=>m.state==='stop'));
+    f.trackDiscards(after);emit(f,3,ts);
+    assert.equal(f.diagnostics.at(-1).at(2),cause);
+    assert.deepEqual(states(f.count).slice(-2),['stop','pcm']);
+  }
+  const w=scopedFixture();w.enable();w.packet(rate,frames,1_000_000);
+  emit(w,1,times[0]);emit(w,2,times[1]);
+  assert.equal(w.diagnostics.at(-1).at(2),'long-interval','WebAudio guard is unchanged');
+});
+
 test('clock retirement logs only the capture path and fault category, once per watch', () => {
   const cases = [
     ['track', 'duplicate', [1_000_000]],

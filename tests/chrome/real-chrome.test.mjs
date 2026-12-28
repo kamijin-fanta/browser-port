@@ -105,7 +105,7 @@ async function stageProbeExtension(dir) {
     const hook='  function handleAudioData(audioData) {';
     replaceOnce(hook,`
       let fixturePreviousPcm=null, fixtureCurrentPcm=null, fixtureAnchorPcm=null;
-      let fixtureCalibration=false, fixtureFaults=0, fixtureAccepted=0;
+      let fixtureCalibration=false, fixtureFaults=0, fixtureAccepted=0, fixtureReturns=0;
       let fixtureDropNext=false;
       ${dropProbe?"document.addEventListener('browserport-fixture-drop-pcm',()=>{fixtureDropNext=true;},{once:true});":""}
       function fixtureDropPcm(mono,rate){
@@ -165,8 +165,12 @@ async function stageProbeExtension(dir) {
       "  function handleAudioClockFault(cause) {\n    if(fixtureFaults<8&&fixtureLogPcmPair(cause)) fixtureFaults++;");
     if(code.includes('function allowBoundedTrackClockJitter(')){
       replaceOnce('c.minStepUs = minStepUs;',`
-        if(c.mode==='track'&&fixtureAccepted<8&&strictCause!==null
-          &&fixtureLogPcmPair('product-jitter-accepted'))fixtureAccepted++;
+        if(c.mode==='track'&&strictCause!==null){
+          const fixtureBoundUs=Math.min(5000,Math.max(20,minStepUs*0.25));
+          if(intervalError<-fixtureBoundUs){
+            if(fixtureReturns<8&&fixtureLogPcmPair('product-return-accepted'))fixtureReturns++;
+          }else if(fixtureAccepted<8&&fixtureLogPcmPair('product-jitter-accepted'))fixtureAccepted++;
+        }
         c.minStepUs = minStepUs;`);
     }
   }
@@ -961,7 +965,7 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
       const graph=/^\[BrowserPort fixture\] Audio graph: (running|suspended|closed|interrupted|callback)$/.exec(m.text());
       if(graph && audioGraph[i].length<16) audioGraph[i].push(graph[1]);
       const prefix='[BrowserPort fixture] PCM pair ';
-      if((fingerprintProbe||handoffClockProbe)&&m.text().startsWith(prefix)&&fingerprintPairs[i].length<17){
+      if((fingerprintProbe||handoffClockProbe)&&m.text().startsWith(prefix)&&fingerprintPairs[i].length<25){
         try{fingerprintPairs[i].push(JSON.parse(m.text().slice(prefix.length)));}
         catch{fingerprintPairs[i].push({kind:'unreadable'});}
       }

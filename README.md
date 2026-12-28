@@ -137,6 +137,23 @@ A missing previously selected track never falls back to the old audio
 graph. This does not join audio across the change or relax sample-clock
 continuity. The legacy protocol is unchanged.
 
+The TrackProcessor clock keeps its original sample/media anchor and a bounded
+cumulative timestamp envelope (at most 5 ms, also limited by the smallest
+observed buffer). A single shorter return after an accepted positive timing
+excursion may exceed the adjacent-step bound only if the cumulative residual
+returns within the strict 2 ms envelope, the additional interval error is
+at most 2 ms and below a third of the shortest buffer, and the same reviewed
+scope has usable unchanged discard statistics. This does not permit larger
+positive gaps, missing whole buffers, duplicate/backward clocks, or WebAudio
+exceptions. It does not prove the absence of every possible partial sample
+loss, and never reconnects or combines retired watches. In the independent
+synthetic A/B candidate-browsing diagnostic (CI 52347522834), B was retired
+on 26.3 ms followed by 16.2 ms for 1024-sample 48 kHz buffers; identifiable
+waveforms proved zero sample gap for these frames, and the cumulative source
+clock returned to within 0.7 ms. The strict candidate-watch assertions remain
+unchanged. The revised guard has a deterministic regression for those
+intervals; real-browser repeatability is separately measured.
+
 The synthetic Chrome clock probe accepts a 67-second stationary diagnostic (`BROWSER_PORT_CHROME_CLOCK_PROBE=1 BROWSER_PORT_CHROME_PROBE_SECONDS=67`) for the negotiated 63-second Watch on A/B. It reports continuity and generation without reconnecting; a negative readiness result is not a successful match.
 
 The paced loopback Agent regression uses synthetic PCM only: replacement
