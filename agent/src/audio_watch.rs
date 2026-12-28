@@ -163,6 +163,9 @@ impl Registry {
             duration.is_some_and(|d| (*position..=604800.0).contains(&d))
                 && value["paused"] == false
                 && value["seeking"] == false
+                // Older publishers omit ended. A reported terminal state
+                // must retire even if paused has not caught up yet.
+                && value.get("ended").is_none_or(|ended| ended == false)
                 && rate.is_some_and(|r| (r - 1.0).abs() <= 0.001)
         }) else {
             self.players[i] = None;
@@ -488,6 +491,36 @@ mod tests {
             reviewed_request(&choice, &list),
             Some((1, "8", WatchMode::Long))
         );
+    }
+
+    #[tokio::test]
+    async fn explicit_ended_clock_retires_only_its_audio_watch() {
+        for ended in [json!(true), json!("false"), json!(null)] {
+            let mut registry = Registry::default();
+            registry.start(1, 10, "A");
+            registry.start(2, 20, "B");
+            let mut a = registry.select(1, "1").unwrap();
+            let mut b = registry.select(2, "2").unwrap();
+            let mut clock = json!({"currentTime":59.9,"duration":60.0,
+                "paused":false,"seeking":false,"playbackRate":1.0,"ended":false});
+            registry.playback(1, 10, &clock);
+            assert!(matches!(a.next().await, Some(Packet::Playback(_))));
+            registry.playback(2, 20, &clock);
+            assert!(matches!(b.next().await, Some(Packet::Playback(_))));
+            clock["currentTime"] = json!(60.0);
+            clock["ended"] = ended;
+            // A different publisher cannot retire the selected scope.
+            registry.playback(1, 20, &clock);
+            assert!(registry.select(1, "1").is_some());
+            registry.playback(1, 10, &clock);
+            registry.pcm(1, 10, &pcm(1, 0.25));
+            assert!(a.next().await.is_none());
+            assert!(registry.select(1, "1").is_none());
+            registry.pcm(2, 20, &pcm(2, -0.25));
+            assert!(
+                matches!(b.next().await, Some(Packet::Pcm(data)) if data.as_ref() == pcm(2, -0.25))
+            );
+        }
     }
 
     #[tokio::test]
