@@ -173,7 +173,7 @@ async function stageProbeExtension(dir) {
       const newFixtureCadence=()=>({callbacks:0, unavailable:0, seeking:0, attempts:0,
         ad:0, encoderUnavailable:0, queue:0, stale:0, burst:0, early:0,
         encoded:0, chunks:0, sent:0, presentedGaps:0, lastPresented:null,
-        maxCallbackGapUs:0, lastCallbackUs:null});
+        maxCallbackGapUs:0, lastCallbackUs:null, observations:[]});
       let fixtureCadence=newFixtureCadence();
       document.addEventListener('browserport-fixture-cadence-reset',()=>{
         fixtureCadence=newFixtureCadence();
@@ -190,6 +190,12 @@ async function stageProbeExtension(dir) {
     if(stats.lastCallbackUs!==null)
       stats.maxCallbackGapUs=Math.max(stats.maxCallbackGapUs, callbackUs-stats.lastCallbackUs);
     stats.lastCallbackUs=callbackUs;
+    if(stats.observations.length<512 && Number.isFinite(metadata.mediaTime)) {
+      stats.observations.push([callbackUs,
+        Number.isFinite(metadata.expectedDisplayTime)?Math.round(metadata.expectedDisplayTime*1000):null,
+        Number.isFinite(metadata.presentationTime)?Math.round(metadata.presentationTime*1000):null,
+        Math.round(metadata.mediaTime*1e6)]);
+    }
     if(Number.isFinite(metadata.presentedFrames)){
       if(stats.lastPresented!==null)
         stats.presentedGaps+=Math.max(0, metadata.presentedFrames-stats.lastPresented-1);
@@ -312,6 +318,57 @@ test('fixture-only capture variant preserves product source and clock guard', {
   assert.ok(!source.includes('fixture: use real video callback'));
   assert.ok(source.includes('audioScope.initialTrackDiscards'));
   execFileSync(process.execPath,['--check',join(staged,'content.js')]);
+});
+
+// Replay only reported real-picture times, never manufacture new frames.
+// This counterfactual does not change the installed extension or its limits.
+// "compensated" retains the phase guard and one display-tick minimum,
+// and permits a single shorter interval only after an overlong accepted gap.
+function replayCallbackCadence(observations,target,mode){
+  const interval=1e6/target,early=Math.min(interval/4,16667)+1;
+  let last=null,due=null,lastGap=null,previousPts=null;
+  const sent=[];
+  for(const [wall,expected,presented,pts] of observations){
+    const clock=mode==='expected'?expected:mode==='presentation'?presented:wall;
+    if(!Number.isFinite(clock))continue;
+    if(last!==null){
+      const gap=clock-last;
+      const compensates=mode==='compensated'&&lastGap>interval+early&&gap>=16666;
+      if(pts<=previousPts||gap<=0||(!compensates&&gap<interval/2-1)||clock+early<due)continue;
+      lastGap=gap;
+    }
+    due=(due===null||clock-due>=interval?clock:due)+interval;
+    last=clock;previousPts=pts;sent.push([wall,pts]);
+  }
+  const minGapUs=sent.length>1?Math.min(...sent.slice(1).map((v,i)=>v[0]-sent[i][0])):null;
+  const span=sent.length>1?(sent.at(-1)[0]-sent[0][0])/1e6:0;
+  let at=0,maxPerSecond=0;
+  for(let end=0;end<sent.length;end++){
+    while(sent[end][0]-sent[at][0]>=1e6)at++;
+    maxPerSecond=Math.max(maxPerSecond,end-at+1);
+  }
+  return {frames:sent.length,wallFps:span>0?(sent.length-1)/span:null,minGapUs,maxPerSecond};
+}
+
+test('callback diagnostic replays a delayed actual picture without inventing or bursting frames',()=>{
+  const observations=[];
+  // Three real 0.5x pictures: two callbacks arrive 100ms then 33ms apart;
+  // the source still supplies each distinct 30fps media picture.
+  for(let n=0;n<150;n++){
+    const nominal=Math.round(n*1e6/15);
+    const wall=nominal+(n%3===1?34000:0);
+    observations.push([wall,nominal,nominal,Math.round(n*1e6/30)]);
+  }
+  const baseline=replayCallbackCadence(observations,15,'wall');
+  const expected=replayCallbackCadence(observations,15,'expected');
+  const compensated=replayCallbackCadence(observations,15,'compensated');
+  assert.ok(baseline.frames<150);
+  assert.equal(expected.frames,150);
+  assert.equal(compensated.frames,150);
+  assert.ok(compensated.minGapUs>=16666&&compensated.maxPerSecond<=16);
+  // A duplicate or 1us callback after a long suspension remains ineligible.
+  const burst=replayCallbackCadence([[0,0,0,0],[1e6,1e6,1e6,33333],[1000001,1000001,1000001,66667],[1000002,1000002,1000002,66667]],15,'compensated');
+  assert.equal(burst.frames,2);
 });
 
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -1032,8 +1089,14 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
       if(callbackCadenceProbe){
         await until(()=>cadenceCounters.has(i+1),'actual callback counter snapshot',2000);
         const counters=cadenceCounters.get(i+1);
-        t.diagnostic('Real Chrome callback accounting: '+JSON.stringify({player:i+1,speed,...counters}));
         assert.ok(counters&&counters.callbacks>0,'actual callback probe active');
+        const {observations,...counts}=counters;
+        t.diagnostic('Real Chrome callback accounting: '+JSON.stringify({player:i+1,speed,...counts}));
+        assert.ok(observations.length>0&&observations.length<=512);
+        const replays=Object.fromEntries(['wall','expected','presentation','compensated']
+          .map(mode=>[mode,replayCallbackCadence(observations,cadenceTarget,mode)]));
+        t.diagnostic('Real Chrome callback counterfactual: '+JSON.stringify({player:i+1,speed,
+          observations:observations.length,actualEncoded:counters.encoded,replays}));
         assert.equal(counters.attempts+counters.unavailable+counters.seeking,counters.callbacks);
         assert.equal(counters.encoded+counters.ad+counters.encoderUnavailable+counters.queue+
           counters.stale+counters.burst+counters.early,counters.attempts);
