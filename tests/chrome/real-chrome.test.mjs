@@ -26,6 +26,8 @@ const pauseProbe = process.env.BROWSER_PORT_CHROME_PAUSE_PROBE === '1';
 const pausePairProbe = process.env.BROWSER_PORT_CHROME_PAUSE_PAIR_PROBE === '1';
 assert.ok(!pausePairProbe || pauseProbe, 'paired readiness is measured only after the guarded pause/resume fixture');
 const loopProbe = process.env.BROWSER_PORT_CHROME_LOOP_PROBE === '1';
+const terminalProbe = process.env.BROWSER_PORT_CHROME_TERMINAL_PROBE || '';
+assert.ok(['','eof','tail','cancel'].includes(terminalProbe),'bounded terminal receipt fixture');
 const assignmentGrantProbe=process.env.BROWSER_PORT_CHROME_ASSIGN_GRANT_PROBE==='1';
 const pageIdentityProbe=process.env.BROWSER_PORT_CHROME_PAGE_IDENTITY_PROBE==='1';
 const crossTabProbe=process.env.BROWSER_PORT_CHROME_CROSS_TAB_PROBE==='1';
@@ -39,7 +41,7 @@ assert.ok(!hdCadenceProbe||!callbackCadenceProbe,'HD fixture uses the unmodified
 const videoCadenceProbe=process.env.BROWSER_PORT_CHROME_VIDEO_CADENCE_PROBE==='1'||callbackCadenceProbe||hdCadenceProbe;
 const cadenceTarget=hdCadenceProbe?60:callbackCadenceProbe?15:30;
 const fixtureSize=hdCadenceProbe?(hdCadenceProfile==='720'?[1280,720]:[1920,1080]):[320,180];
-assert.ok([clockProbe,readerProbe,pauseProbe,loopProbe,assignmentGrantProbe,audioTrackProbe,videoCadenceProbe,pageIdentityProbe,crossTabProbe].filter(Boolean).length <= 1,'test arms use independent profiles');
+assert.ok([clockProbe,readerProbe,pauseProbe,loopProbe,Boolean(terminalProbe),assignmentGrantProbe,audioTrackProbe,videoCadenceProbe,pageIdentityProbe,crossTabProbe].filter(Boolean).length <= 1,'test arms use independent profiles');
 const audioProbePath = process.env.BROWSER_PORT_CHROME_PROBE_AUDIO_PATH || 'default';
 assert.ok(['default','webaudio','track-buffer32'].includes(audioProbePath));
 assert.ok(clockProbe || audioProbePath==='default','alternate capture path is fixture-only');
@@ -498,7 +500,7 @@ async function sourceList(address, kind) {
     return list;
   } finally { socket.ws.close(); }
 }
-async function watch(address, kind, player, {allowRebind=false,pair=false,long=false}={}) {
+async function watch(address, kind, player, {allowRebind=false,pair=false,long=false,continuous=0}={}) {
   const socket = nativeSocket(address + '/' + kind + '-watch-v1');
   let keep=false;
   try {
@@ -507,18 +509,22 @@ async function watch(address, kind, player, {allowRebind=false,pair=false,long=f
     const source = list.sources.find(x=>x.playerId===player);
     if(!source && allowRebind) return null;
     assert.ok(source, kind + ' source missing for ' + player);
-    assert.ok(!(pair&&long),'only one explicit capture duration');
-    const seconds=long?63:pair?31:undefined;
+    assert.ok([pair,long,Boolean(continuous)].filter(Boolean).length<=1,'only one explicit capture duration');
+    const seconds=continuous|| (long?63:pair?31:undefined);
     if(seconds!==undefined){
       assert.equal(kind,'audio');
-      assert.equal(long?list.longCaptureV1:list.pairedCaptureV1,true,'Agent must explicitly support the requested capture');
+      if(continuous){
+        assert.ok(Number.isInteger(seconds)&&seconds>=60&&seconds<=383);
+        assert.ok(list.continuousCaptureV1?.minSeconds<=seconds&&list.continuousCaptureV1?.maxSeconds>=seconds);
+      }else assert.equal(long?list.longCaptureV1:list.pairedCaptureV1,true,'Agent must explicitly support the requested capture');
       assert.ok(source.mediaIdentity,'extended capture requires correlated media');
     }
-    socket.ws.send(JSON.stringify({type:kind+'-bind-v1',playerId:player,generation:source.generation,
-      ...(seconds!==undefined?{captureSeconds:seconds}:{})}));
+    socket.ws.send(JSON.stringify({type:continuous?'audio-bind-continuous-v1':kind+'-bind-v1',playerId:player,generation:source.generation,
+      ...(continuous?{mediaIdentity:source.mediaIdentity}:{}),...(seconds!==undefined?{captureSeconds:seconds}:{})}));
     const bound = JSON.parse((await socket.next()).data);
     if(allowRebind && bound.type===kind+'-ended-v1' && bound.reason==='selection no longer available') return null;
-    assert.equal(bound.type, kind+'-bound-v1');
+    assert.equal(bound.type, continuous?'audio-bound-continuous-v1':kind+'-bound-v1');
+    if(continuous)assert.equal(bound.mediaIdentity,source.mediaIdentity);
     assert.equal(bound.generation,source.generation);
     assert.equal(bound.captureSeconds,seconds,'Agent must confirm the requested bounded watch');
     keep=true;
@@ -760,6 +766,7 @@ async function staleGrantRejected(address,grant) {
 test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local playback grant'
   : crossTabProbe ? 'real Chrome explicit candidate handoff to a separate canonical tab'
   : pageIdentityProbe ? 'real Chrome synthetic canonical watch page identity rollover without SPA events'
+  : terminalProbe ? 'real Chrome terminal continuous receipt: '+terminalProbe
   : loopProbe ? 'real Chrome natural EOF wrap retires only the looping deck PCM'
   : pauseProbe ? 'real Chrome pause and resume preserve video, fresh clock and independent fixed PCM'
   : audioTrackProbe ? 'real Chrome capture audio track removal and replacement preserves video and other deck'
@@ -769,7 +776,7 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
   : readerProbe ? 'real Chrome audio reader replacement keeps the other deck live'
   : clockProbe ? 'real Chrome fixed A/B audio continuity and tab focus'
   : 'real Chrome toolbar assignment, live settings, A/B WebCodecs PCM, native controls and resource/document replacement', {
-  skip: !binary, timeout: 150000,
+  skip: !binary, timeout: terminalProbe?170000:150000,
 }, async t => {
   const dir=await mkdtemp(join(tmpdir(),'browserport-chrome-fixture-'));
   let browser, server;
@@ -788,7 +795,7 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
   assert.equal(manifest.host_permissions,undefined);
   assert.equal(manifest.content_scripts,undefined);
   const media={}, fingerprintReference=[];
-  const mediaSeconds=hdCadenceProbe?40:clockProbe&&audioProbeSeconds>17?120:90;
+  const mediaSeconds=hdCadenceProbe?40:(terminalProbe||clockProbe&&audioProbeSeconds>17)?120:90;
   for(const [deck,hz] of [['A',440],['B',880],...(crossTabProbe?[['C',660]]:[])]){
     const path=join(dir,deck+'.mp4');
     const audio=fingerprintProbe
@@ -950,6 +957,109 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
     await popup.waitForFunction(()=>document.querySelector('#assignment-result').textContent.includes('許可が完了'),{timeout:10000});
   }else await assign(popup,2);
   await closePopup(popup);
+  if(terminalProbe){
+    // Probe genuine media EOF, not a manufactured terminal packet. Only
+    // the fixture DOM is operated; no Agent playback command is issued.
+    // A completed PCM prefix is evidence, not a live transport grant.
+    const granted=await grantPlayer(browser,extension,a,address,1);
+    const grant=granted.list.sources[0];granted.ws.close();
+    const oldAudio=await until(async()=>(await sourceList(address,'audio')).sources.find(x=>x.playerId===1),
+      'initial A audio source',5000);
+    const remaining=terminalProbe==='eof'?61.2:65;
+    await a.$eval('video',(v,seconds)=>{v.loop=false;v.currentTime=v.duration-seconds;},remaining);
+    await a.waitForFunction(()=>{const v=document.querySelector('video');return !v.seeking&&!v.paused&&v.readyState>=3;},{timeout:6000});
+    const aw=await until(async()=>{
+      const row=(await sourceList(address,'audio')).sources.find(x=>x.playerId===1);
+      if(!row||row.generation===oldAudio.generation)return null;
+      const tap=await watch(address,'audio',1,{allowRebind:true,continuous:60});
+      if(tap?.source.generation===oldAudio.generation){tap.ws.close();return null;}
+      return tap;
+    },'A exact new long Watch after terminal preparation',5000);
+    t.after(()=>aw.ws.close());
+    const av=(await sourceList(address,'video')).sources.find(x=>x.playerId===1);
+    assert.equal(aw.source.mediaIdentity,av?.mediaIdentity);
+    const duration=await a.$eval('video',v=>v.duration);
+    let first,rate,channels,expectedUs,frames=0,packets=0,gaps=0,lastEnd,complete=false;
+    const drain=()=>{
+      for(const raw of aw.drain()){
+        if(!(raw instanceof ArrayBuffer))continue;
+        const b=Buffer.from(raw);
+        assert.ok(b.length>=28&&b[0]===2&&b[1]===1);
+        assert.equal(b.readUInt32LE(4),1);
+        assert.equal(b.readUInt32LE(16),b.length-20);
+        const stamp=Number(b.readBigUInt64LE(8)),r=b.readUInt32LE(20),ch=b.readUInt16LE(24),n=b.readUInt16LE(26);
+        assert.ok(Number.isSafeInteger(stamp)&&r>=16000&&r<=96000&&(ch===1||ch===2)&&n>0);
+        assert.equal(b.length,28+n*ch*4);
+        for(let i=28;i<b.length;i+=4)assert.ok(Number.isFinite(b.readFloatLE(i)));
+        if(first===undefined){first=stamp;rate=r;channels=ch;}
+        if(expectedUs!==undefined&&(r!==rate||ch!==channels||Math.abs(stamp-expectedUs)>2000))gaps++;
+        expectedUs=stamp+n*1e6/r;lastEnd=expectedUs;frames+=n;packets++;
+        // Exact unrounded sample count and no gaps within the original
+        // prefix. An already completed receipt cannot be enlarged by EOF.
+        if(!complete&&gaps===0&&frames>=60*rate&&first/1e6+60<=duration)complete=true;
+      }
+    };
+    await until(()=>{drain();return first!==undefined;},'actual A PCM in bound long Watch',4000);
+    assert.ok(first/1e6>=duration-remaining-0.2,'first PCM belongs to post-seek media clock');
+    const terminalPosition=terminalProbe==='cancel'?Math.min(duration-0.1,first/1e6+59.5):duration;
+    let beforeB,bw,bv,position;
+    const started=performance.now();
+    while(performance.now()-started<75_000){
+      drain();
+      position=await a.$eval('video',v=>({time:v.currentTime,paused:v.paused,ended:v.ended}));
+      if(!beforeB&&position.time>=terminalPosition-4){
+        beforeB=(await sourceList(address,'video')).sources.find(x=>x.playerId===2);
+        assert.ok(beforeB);
+        bw=await until(()=>watch(address,'audio',2,{allowRebind:true}),'B audio before A terminal event',2500);
+        bv=await watch(address,'video',2);
+        t.after(()=>{bw.ws.close();bv.ws.close();});
+        assert.equal(bv.source.generation,beforeB.generation);
+        assert.equal(bw.source.mediaIdentity,bv.source.mediaIdentity);
+        await until(()=>bw.drain().some(raw=>pcmEvidence(raw,2)),'B fresh PCM before terminal',1500);
+      }
+      if(terminalProbe==='cancel'&&position.time>=terminalPosition){
+        assert.ok(!complete,'fixture cancellation must precede completion');
+        await a.$eval('video',v=>v.pause());
+        break;
+      }
+      if(position.ended)break;
+      await wait(60);
+    }
+    assert.ok(beforeB&&bw&&bv,'observed independent B before terminal');
+    const end=await a.$eval('video',v=>({time:v.currentTime,ended:v.ended,paused:v.paused,duration:v.duration}));
+    if(terminalProbe==='cancel'){
+      assert.equal(end.ended,false);assert.equal(end.paused,true);
+    }else{assert.equal(end.ended,true);assert.ok(Math.abs(end.time-end.duration)<0.04);}
+    await until(()=>aw.closed(),'old A audio Watch retired at terminal or earlier',3000);
+    drain();
+    if(terminalProbe==='cancel')assert.equal(complete,false,'short/cancelled receipt cannot complete');
+    await until(async()=>!(await sourceList(address,'audio')).sources.some(x=>x.playerId===1),'A source retired',3000);
+    const stale=nativeSocket(address+'/audio-watch-v1');
+    try{
+      await stale.next();
+      stale.ws.send(JSON.stringify({type:'audio-bind-continuous-v1',playerId:1,generation:aw.source.generation,
+        mediaIdentity:aw.source.mediaIdentity,captureSeconds:60}));
+      const rejected=JSON.parse((await stale.next()).data);
+      assert.equal(rejected.type,'audio-ended-v1');
+    }finally{stale.ws.close();}
+    await until(async()=>{
+      const c=await controls(address);
+      try{const row=c.list.sources.find(x=>x.playerId===1&&x.generation===grant.generation&&x.token===grant.token);
+        return !row?.playback||row.playback.paused||row.playback.ended;}
+      finally{c.ws.close();}
+    },'retired A receipt has no current running clock',3000);
+    const vlist=await sourceList(address,'video'),alist=await sourceList(address,'audio');
+    assert.equal(vlist.sources.find(x=>x.playerId===2)?.generation,bv.source.generation);
+    assert.equal(alist.sources.find(x=>x.playerId===2)?.generation,bw.source.generation);
+    assert.equal(bv.closed(),false);assert.equal(bw.closed(),false);
+    bw.drain();bv.drain();
+    await Promise.all([until(()=>bw.drain().some(raw=>pcmEvidence(raw,2)),'B PCM after A terminal',2000),
+      until(()=>bv.drain().some(raw=>videoEvidence(raw,2)),'B video after A terminal',2000)]);
+    t.diagnostic('Terminal receipt '+JSON.stringify({mode:terminalProbe,duration,firstSec:first/1e6,
+      lastPcmEndSec:lastEnd/1e6,sampleSeconds:frames/rate,packets,gaps,complete60:complete,
+      end,retired:true,staleBindRejected:true,eligibleRunning:false,commands:0,independentB:true}));
+    return;
+  }
   if(videoCadenceProbe){
     try{
       // Assignment can complete before software WebCodecs configuration.
