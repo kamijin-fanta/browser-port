@@ -36,6 +36,9 @@ const pageIdentityProbe=process.env.BROWSER_PORT_CHROME_PAGE_IDENTITY_PROBE==='1
 const crossTabProbe=process.env.BROWSER_PORT_CHROME_CROSS_TAB_PROBE==='1';
 const handoffClockProbe=process.env.BROWSER_PORT_CHROME_HANDOFF_CLOCK_PROBE==='1';
 assert.ok(!handoffClockProbe||crossTabProbe,'handoff clock trace uses a separate synthetic candidate tab');
+const handoffBrowseTabs=Number(process.env.BROWSER_PORT_CHROME_HANDOFF_BROWSE_TABS||'0');
+assert.ok([0,3].includes(handoffBrowseTabs)&&(!handoffBrowseTabs||handoffClockProbe),
+  'extra unassigned candidates are confined to the A/B waveform diagnostic');
 const canonicalProbe=pageIdentityProbe||crossTabProbe;
 const audioTrackProbe=process.env.BROWSER_PORT_CHROME_AUDIO_TRACK_PROBE==='1';
 const callbackCadenceProbe=process.env.BROWSER_PORT_CHROME_CALLBACK_CADENCE_PROBE==='1';
@@ -1392,6 +1395,56 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
     try{assert.equal(afterPreview.list.sources[0]?.token,previousGrant.token,'unrelated preview preserves A grant');}
     finally{afterPreview.ws.close();}
     t.diagnostic('Candidate handoff: unrelated same-page video inserted and removed without scope changes');
+    // Reproduce searching/browsing several candidates before the one
+    // explicit reassignment. Each extra candidate only plays its synthetic
+    // local fixture: no action, assignment, capture or playback grant.
+    // The original A/B Watches and A grant must remain exact throughout.
+    for(let i=0;i<handoffBrowseTabs;i++){
+      const label='unassigned browsing candidate '+(i+1);
+      handoffEvent('test',label+' opening');
+      const browse=await browser.newPage();
+      try{
+        await observeHandoff(browse,'browse-'+(i+1));
+        const browseNet=await pageRelaySockets(browse,address);
+        const errors=await interceptCanonicalFixture(browse,{...media,A:media.C});
+        await browse.goto(fixtureYoutubeOrigin+'/watch?v='+fixtureVideoIds[2]);
+        await browse.click('#start');
+        await browse.waitForFunction(()=>{const v=document.querySelector('video');return !v.paused&&v.readyState>=2;});
+        handoffEvent('test',label+' playing');
+        assert.equal(browseNet.created.size,0,label+' no page relay');
+        assert.deepEqual(errors,[]);
+        await verifyB(label);
+        for(const [kind,w] of [['video',oldVideo],['audio',oldAudio]]){
+          const rows=(await sourceList(address,kind)).sources;
+          assert.equal(rows.length,2,label+' only two explicitly assigned sources');
+          const row=rows.find(x=>x.playerId===1);
+          assert.equal(row?.generation,w.source.generation,label+' A '+kind+' generation');
+          assert.equal(row?.mediaIdentity,w.source.mediaIdentity,label+' A '+kind+' media');
+          assert.equal(w.closed(),false,label+' A original Watch');
+        }
+        // Exact independent A PCM must still be progressing, not just an
+        // unchanged generation with a silent or stalled stream.
+        oldVideo.drain();oldAudio.drain();
+        await Promise.all([
+          until(()=>oldVideo.drain().some(raw=>videoEvidence(raw,1)),label+' fresh A keyframe'),
+          until(()=>oldAudio.drain().some(raw=>fixturePacketMatches(raw,1,fingerprintReference[0])),label+' fresh A PCM')
+        ]);
+        const c=await controls(address);
+        try{
+          assert.equal(c.list.sources.length,1,label+' no new control grant');
+          assert.equal(c.list.sources[0].token,previousGrant.token);
+          assert.equal(c.list.sources[0].generation,previousGrant.generation);
+        }finally{c.ws.close();}
+      }finally{
+        await browse.close();
+        handoffEvent('test',label+' closed');
+      }
+      // Force the original tab to regain visibility between candidates.
+      // Nothing grants it new authority or renews its PCM Watch.
+      await a.bringToFront();
+      await wait(350);
+      t.diagnostic(label+': original exact A/B video and PCM continued; no assignment or new permission');
+    }
     t.diagnostic('Candidate handoff: opening isolated candidate tab');
     handoffEvent('test','opening candidate');
     const next=await browser.newPage();
