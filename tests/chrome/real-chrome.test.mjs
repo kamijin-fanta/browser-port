@@ -609,6 +609,42 @@ function pcmEvidence(raw, player) {
   const rms=Math.sqrt(energy/n);
   return rms>0.003 && n>=128 ? {rms,hz:crossings*rate/(2*n)} : null;
 }
+// The diagnostic requires actual samples from the correct independent
+// fixture, not merely a non-silent packet or matching source identity.
+function fixturePacketMatches(raw,player,reference){
+  if(!pcmEvidence(raw,player))return false;
+  const packet=Buffer.from(raw), rate=packet.readUInt32LE(20),
+    channels=packet.readUInt16LE(24), frames=packet.readUInt16LE(26);
+  if(rate!==48000||channels!==1||frames<512||frames>8192)return false;
+  const bytes=Buffer.alloc(Math.ceil(frames/4)*2);
+  for(let i=0;i<frames;i+=4)
+    bytes.writeInt16LE(Math.round(Math.max(-1,Math.min(0.999969,packet.readFloatLE(28+i*4)))*32768),i/2);
+  const timestamp=Number(packet.readBigUInt64LE(8));
+  return !!locateFixtureFrame(reference,{rate,frames,timestamp,
+    position:timestamp/1e6,samples:bytes.toString('base64')});
+}
+test('handoff waveform packet evidence rejects a different deck and a silent packet',()=>{
+  const makeReference=seed=>Float32Array.from({length:64000},()=>{
+    seed=(Math.imul(seed,1664525)+1013904223)>>>0;
+    return (seed/4294967296-0.5)*0.3;
+  });
+  const refs=[makeReference(440),makeReference(880)];
+  const start=24000, frames=1024;
+  const makePacket=(reference,player)=>{
+    const raw=new ArrayBuffer(28+frames*4), b=Buffer.from(raw);
+    b[0]=2;b[1]=1;b.writeUInt32LE(player,4);b.writeBigUInt64LE(500000n,8);
+    b.writeUInt32LE(b.length-20,16);b.writeUInt32LE(48000,20);
+    b.writeUInt16LE(1,24);b.writeUInt16LE(frames,26);
+    for(let i=0;i<frames;i++)b.writeFloatLE(reference[start+i],28+i*4);
+    return raw;
+  };
+  for(const [i,reference] of refs.entries()){
+    const packet=makePacket(reference,i+1);
+    assert.ok(fixturePacketMatches(packet,i+1,reference));
+    assert.equal(fixturePacketMatches(packet,i+1,refs[1-i]),false);
+  }
+  assert.equal(fixturePacketMatches(makePacket(new Float32Array(64000),1),1,refs[0]),false);
+});
 // Diagnostic only. Measure sample-clock runs inside one bound generation,
 // not the cadence of JS callbacks or network arrivals. A discontinuity
 // starts a new run and is never counted toward the old one.
@@ -750,7 +786,7 @@ async function pageRelaySockets(page,address) {
   return {created,open,closed};
 }
 
-async function dualEvidence(t,address,previous,label) {
+async function dualEvidence(t,address,previous,label,references=null) {
   const wanted=[['video',1],['video',2],['audio',1],['audio',2]];
   await until(async()=>{
     const lists=await Promise.all(['video','audio'].map(kind=>sourceList(address,kind)));
@@ -775,15 +811,20 @@ async function dualEvidence(t,address,previous,label) {
   const samples=await Promise.all([
     until(()=>av.drain().some(raw=>videoEvidence(raw,1)),label+' A keyframe'),
     until(()=>bv.drain().some(raw=>videoEvidence(raw,2)),label+' B keyframe'),
-    until(()=>aw.drain().map(raw=>pcmEvidence(raw,1)).find(Boolean),label+' A actual PCM'),
-    until(()=>bw.drain().map(raw=>pcmEvidence(raw,2)).find(Boolean),label+' B actual PCM'),
+    until(()=>aw.drain().map(raw=>references&&!fixturePacketMatches(raw,1,references[0])?null:pcmEvidence(raw,1)).find(Boolean),label+' A actual PCM'),
+    until(()=>bw.drain().map(raw=>references&&!fixturePacketMatches(raw,2,references[1])?null:pcmEvidence(raw,2)).find(Boolean),label+' B actual PCM'),
   ]);
   const [,,toneA,toneB]=samples;
-  assert.ok(toneA.hz>200&&toneA.hz<650,`A tone ${toneA.hz}`);
-  if(loopPairProbe||handoffClockProbe)assert.ok(toneB.rms>0.003,'B nonperiodic fixture PCM');
-  else assert.ok(toneB.hz>650&&toneB.hz<1150,`B tone ${toneB.hz}`);
-  t.diagnostic(loopPairProbe||handoffClockProbe ? `${label}: two actual video keyframes, A tone ${Math.round(toneA.hz)} Hz and B nonperiodic PCM` :
-    `${label}: two actual video keyframes and distinct PCM tones ${Math.round(toneA.hz)}/${Math.round(toneB.hz)} Hz`);
+  if(references){
+    assert.ok(toneA.rms>0.003&&toneB.rms>0.003,'both independent fixture waveforms located');
+    t.diagnostic(label+': two actual video keyframes and independently located A/B PCM');
+  }else{
+    assert.ok(toneA.hz>200&&toneA.hz<650,`A tone ${toneA.hz}`);
+    if(loopPairProbe)assert.ok(toneB.rms>0.003,'B nonperiodic fixture PCM');
+    else assert.ok(toneB.hz>650&&toneB.hz<1150,`B tone ${toneB.hz}`);
+    t.diagnostic(loopPairProbe ? `${label}: two actual video keyframes, A tone ${Math.round(toneA.hz)} Hz and B nonperiodic PCM` :
+      `${label}: two actual video keyframes and distinct PCM tones ${Math.round(toneA.hz)}/${Math.round(toneB.hz)} Hz`);
+  }
   return w;
 }
 async function grantPlayer(browser,extension,page,address,player) {
@@ -818,7 +859,7 @@ async function staleGrantRejected(address,grant) {
 }
 
 test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local playback grant'
-  : handoffClockProbe ? 'real Chrome candidate handoff with independent B waveform and read diagnostics'
+  : handoffClockProbe ? 'real Chrome candidate handoff with independent A/B waveforms and read diagnostics'
   : crossTabProbe ? 'real Chrome explicit candidate handoff to a separate canonical tab'
   : pageIdentityProbe ? 'real Chrome synthetic canonical watch page identity rollover without SPA events'
   : terminalProbe ? 'real Chrome terminal continuous receipt: '+terminalProbe
@@ -854,7 +895,7 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
   const mediaSeconds=hdCadenceProbe?40:(terminalProbe||loopPairProbe||clockProbe&&audioProbeSeconds>17)?120:90;
   for(const [deck,hz] of [['A',440],['B',880],...(crossTabProbe?[['C',660]]:[])]){
     const path=join(dir,deck+'.mp4');
-    const useFingerprint=fingerprintProbe||((loopPairProbe||handoffClockProbe)&&deck==='B');
+    const useFingerprint=fingerprintProbe||(loopPairProbe&&deck==='B')||(handoffClockProbe&&deck!=='C');
     const audio=useFingerprint
       ? `anoisesrc=color=white:amplitude=0.25:sample_rate=48000:duration=${mediaSeconds}:seed=${hz},lowpass=f=3500`
       : `sine=f=${hz}:r=48000:d=${mediaSeconds}`;
@@ -969,12 +1010,13 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
   }
   if(crossTabProbe)t.after(()=>t.diagnostic('Candidate handoff lifecycle trace: '+JSON.stringify(handoffTrace)));
   if(handoffClockProbe)t.after(()=>{
-    const summary=fingerprintPairs[1].map(pair=>({kind:pair.kind,...analyzeFixturePair(fingerprintReference[1],pair)}));
-    t.diagnostic('Candidate handoff B waveform evidence (synthetic reference): '+JSON.stringify(summary));
-    // No calibration means even a matching timestamp is not evidence of
-    // sample continuity. This diagnostic never overrides the strict Watch
-    // generation and media-identity assertions below.
-    t.diagnostic('Candidate handoff B waveform calibrated: '+summary.some(row=>row.kind==='calibration'&&row.category==='contiguous'));
+    for(const [i,deck] of ['A','B'].entries()){
+      const summary=fingerprintPairs[i].map(pair=>({kind:pair.kind,...analyzeFixturePair(fingerprintReference[i],pair)}));
+      t.diagnostic('Candidate handoff '+deck+' waveform evidence (synthetic reference): '+JSON.stringify(summary));
+      // No calibration means even a matching timestamp is not evidence of
+      // sample continuity. Never override strict Watch identity assertions.
+      t.diagnostic('Candidate handoff '+deck+' waveform calibrated: '+summary.some(row=>row.kind==='calibration'&&row.category==='contiguous'));
+    }
   });
   await observeHandoff(a,'A');
   observeCadence(a,1);
@@ -1305,28 +1347,17 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
     const previousControl=await grantPlayer(browser,extension,a,address,1);
     const previousGrant=previousControl.list.sources[0];previousControl.ws.close();
     await a.bringToFront();
-    const [oldVideo,bv,oldAudio,bw]=await dualEvidence(t,address,null,'original candidate A and independent B');
+    const [oldVideo,bv,oldAudio,bw]=await dualEvidence(t,address,null,'original candidate A and independent B',
+      handoffClockProbe?fingerprintReference:null);
     t.diagnostic('Candidate handoff: original A/B Watches bound');
     assert.equal(oldVideo.source.generation,previousGrant.generation);
     assert.equal(oldVideo.source.youtubePageVideoId,fixtureVideoIds[0]);
     assert.equal(oldAudio.source.mediaIdentity,oldVideo.source.mediaIdentity);
     const bTime=await b.$eval('video',v=>v.currentTime);
     function correctB(raw){
+      if(handoffClockProbe)return fixturePacketMatches(raw,2,fingerprintReference[1]);
       const evidence=pcmEvidence(raw,2);
-      if(!evidence)return false;
-      if(!handoffClockProbe)return Math.abs(evidence.hz-880)<100;
-      // The diagnostic has a distinctive nonperiodic soundtrack on B.
-      // Verify the actual Agent packet against the independently decoded
-      // reference, instead of treating any non-silent PCM as that source.
-      const packet=Buffer.from(raw), rate=packet.readUInt32LE(20),
-        channels=packet.readUInt16LE(24), frames=packet.readUInt16LE(26);
-      if(rate!==48000||channels!==1||frames<512||frames>8192)return false;
-      const bytes=Buffer.alloc(Math.ceil(frames/4)*2);
-      for(let i=0;i<frames;i+=4)
-        bytes.writeInt16LE(Math.round(Math.max(-1,Math.min(0.999969,packet.readFloatLE(28+i*4)))*32768),i/2);
-      const timestamp=Number(packet.readBigUInt64LE(8));
-      return !!locateFixtureFrame(fingerprintReference[1],{rate,frames,timestamp,
-        position:timestamp/1e6,samples:bytes.toString('base64')});
+      return !!evidence&&Math.abs(evidence.hz-880)<100;
     }
     const verifyB=async(label)=>{
       for(const [kind,w] of [['video',bv],['audio',bw]]){

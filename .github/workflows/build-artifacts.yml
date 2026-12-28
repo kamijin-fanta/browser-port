@@ -108,7 +108,7 @@ jobs:
           BROWSER_PORT_CHROME_CROSS_TAB_PROBE: '1'
         run: xvfb-run -a npm test
       - name: Real Chrome candidate handoff PCM fault diagnostic
-        # A second isolated profile with a seeded nonperiodic B waveform
+        # A second isolated profile with distinct seeded nonperiodic A/B waveforms
         # differentiates timestamp discontinuity from actual missing PCM.
         # Preserve all strict handoff assertions and previous test failures.
         if: ${{ !cancelled() && steps.relay_build.outcome == 'success' && steps.chrome_fixture_setup.outcome == 'success' }}
