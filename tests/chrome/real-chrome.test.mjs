@@ -13,6 +13,7 @@ import { fileURLToPath } from 'node:url';
 import puppeteer from 'puppeteer';
 import {analyzeFixturePair,locateFixtureFrame} from './pcm-fingerprint.mjs';
 import {stageClockVariant} from './pcm-clock-variant.mjs';
+import {assessLoopPair,loopPairReceipt} from './loop-pair-receipt.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const extensionDir = join(root, 'extention');
@@ -26,6 +27,8 @@ const pauseProbe = process.env.BROWSER_PORT_CHROME_PAUSE_PROBE === '1';
 const pausePairProbe = process.env.BROWSER_PORT_CHROME_PAUSE_PAIR_PROBE === '1';
 assert.ok(!pausePairProbe || pauseProbe, 'paired readiness is measured only after the guarded pause/resume fixture');
 const loopProbe = process.env.BROWSER_PORT_CHROME_LOOP_PROBE === '1';
+const loopPairProbe = process.env.BROWSER_PORT_CHROME_LOOP_PAIR_PROBE === '1';
+assert.ok(!loopPairProbe || loopProbe, 'fresh pair diagnostic requires actual natural EOF');
 const terminalProbe = process.env.BROWSER_PORT_CHROME_TERMINAL_PROBE || '';
 assert.ok(['','eof','tail','cancel'].includes(terminalProbe),'bounded terminal receipt fixture');
 const assignmentGrantProbe=process.env.BROWSER_PORT_CHROME_ASSIGN_GRANT_PROBE==='1';
@@ -708,7 +711,8 @@ async function dualEvidence(t,address,previous,label) {
       return source && (!previous || source.generation!==previous[i].source.generation);
     });
   },label+' four fresh scopes',20000);
-  const w=await Promise.all(wanted.map(([kind,player])=>watch(address,kind,player)));
+  const w=await Promise.all(wanted.map(([kind,player])=>watch(address,kind,player,
+    {long:loopPairProbe&&kind==='audio'&&player===1})));
   t.after(()=>w.forEach(s=>s.ws.close()));
   if(previous) {
     await until(()=>previous.every(s=>s.closed()),label+' old watches retire');
@@ -728,8 +732,10 @@ async function dualEvidence(t,address,previous,label) {
   ]);
   const [,,toneA,toneB]=samples;
   assert.ok(toneA.hz>200&&toneA.hz<650,`A tone ${toneA.hz}`);
-  assert.ok(toneB.hz>650&&toneB.hz<1150,`B tone ${toneB.hz}`);
-  t.diagnostic(`${label}: two actual video keyframes and distinct PCM tones ${Math.round(toneA.hz)}/${Math.round(toneB.hz)} Hz`);
+  if(loopPairProbe)assert.ok(toneB.rms>0.003,'B nonperiodic fixture PCM');
+  else assert.ok(toneB.hz>650&&toneB.hz<1150,`B tone ${toneB.hz}`);
+  t.diagnostic(loopPairProbe ? `${label}: two actual video keyframes, A tone ${Math.round(toneA.hz)} Hz and B nonperiodic PCM` :
+    `${label}: two actual video keyframes and distinct PCM tones ${Math.round(toneA.hz)}/${Math.round(toneB.hz)} Hz`);
   return w;
 }
 async function grantPlayer(browser,extension,page,address,player) {
@@ -767,6 +773,7 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
   : crossTabProbe ? 'real Chrome explicit candidate handoff to a separate canonical tab'
   : pageIdentityProbe ? 'real Chrome synthetic canonical watch page identity rollover without SPA events'
   : terminalProbe ? 'real Chrome terminal continuous receipt: '+terminalProbe
+  : loopPairProbe ? 'real Chrome natural EOF fresh 31-second paired receipt and waveform diagnostic'
   : loopProbe ? 'real Chrome natural EOF wrap retires only the looping deck PCM'
   : pauseProbe ? 'real Chrome pause and resume preserve video, fresh clock and independent fixed PCM'
   : audioTrackProbe ? 'real Chrome capture audio track removal and replacement preserves video and other deck'
@@ -795,22 +802,23 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
   assert.equal(manifest.host_permissions,undefined);
   assert.equal(manifest.content_scripts,undefined);
   const media={}, fingerprintReference=[];
-  const mediaSeconds=hdCadenceProbe?40:(terminalProbe||clockProbe&&audioProbeSeconds>17)?120:90;
+  const mediaSeconds=hdCadenceProbe?40:(terminalProbe||loopPairProbe||clockProbe&&audioProbeSeconds>17)?120:90;
   for(const [deck,hz] of [['A',440],['B',880],...(crossTabProbe?[['C',660]]:[])]){
     const path=join(dir,deck+'.mp4');
-    const audio=fingerprintProbe
+    const useFingerprint=fingerprintProbe||(loopPairProbe&&deck==='B');
+    const audio=useFingerprint
       ? `anoisesrc=color=white:amplitude=0.25:sample_rate=48000:duration=${mediaSeconds}:seed=${hz},lowpass=f=3500`
       : `sine=f=${hz}:r=48000:d=${mediaSeconds}`;
     execFileSync('ffmpeg',['-nostdin','-v','error','-f','lavfi','-i',`testsrc2=s=${fixtureSize.join("x")}:r=${hdCadenceProbe?60:30}:d=${mediaSeconds}`,'-f','lavfi','-i',audio,'-c:v','libx264','-preset','ultrafast','-g',hdCadenceProbe?'60':'15','-threads:v',hdCadenceProbe?'2':'1','-pix_fmt','yuv420p','-c:a','aac','-movflags','+faststart',path],{stdio:'pipe',timeout:hdCadenceProbe?60000:30000});
     media[deck]=await readFile(path);
-    if(fingerprintProbe){
+    if(useFingerprint){
       // Decode the exact AAC fixture, including its container priming.
       // Chrome capture is independently compared to this waveform.
       const raw=execFileSync('ffmpeg',['-nostdin','-v','error','-i',path,'-map','0:a:0','-ac','1','-ar','48000','-f','f32le','pipe:1'],{maxBuffer:32*1024*1024,timeout:30000});
       assert.equal(raw.length%4,0);
       const pcm=new Float32Array(raw.length/4);
       for(let i=0;i<pcm.length;i++)pcm[i]=raw.readFloatLE(i*4);
-      fingerprintReference.push(pcm);
+      fingerprintReference[deck==='A'?0:1]=pcm;
     }
   }
   server=createServer((req,res)=>responseFor(req,res,media));
@@ -1577,6 +1585,7 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
       const v=document.querySelector('video');
       return v.loop&&!v.paused&&!v.ended&&!v.seeking&&v.currentTime<4;
     },{timeout:20000});
+    const observedWrap=performance.now();
     await until(()=>bw.closed(),'B old PCM Watch retires on natural wrap');
     const after=await until(async()=>{
       const row=await readClock();
@@ -1603,17 +1612,26 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
     }finally{stale.ws.close();}
     const fresh=await until(async()=>{
       const list=await sourceList(address,'audio');
-      if(!list.sources.some(x=>x.playerId===2&&x.generation!==bw.source.generation))return null;
-      return watch(address,'audio',2,{allowRebind:true});
+      if(!list.sources.some(x=>x.playerId===2&&BigInt(x.generation)>BigInt(bw.source.generation)))return null;
+      const tap=await watch(address,'audio',2,{allowRebind:true,pair:loopPairProbe});
+      if(tap&&BigInt(tap.source.generation)<=BigInt(bw.source.generation)){
+        tap.ws.close();return null;
+      }
+      return tap;
     },'B new PCM generation after wrap');
     t.after(()=>fresh.ws.close());
-    assert.notEqual(fresh.source.generation,bw.source.generation);
+    const boundAfterWrapMs=performance.now()-observedWrap;
+    assert.ok(BigInt(fresh.source.generation)>BigInt(bw.source.generation));
     assert.equal(fresh.source.mediaIdentity,bw.source.mediaIdentity);
+    assert.equal(fresh.instance,bw.instance);
+    const receipt=loopPairProbe?loopPairReceipt(2):null;
     const first=await until(()=>fresh.drain().map(raw=>{
+      receipt?.accept(raw);
       const pcm=pcmEvidence(raw,2);
       return pcm?{...pcm,time:Number(Buffer.from(raw).readBigUInt64LE(8))/1e6}:null;
     }).find(x=>x&&x.time<15),'B fresh beginning PCM');
-    assert.ok(first.hz>650&&first.hz<1150,'B tone after wrap');
+    if(loopPairProbe)assert.ok(first.rms>0.003,'nonperiodic B PCM after wrap');
+    else assert.ok(first.hz>650&&first.hz<1150,'B tone after wrap');
     const videos=await sourceList(address,'video');
     for(const [i,tap] of [av,bv].entries()){
       assert.equal(videos.sources.find(x=>x.playerId===i+1)?.generation,tap.source.generation);
@@ -1630,6 +1648,59 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
     ]);
     t.diagnostic('Natural B loop: '+JSON.stringify({before:near,after:after.playback.currentTime,
       firstPcm:first.time,seekEpochBefore:before.playback.seekEpoch,seekEpochAfter:after.playback.seekEpoch,staleCommandRejected:true,oldPcmRetired:true,staleBindRejected:true,sameVideoGrant:true,unaffectedA:true}));
+    if(loopPairProbe){
+      // The timed prefix begins at the first packet from the new bound
+      // generation, not a convenient later segment or a restarted Watch.
+      // This is read-only evidence; no native command is issued here.
+      let independentA=true,aPcm=0,aVideo=0,bVideo=0,scopeValid=true;
+      const drain=()=>{
+        for(const raw of fresh.drain())receipt.accept(raw);
+        aPcm+=aw.drain().filter(raw=>pcmEvidence(raw,1)).length;
+        aVideo+=av.drain().filter(raw=>videoEvidence(raw,1)).length;
+        bVideo+=bv.drain().filter(raw=>videoEvidence(raw,2)).length;
+      };
+      const start=performance.now();
+      let nextClockCheck=start;
+      while(performance.now()-start<35000){
+        drain();
+        if(aw.closed()||av.closed()||bv.closed())independentA=false;
+        if(fresh.closed()){scopeValid=false;receipt.reject('scope retired');break;}
+        // Identity/clock reads do not rebind the Watch.
+        if(performance.now()>=nextClockCheck){
+          const clock=await readClock();
+          nextClockCheck=performance.now()+400;
+          if(!clock||clock.token!==grant.token||clock.generation!==grant.generation||
+            clock.playback.seekEpoch!==after.playback.seekEpoch||!clock.playback.loop||
+            clock.playback.paused||clock.playback.seeking||clock.playback.ended){
+            scopeValid=false;receipt.reject('clock changed');break;
+          }
+        }
+        if(receipt.result().complete||receipt.result().fault)break;
+        await wait(50);
+      }
+      drain();
+      const endAudio=await sourceList(address,'audio'),endVideo=await sourceList(address,'video');
+      const still=(list,player,tap)=>list.instance===tap.instance&&list.sources.some(row=>
+        row.playerId===player&&row.generation===tap.source.generation&&row.mediaIdentity===tap.source.mediaIdentity);
+      independentA&&=still(endAudio,1,aw)&&still(endVideo,1,av)&&!aw.closed()&&!av.closed()&&aPcm>0&&aVideo>0;
+      scopeValid&&=still(endAudio,2,fresh)&&still(endVideo,2,bv)&&!fresh.closed()&&!bv.closed()&&bVideo>0;
+      const endClock=await readClock();
+      scopeValid&&=!!endClock&&endClock.token===grant.token&&endClock.generation===grant.generation&&
+        endClock.playback.seekEpoch===after.playback.seekEpoch&&endClock.playback.loop&&
+        !endClock.playback.paused&&!endClock.playback.seeking&&!endClock.playback.ended;
+      const result=receipt.result();
+      const {waveform,strictPairReady}=assessLoopPair(result,fingerprintReference[1],{
+        boundAfterWrapMs,scopeValid,independentA
+      });
+      t.diagnostic('Natural loop post-seam pair '+JSON.stringify({
+        boundAfterObservedWrapMs:Math.round(boundAfterWrapMs),firstSec:result.firstSec,
+        sampleSeconds:result.sampleSeconds,packets:result.packets,fault:result.fault,
+        complete:result.complete,scopeValid,independentA,aPcm,aVideo,bVideo,waveform,
+        strictPairReady,acceptedCommandsAfterWrap:0
+      }));
+      // An incomplete Chrome receipt remains an explicit negative readiness
+      // measurement rather than a manufactured pass.
+    }
     return;
   }
   if(pauseProbe){

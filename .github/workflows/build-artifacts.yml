@@ -143,6 +143,19 @@ jobs:
           BROWSER_PORT_CHROME_NO_SANDBOX: '1'
           BROWSER_PORT_CHROME_LOOP_PROBE: '1'
         run: xvfb-run -a npm test
+      - name: Real Chrome natural loop post-seam paired PCM diagnostic
+        # Separate generated nonperiodic fixture; preserve the original EOF
+        # regression and explicitly report negative readiness on lost PCM.
+        if: ${{ !cancelled() && steps.relay_build.outcome == 'success' && steps.chrome_fixture_setup.outcome == 'success' }}
+        working-directory: tests/chrome
+        timeout-minutes: 3
+        env:
+          PUPPETEER_CACHE_DIR: ${{ runner.temp }}/browserport-chrome
+          BROWSER_PORT_REAL_CHROME_AGENT: ${{ github.workspace }}/agent/target/debug/browser-port
+          BROWSER_PORT_CHROME_NO_SANDBOX: '1'
+          BROWSER_PORT_CHROME_LOOP_PROBE: '1'
+          BROWSER_PORT_CHROME_LOOP_PAIR_PROBE: '1'
+        run: xvfb-run -a npm test
       - name: Real Chrome terminal continuous receipt
         # Independent diagnostic: exact PCM prefix, natural EOF, and early cancellation.
         if: ${{ !cancelled() && steps.relay_build.outcome == 'success' && steps.chrome_fixture_setup.outcome == 'success' }}
