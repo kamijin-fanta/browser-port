@@ -167,6 +167,58 @@ async function stageProbeExtension(dir) {
     const choose="if (videoTrack && 'MediaStreamTrackProcessor' in window) {";
     assert.equal(code.split(choose).length,3);
     code=code.replaceAll(choose,'if (false) { // fixture: use real video callback');
+    // Measure the entire callback-to-relay path in the isolated fixture.
+    // No pacing, encoding, clock, permission or test threshold is changed.
+    replaceOnce('  function scheduleVideoFrame() {', `
+      const newFixtureCadence=()=>({callbacks:0, unavailable:0, seeking:0, attempts:0,
+        ad:0, encoderUnavailable:0, queue:0, stale:0, burst:0, early:0,
+        encoded:0, chunks:0, sent:0, presentedGaps:0, lastPresented:null,
+        maxCallbackGapUs:0, lastCallbackUs:null});
+      let fixtureCadence=newFixtureCadence();
+      document.addEventListener('browserport-fixture-cadence-reset',()=>{
+        fixtureCadence=newFixtureCadence();
+      });
+      document.addEventListener('browserport-fixture-cadence-snapshot',()=>{
+        console.debug('[BrowserPort fixture] Video callback counters '+JSON.stringify(fixtureCadence));
+      });
+  function scheduleVideoFrame() {`);
+    replaceOnce('  function onVideoFrame(now, metadata) {\n    if (!videoElement || !encoder || encoder.state === \'closed\') return;', `
+  function onVideoFrame(now, metadata) {
+    const stats=fixtureCadence;
+    stats.callbacks++;
+    const callbackUs=Math.round(now*1000);
+    if(stats.lastCallbackUs!==null)
+      stats.maxCallbackGapUs=Math.max(stats.maxCallbackGapUs, callbackUs-stats.lastCallbackUs);
+    stats.lastCallbackUs=callbackUs;
+    if(Number.isFinite(metadata.presentedFrames)){
+      if(stats.lastPresented!==null)
+        stats.presentedGaps+=Math.max(0, metadata.presentedFrames-stats.lastPresented-1);
+      stats.lastPresented=metadata.presentedFrames;
+    }
+    if (!videoElement || !encoder || encoder.state === 'closed') { stats.unavailable++; return; }`);
+    replaceOnce('    if (videoElement.seeking) {\n      scheduleVideoFrame();', 
+      '    if (videoElement.seeking) {\n      fixtureCadence.seeking++;\n      scheduleVideoFrame();');
+    replaceOnce(`  function encodeVideoFrame(frame, forcedTimestampUs, forcedCadenceUs) {
+    if (youtubeAdHold || youtubeAdShowing(videoElement)) return;
+    if (!encoder || encoder.state === 'closed') return;
+    if (encoder.encodeQueueSize > 2) return;`, `  function encodeVideoFrame(frame, forcedTimestampUs, forcedCadenceUs) {
+    fixtureCadence.attempts++;
+    if (youtubeAdHold || youtubeAdShowing(videoElement)) { fixtureCadence.ad++; return; }
+    if (!encoder || encoder.state === 'closed') { fixtureCadence.encoderUnavailable++; return; }
+    if (encoder.encodeQueueSize > 2) { fixtureCadence.queue++; return; }`);
+    replaceOnce('    if (lastEncodedTimestampUs !== null && (timestampUs <= lastEncodedTimestampUs', `
+    if(lastEncodedTimestampUs!==null){
+      if(timestampUs<=lastEncodedTimestampUs||cadenceUs<=lastEncodeCadenceUs)fixtureCadence.stale++;
+      else if(cadenceUs-lastEncodeCadenceUs<intervalUs/2-1)fixtureCadence.burst++;
+      else if(cadenceUs+earlyUs<nextEncodeTimestampUs)fixtureCadence.early++;
+    }
+    if (lastEncodedTimestampUs !== null && (timestampUs <= lastEncodedTimestampUs`);
+    replaceOnce('    encoder.encode(frame, { keyFrame });',
+      '    encoder.encode(frame, { keyFrame });\n    fixtureCadence.encoded++;');
+    replaceOnce('  function handleEncodedChunk(chunk, metadata) {',
+      '  function handleEncodedChunk(chunk, metadata) {\n    fixtureCadence.chunks++;');
+    replaceOnce('    markVideoChunkEncoded(data.byteLength);',
+      '    markVideoChunkEncoded(data.byteLength);\n    fixtureCadence.sent++;');
   }
   if(audioTrackProbe){
     // A captured MediaStream can change tracks without changing its video
@@ -255,6 +307,8 @@ test('fixture-only capture variant preserves product source and clock guard', {
   assert.equal(code.includes('fixtureNextAudio=audioTrack.clone()'),audioTrackProbe);
   assert.ok(!source.includes('browserport-fixture-remove-audio'));
   assert.equal(code.includes('fixture: use real video callback'),callbackCadenceProbe);
+  assert.equal(code.includes('Video callback counters'),callbackCadenceProbe);
+  assert.ok(!source.includes('Video callback counters'));
   assert.ok(!source.includes('fixture: use real video callback'));
   assert.ok(source.includes('audioScope.initialTrackDiscards'));
   execFileSync(process.execPath,['--check',join(staged,'content.js')]);
@@ -752,9 +806,15 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
     });
   }
   const cadenceMessages=[];
+  const cadenceCounters=new Map();
   function observeCadence(page, player){
     if(!videoCadenceProbe)return;
     page.on('console',m=>{
+      const prefix='[BrowserPort fixture] Video callback counters ';
+      if(callbackCadenceProbe&&m.text().startsWith(prefix)){
+        try{cadenceCounters.set(player,JSON.parse(m.text().slice(prefix.length)));}
+        catch{cadenceCounters.set(player,null);}
+      }
       if(cadenceMessages.length<40&&m.text().includes('[BrowserPort]')&&
         (m.type()==='error'||m.type()==='warn'||m.text().includes('Encoder config selected')))
         cadenceMessages.push({player,type:m.type(),text:m.text().slice(0,1000)});
@@ -949,11 +1009,12 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
       if(callbackCadenceProbe)await page.$eval('video',(v,s)=>{v.playbackRate=s},speed);
       await until(()=>watches[i].drain().some(raw=>videoEvidence(raw,i+1)),'foreground keyframe');
       const samples=[];
-      const quality=()=>page.$eval('video',v=>{
+      const quality=event=>page.$eval('video',(v,event)=>{
+        if(event)document.dispatchEvent(new Event(event));
         const q=v.getVideoPlaybackQuality();
         return {shown:q.totalVideoFrames-q.droppedVideoFrames, time:v.currentTime};
-      });
-      const before=await quality();
+      },event);
+      const before=await quality(callbackCadenceProbe?'browserport-fixture-cadence-reset':null);
       const start=performance.now();
       watches[i].drain();
       while(performance.now()-start<4500){
@@ -966,8 +1027,17 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
         // Bound the other deck queue and keep its generation pinned.
         watches[1-i].drain();
       }
-      const after=await quality();
+      const after=await quality(callbackCadenceProbe?'browserport-fixture-cadence-snapshot':null);
       const elapsed=(performance.now()-start)/1000;
+      if(callbackCadenceProbe){
+        await until(()=>cadenceCounters.has(i+1),'actual callback counter snapshot',2000);
+        const counters=cadenceCounters.get(i+1);
+        t.diagnostic('Real Chrome callback accounting: '+JSON.stringify({player:i+1,speed,...counters}));
+        assert.ok(counters&&counters.callbacks>0,'actual callback probe active');
+        assert.equal(counters.attempts+counters.unavailable+counters.seeking,counters.callbacks);
+        assert.equal(counters.encoded+counters.ad+counters.encoderUnavailable+counters.queue+
+          counters.stale+counters.burst+counters.early,counters.attempts);
+      }
       assert.ok(samples.length>1,'actual encoded foreground video was received');
       assert.ok(samples.every((pts,j)=>j===0||pts>samples[j-1]),'monotonic encoded PTS');
       const span=(samples.at(-1)-samples[0])/1e6;
