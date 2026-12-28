@@ -59,6 +59,7 @@ if (!window.__BrowserPort_listener) {
   let audioScope = null;
   // A source sample clock is independent of JS callback scheduling.
   let audioMediaClock = null;
+  let pendingTrackClockPair = null;
   let audioClockFaults = 0;
   let lastAudioClockFaultMs = null;
   let audioClockFallbackAttempted = false;
@@ -2061,7 +2062,15 @@ if (!window.__BrowserPort_listener) {
     return Number.isSafeInteger(count) && count >= 0 ? count : null;
   }
 
+  function clearPendingTrackClockPair() {
+    const pending = pendingTrackClockPair;
+    pendingTrackClockPair = null;
+    if (pending) clearTimeout(pending.timer);
+    return pending;
+  }
+
   function retireAudioSource(reason = 'source-state', clockFault = null) {
+    clearPendingTrackClockPair();
     audioMediaClock = null;
     if (audioWatchSupported) scopedAudioNotBefore = performance.now() + SCOPED_AUDIO_SETTLE_MS;
     if (!audioScope) return;
@@ -2247,6 +2256,86 @@ if (!window.__BrowserPort_listener) {
     return predicted;
   }
 
+  // A rare Chromium TrackProcessor excursion can be larger than the existing
+  // single-buffer allowance yet return to the *original* anchor one buffer
+  // later. Do not publish the suspect buffer until that actual next buffer
+  // has arrived and both intervals are independently bounded. This is still
+  // bounded clock uncertainty, not proof that hidden partial loss is absent.
+  function trackClockPairCurrent(scope, c, reader, processor) {
+    const count = readAudioTrackDiscardCount();
+    return audioWatchSupported && scope && audioScope === scope && audioMediaClock === c
+      && scope.mode === 'track' && c.mode === 'track' && audioCaptureMode === 'track'
+      && c.socket === webSocket && c.capture === currentCaptureId && c.media === controlMediaId
+      && c.key === watchMediaKey && scope.rate === c.rate
+      && audioTrackReader === reader && audioTrackProcessor === processor
+      && webSocket?.readyState === WebSocket.OPEN && scopedAudioMediaIsCurrent(scope)
+      && count !== null && scope.initialTrackDiscards !== null && count === scope.initialTrackDiscards;
+  }
+
+  function trackClockPairSample(c, samples, rate, mediaSec, timestamp, inputFrames, previousUs, previousFrames, minPeriod) {
+    if (rate !== c.rate || !Number.isInteger(rate) || rate < 16000 || rate > 96000
+      || !Number.isInteger(samples.length) || samples.length < 1 || samples.length > 8192
+      || !Number.isFinite(mediaSec) || mediaSec < 0 || mediaSec > 604800
+      || !Number.isSafeInteger(timestamp) || timestamp < 0 || timestamp <= previousUs) return null;
+    const elapsed = inputFrames * 1e6 / rate;
+    const step = previousFrames * 1e6 / rate;
+    const position = Math.round(c.mediaUs + elapsed);
+    const minStepUs = Math.min(minPeriod, step, samples.length * 1e6 / rate);
+    if (minStepUs < 20000 || position > 604800 * 1e6
+      || Math.abs(Math.round(mediaSec * 1e6) - position) > 200000) return null;
+    const intervalError = timestamp - previousUs - step;
+    const residualUs = timestamp - c.sourceUs - elapsed;
+    const bound = Math.min(5000, minStepUs * 0.25);
+    const strict = Math.min(2000, minStepUs * 0.2);
+    return { position, minStepUs, intervalError, residualUs, bound, strict,
+      pairBound: Math.min(bound + strict, minStepUs / 3) };
+  }
+
+  function stageTrackClockPair(samples, rate, mediaSec, timestamp) {
+    const c = audioMediaClock;
+    const scope = audioScope;
+    if (!c || !scope || c.mode !== 'track') return false;
+    const first = trackClockPairSample(c, samples, rate, mediaSec, timestamp,
+      c.inputFrames, c.previousUs, c.previousFrames, c.minStepUs);
+    if (!first || first.intervalError <= first.bound || first.intervalError > first.pairBound
+      || first.residualUs <= first.bound || first.residualUs > first.pairBound
+      || Math.abs(first.residualUs - first.intervalError) > first.strict
+      || !trackClockPairCurrent(scope, c, audioTrackReader, audioTrackProcessor)) return false;
+    const pending = { scope, c, reader: audioTrackReader, processor: audioTrackProcessor,
+      samples, rate, mediaSec, timestamp, first,
+      deadline: performance.now() + Math.min(100, 2 * first.minStepUs / 1000 + 20) };
+    pendingTrackClockPair = pending;
+    pending.timer = setTimeout(() => {
+      if (pendingTrackClockPair === pending) handleAudioClockFault('long-interval');
+    }, Math.max(0, pending.deadline - performance.now()));
+    return true;
+  }
+
+  function finishTrackClockPair(pending, samples, rate, mediaSec, timestamp) {
+    const { c, scope, first } = pending;
+    if (performance.now() > pending.deadline
+      || !trackClockPairCurrent(scope, c, pending.reader, pending.processor)) return false;
+    const second = trackClockPairSample(c, samples, rate, mediaSec, timestamp,
+      c.inputFrames + pending.samples.length, pending.timestamp, pending.samples.length, first.minStepUs);
+    if (!second || first.intervalError > second.pairBound || first.residualUs > second.pairBound
+      || second.intervalError >= -second.strict || -second.intervalError > second.pairBound
+      || Math.abs(second.residualUs) > second.strict) return false;
+    // Commit both real packets together, in source order, at the original
+    // sample positions. No synthetic samples, provisional sends or new anchor.
+    c.minStepUs = second.minStepUs;
+    c.previousUs = timestamp;
+    c.previousFrames = samples.length;
+    c.previousIntervalError = second.intervalError;
+    c.inputFrames += pending.samples.length + samples.length;
+    emitAudioChunk(pending.samples, pending.rate, pending.mediaSec, first.position);
+    if (trackClockPairCurrent(scope, c, pending.reader, pending.processor)) {
+      emitAudioChunk(samples, rate, mediaSec, second.position);
+    } else {
+      retireAudioSource('source-not-eligible');
+    }
+    return true;
+  }
+
   function sendAudioChunk(samples, sampleRate, currentTimeSec, sourceClockUs) {
     if (youtubeAdHold || youtubeAdShowing(videoElement)) { retireAudioSource(); return; }
     if (!webSocket || webSocket.readyState !== WebSocket.OPEN) return;
@@ -2254,21 +2343,34 @@ if (!window.__BrowserPort_listener) {
     if (!Number.isFinite(sampleRate) || sampleRate <= 0) return;
     if (samples.length > 0xffff) return;
 
+    const previousMode = audioCaptureMode;
+    const pending = clearPendingTrackClockPair();
+    if (pending) {
+      if (finishTrackClockPair(pending, samples, sampleRate, currentTimeSec, sourceClockUs)) return;
+      // An unproved late step is a discontinuity, even if the next packet
+      // looks normal. Retire before any further PCM reaches the relay.
+      handleAudioClockFault('long-interval');
+      if (audioCaptureMode !== previousMode) return;
+      emitAudioChunk(samples, sampleRate, currentTimeSec, null);
+      return;
+    }
+    if (stageTrackClockPair(samples, sampleRate, currentTimeSec, sourceClockUs)) return;
+    const scopedPositionUs = scopedAudioPosition(sampleRate, samples.length, currentTimeSec, sourceClockUs);
+    if (audioCaptureMode !== previousMode) return;
+    emitAudioChunk(samples, sampleRate, currentTimeSec, scopedPositionUs);
+  }
+
+  function emitAudioChunk(samples, sampleRate, currentTimeSec, scopedPositionUs) {
     const payloadBytes = samples.length * 4;
     const fullHeaderSize = CHUNK_HEADER_SIZE + AUDIO_META_SIZE;
     const message = new ArrayBuffer(fullHeaderSize + payloadBytes);
     const view = new DataView(message);
-
     view.setUint8(0, CHUNK_TYPE_AUDIO);
     view.setUint8(1, CHUNK_VERSION);
     view.setUint8(2, 0);
     view.setUint8(3, 0);
     view.setUint32(4, currentPlayerId ?? 0, true);
 
-    const previousMode = audioCaptureMode;
-    const scopedPositionUs = scopedAudioPosition(sampleRate, samples.length, currentTimeSec, sourceClockUs);
-    // The callback that triggered a graph switch belongs to the old source.
-    if (audioCaptureMode !== previousMode) return;
     const timestampUs = scopedPositionUs ?? (Number.isFinite(currentTimeSec)
       ? Math.max(0, Math.round(currentTimeSec * 1_000_000))
       : 0);
@@ -2277,11 +2379,7 @@ if (!window.__BrowserPort_listener) {
     view.setUint32(CHUNK_HEADER_SIZE, Math.round(sampleRate), true);
     view.setUint16(CHUNK_HEADER_SIZE + 4, 1, true);
     view.setUint16(CHUNK_HEADER_SIZE + 6, samples.length, true);
-
-    const payload = new Float32Array(message, fullHeaderSize, samples.length);
-    payload.set(samples);
-    // An absent/invalid source clock can still serve the original legacy
-    // relay, but cannot be advertised as a continuous fixed capture.
+    new Float32Array(message, fullHeaderSize, samples.length).set(samples);
     if (scopedPositionUs !== null) prepareScopedAudio(sampleRate, samples.length, scopedPositionUs / 1_000_000);
     webSocket.send(message);
   }

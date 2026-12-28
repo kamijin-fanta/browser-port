@@ -140,7 +140,7 @@ async function stageProbeExtension(dir) {
     const hook='  function handleAudioData(audioData) {';
     replaceOnce(hook,`
       let fixturePreviousPcm=null, fixtureCurrentPcm=null, fixtureAnchorPcm=null;
-      let fixtureCalibration=false, fixtureFaults=0, fixtureAccepted=0, fixtureReturns=0;
+      let fixtureCalibration=false, fixtureFaults=0, fixtureAccepted=0, fixtureReturns=0, fixturePairChecks=0, fixturePairStages=0;
       let fixtureDropNext=false;
       const fixturePostRetirement=${handoffClockProbe?'('+createPostRetirementProbe.toString()+')()':'null'};
       ${dropProbe?"document.addEventListener('browserport-fixture-drop-pcm',()=>{fixtureDropNext=true;},{once:true});":""}
@@ -198,9 +198,9 @@ async function stageProbeExtension(dir) {
           return {rate:frame.rate,position:frame.position,timestamp:frame.timestamp,
             frames:frame.mono.length,samples:btoa(String.fromCharCode(...bytes))};
         }
-      function fixtureLogPcmPair(kind){
+      function fixtureLogPcmPair(kind, stagedFrames=0){
         const before=fixturePreviousPcm, after=fixtureCurrentPcm;
-        if(!audioScope||!before||!after||audioMediaClock?.previousUs!==before.timestamp
+        if(!audioScope||!before||!after||(!stagedFrames&&audioMediaClock?.previousUs!==before.timestamp)
           ||before.rate!==48000||after.rate!==48000
           ||before.mono.length<512||before.mono.length>8192
           ||after.mono.length<512||after.mono.length>8192) return false;
@@ -209,7 +209,7 @@ async function stageProbeExtension(dir) {
           &&anchor.mono.length>=512&&anchor.mono.length<=8192;
         console.debug('[BrowserPort fixture] PCM pair '+JSON.stringify({
           kind,before:fixturePackPcm(before),after:fixturePackPcm(after),
-          ...(anchored?{anchor:fixturePackPcm(anchor),inputFrames:audioMediaClock.inputFrames}:{})}));
+          ...(anchored?{anchor:fixturePackPcm(anchor),inputFrames:audioMediaClock.inputFrames+stagedFrames}:{})}));
         return true;
       }
     `+hook);
@@ -217,6 +217,12 @@ async function stageProbeExtension(dir) {
       'if(fixtureDropPcm(mono, audioData.sampleRate)) return;\n    fixtureObservePcm(mono, audioData.sampleRate, currentTime, audioData.timestamp);\n    sendAudioChunk(mono, audioData.sampleRate, currentTime, audioData.timestamp);');
     replaceOnce("  function handleAudioClockFault(cause) {",
       "  function handleAudioClockFault(cause) {\n    if(fixtureFaults<8&&fixtureLogPcmPair(cause)){fixtureFaults++;\n      if(cause==='long-interval'&&fixturePostRetirement&&fixtureAnchorPcm?.timestamp===audioMediaClock?.sourceUs)\n        fixturePostRetirement.arm(fixtureCurrentPcm,fixtureAnchorPcm,audioMediaClock.inputFrames);\n    }");
+    if(code.includes('function stageTrackClockPair(')){
+      replaceOnce('pendingTrackClockPair = pending;',`if(fixturePairStages<8&&fixtureLogPcmPair('product-pair-staged')) fixturePairStages++;
+        pendingTrackClockPair = pending;`);
+      replaceOnce('c.minStepUs = second.minStepUs;',`if(fixturePairChecks<8&&fixtureLogPcmPair('product-pair-accepted',pending.samples.length)) fixturePairChecks++;
+        c.minStepUs = second.minStepUs;`);
+    }
     if(code.includes('function allowBoundedTrackClockJitter(')){
       replaceOnce('c.minStepUs = minStepUs;',`
         if(c.mode==='track'&&strictCause!==null){

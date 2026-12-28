@@ -143,9 +143,10 @@ observed buffer). A single shorter return after an accepted positive timing
 excursion may exceed the adjacent-step bound only if the cumulative residual
 returns within the strict 2 ms envelope, the additional interval error is
 at most 2 ms and below a third of the shortest buffer, and the same reviewed
-scope has usable unchanged discard statistics. This does not permit larger
-positive gaps, missing whole buffers, duplicate/backward clocks, or WebAudio
-exceptions. It does not prove the absence of every possible partial sample
+scope has usable unchanged discard statistics. A larger positive gap is
+not published provisionally; the separate one-buffer paired guard below is
+required. Missing whole buffers, duplicate/backward clocks and WebAudio
+exceptions remain rejected. It does not prove the absence of every possible partial sample
 loss, and never reconnects or combines retired watches. In the independent
 synthetic A/B candidate-browsing diagnostic (CI 52347522834), B was retired
 on 26.3 ms followed by 16.2 ms for 1024-sample 48 kHz buffers; identifiable
@@ -158,15 +159,32 @@ The repeat run 52350310910 reached a different fault: opening the second
 unassigned candidate caused hidden A to retire on a **27.3 ms** step
 (expected 21.333 ms), with no reported discard and independently located
 contiguous PCM (0 samples missing, clock +5.967 ms, cumulative +5.9 ms).
-The following raw sample was not measured against that retired anchor, so
-a compensating return has not yet been established. The isolated handoff
-diagnostic now records at most eight immediate same-reader/same-media
-post-retirement pairs against the original anchor (up to 150 ms after the
-fault, including the discard delta), without rejoining the Watch or
-changing any acceptance condition. The fixture's synthetic unit tests
-distinguish a compensating return from a whole-buffer loss. Real Chrome
-must supply the next evidence before considering any product change to
-positive gaps.
+The next run 52353257396 measured an actual ordinary paired handoff with a
++5.766 ms adjacent step (cumulative +6.000 ms, identifiable PCM gap 0).
+The next raw buffer arrived 15.4 ms later, with unchanged discard stats,
+a -5.833 ms adjacent step, independently identified PCM gap 0, and
+cumulative residual +0.167 ms against the original anchor. All public
+CI acceptance steps passed; this is synthetic Chrome evidence, not
+evidence about every Chrome or YouTube playback.
+
+For this specific longer-buffer pattern, a reviewed TrackProcessor scope
+with usable unchanged discard stats can now hold one suspect buffer
+without publishing it. Only the immediate next actual buffer, within a
+fixed deadline (two shortest periods plus 20 ms, capped at 100 ms),
+may commit the pair. Each buffer period must be at least 20 ms; both
+excursions are bounded by min(7 ms, one third of the smallest period),
+the previous and final residuals must be within 2 ms of the original
+anchor. The existing media position, source, reader, processor and
+scope must remain current. Otherwise the old Watch is retired and the
+suspect buffer discarded before subsequent PCM; timeout also retires it.
+No re-anchoring, interpolation, or joining of retired watches occurs.
+Deterministic regression replays the measured intervals and rejects
+whole-buffer loss, unpaired/overshooting returns, duplicate/backward
+clock, missing/changed discard stats, changed processor/media/rate,
+shorter buffer, and timeout. As with the older guard, hidden partial loss
+cannot be ruled out by timestamps alone. The copied synthetic fixture
+can report the staged and accepted raw pair independently; hosted Chrome
+repeatability for this new guard must be checked separately.
 
 The synthetic Chrome clock probe accepts a 67-second stationary diagnostic (`BROWSER_PORT_CHROME_CLOCK_PROBE=1 BROWSER_PORT_CHROME_PROBE_SECONDS=67`) for the negotiated 63-second Watch on A/B. It reports continuity and generation without reconnecting; a negative readiness result is not a successful match.
 

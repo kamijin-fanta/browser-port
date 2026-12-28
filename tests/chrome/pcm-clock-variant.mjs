@@ -14,6 +14,8 @@ export function stageClockVariant(source,variant){
     const start='  function allowBoundedTrackClockJitter(c, intervalError, residualUs, minStepUs) {';
     if(variant==='strict'){
       replaceOnce(start,start+'\n    return false; // historical strict fixture only');
+      const pairStart='  function stageTrackClockPair(samples, rate, mediaSec, timestamp) {';
+      if(code.includes(pairStart)) replaceOnce(pairStart,pairStart+'\n    return false; // historical strict fixture only');
     } else {
       replaceOnce(`    if (!audioWatchSupported || !audioScope || audioScope.mode !== 'track'
       || !scopedAudioMediaIsCurrent(audioScope)) return false;

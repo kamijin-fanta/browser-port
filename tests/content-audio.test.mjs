@@ -325,12 +325,15 @@ function scopedFixture(youtube = false, code = source) {
   const diagnostics = [];
   const observers = [];
   const handlers = new Map();
+  const timers = new Map();
+  let nextTimer = 0;
   const location = { href: youtube ? 'https://www.youtube.com/watch?v=fixture' : 'http://127.0.0.1/test' };
   const socket = {
     readyState: 1,
     send: message => count.push(typeof message === 'string' ? JSON.parse(message) : {
       type: 'pcm', playerId: new DataView(message).getUint32(4, true),
       positionUs: Number(new DataView(message).getBigUint64(8, true)),
+      firstSample: new DataView(message).getFloat32(28,true),
     }),
   };
   const ctx = {
@@ -344,7 +347,8 @@ function scopedFixture(youtube = false, code = source) {
     },
     chrome: { runtime: { onMessage: { addListener() {} } } },
     performance: { now: () => now },
-    setTimeout() {}, clearTimeout() {},
+    setTimeout(callback, ms) { const id = ++nextTimer; timers.set(id,{callback,at:now+ms}); return id; },
+    clearTimeout(id) { timers.delete(id); },
     WebSocket: { OPEN: 1 },
     socket, tab, URL, location,
   };
@@ -369,8 +373,8 @@ function scopedFixture(youtube = false, code = source) {
       },
       trackDiscards: count => { audioTrackProcessor = { discardedFrames: count }; },
       graphSwitches: () => graphSwitches,
-      packet: (rate = 48000, frames = 2048, clockUs = testClockUs) => {
-        sendAudioChunk(new Float32Array(frames), rate, tab.currentTime, clockUs);
+      packet: (rate = 48000, frames = 2048, clockUs = testClockUs, value = 0) => {
+        sendAudioChunk(new Float32Array(frames).fill(value), rate, tab.currentTime, clockUs);
         testClockUs = Math.round(testClockUs + frames * 1_000_000 / rate);
       },
       enable: () => audioWatchSupported = true,
@@ -386,7 +390,7 @@ function scopedFixture(youtube = false, code = source) {
     };
   }`, ctx);
   return { ...ctx.sound, count, diagnostics, tab, observers, handlers,
-    tick: ms => { now += ms; }, classes: value => { classes = value; } };
+    tick: ms => { now += ms; }, runTimers: () => { for (const [id,t] of timers) if(t.at<=now){timers.delete(id);t.callback();} }, classes: value => { classes = value; } };
 }
 
 const states = list => list.map(m => m.type === 'audio-source-v1' ? m.state : m.type);
@@ -551,7 +555,7 @@ test('reviewed TrackProcessor accepts bounded wobble only with unchanged usable 
       assert.deepEqual(f.count.filter(m=>m.state==='start'||m.state==='stop').map(m=>m.state),['start']);
     }
   }
-  for(const [delta,cause] of [[42_667,'long-interval'],[26_667,'long-interval'],[0,'duplicate'],[-1,'backward']]){
+  for(const [delta,cause] of [[42_667,'long-interval'],[28_667,'long-interval'],[0,'duplicate'],[-1,'backward']]){
     const f=setup(0);f.tab.currentTime+=1024/48000;f.packet(48000,1024,1_000_000+delta);
     assert.deepEqual(states(f.count).slice(-2),['stop','pcm']);
     assert.equal(f.diagnostics.at(-1).at(2),cause);
@@ -586,7 +590,7 @@ test('a short clock step may compensate one bounded late step without widening t
   assert.deepEqual(ok.count.filter(m=>m.type==='pcm').map(m=>m.positionUs),
     Array.from({length:5},(_,i)=>Math.round(8e6+i*step)));
   // Neither a missing buffer nor an unpaired short interval gets this path.
-  for(const [ts,cause] of [[1_015_900,'short-interval'],[1_026_667,'long-interval'],[1_042_667,'long-interval']]){
+  for(const [ts,cause] of [[1_015_900,'short-interval'],[1_028_667,'long-interval'],[1_042_667,'long-interval']]){
     const f=setup();emit(f,1,ts);
     assert.equal(f.diagnostics.at(-1).at(2),cause);
   }
@@ -608,6 +612,68 @@ test('a short clock step may compensate one bounded late step without widening t
   const w=scopedFixture();w.enable();w.packet(rate,frames,1_000_000);
   emit(w,1,times[0]);emit(w,2,times[1]);
   assert.equal(w.diagnostics.at(-1).at(2),'long-interval','WebAudio guard is unchanged');
+});
+
+test('one buffered TrackProcessor excursion must return to the original anchor before publication', () => {
+  const rate=48000,frames=1024,step=frames*1e6/rate;
+  const setup=(discards=7)=>{
+    const f=scopedFixture();f.enable();f.trackClockFixture();f.trackDiscards(discards);
+    f.packet(rate,frames,1_000_000);
+    // Establish the small pre-excursion residual (actual Chrome ~+0.234ms).
+    f.tab.currentTime=8+frames/rate;f.packet(rate,frames,1_021_567);
+    return f;
+  };
+  const late=1_048_666; // +5.766ms, cumulative +5.999ms
+  const corrected=1_064_166; // -5.833ms, cumulative +0.166ms
+  const emit=(f,i,ts,rateOverride=rate,framesOverride=frames)=>{
+    f.tab.currentTime=8+i*frames/rate;f.packet(rateOverride,framesOverride,ts,i);
+  };
+  const pcm=f=>f.count.filter(m=>m.type==='pcm').map(m=>m.positionUs);
+  const watch=f=>f.count.filter(m=>m.state==='start'||m.state==='stop').map(m=>m.state);
+  const ok=setup();emit(ok,2,late);
+  assert.equal(pcm(ok).length,2,'no provisional PCM');
+  assert.deepEqual(watch(ok),['start']);
+  ok.tick(15.4);emit(ok,3,corrected);
+  assert.deepEqual(pcm(ok),Array.from({length:4},(_,i)=>Math.round(8e6+i*step)));
+  assert.deepEqual(watch(ok),['start']);
+  assert.deepEqual(ok.count.filter(m=>m.type==='pcm').map(m=>m.firstSample),[0,0,2,3]);
+  emit(ok,4,1_085_333);
+  ok.tick(100);ok.runTimers();
+  assert.deepEqual(pcm(ok),Array.from({length:5},(_,i)=>Math.round(8e6+i*step)));
+  assert.deepEqual(watch(ok),['start'],'cancelled timer cannot retire accepted pair');
+
+  for(const [name,alter,next] of [
+    ['unpaired long interval',()=>{},1_070_000],
+    ['full buffer missing',()=>{},1_091_500],
+    ['duplicate',()=>{},late],
+    ['backward',()=>{},late-1],
+    ['too short',()=>{},1_061_500],
+    ['discarded',f=>f.trackDiscards(8),corrected],
+    ['stats lost',f=>f.trackDiscards(undefined),corrected],
+    ['processor replaced',f=>f.trackDiscards(7),corrected],
+    ['deadline elapsed',f=>f.tick(100),corrected],
+    ['rate changed',()=>{},corrected],
+    ['smaller buffer',()=>{},corrected],
+  ]){
+    const f=setup();emit(f,2,late);assert.equal(pcm(f).length,2,name);
+    alter(f);emit(f,3,next,name==='rate changed'?44100:rate,name==='smaller buffer'?512:frames);
+    assert.deepEqual(watch(f),['start','stop'],name);
+    assert.equal(pcm(f).length,3,name);
+    assert.deepEqual(states(f.count).slice(-2),['stop','pcm'],name);
+  }
+  const timeout=setup();emit(timeout,2,late);timeout.tick(100);timeout.runTimers();
+  assert.deepEqual(watch(timeout),['start','stop']);
+  assert.equal(pcm(timeout).length,2,'no PCM after isolated timeout');
+  const changed=setup();emit(changed,2,late);changed.replaceRevision();
+  changed.tick(201);changed.runTimers();emit(changed,3,corrected);
+  assert.deepEqual(watch(changed),['start','stop','start']);
+  assert.equal(pcm(changed).length,3,'old buffered data never crosses revision');
+  const noStats=setup(undefined);
+  // Passing undefined to the default parameter uses 7; explicitly remove it.
+  noStats.trackDiscards(undefined);emit(noStats,2,late);
+  assert.deepEqual(watch(noStats),['start','stop']);
+  const discarded=setup();discarded.trackDiscards(8);emit(discarded,2,late);
+  assert.deepEqual(watch(discarded),['start','stop']);
 });
 
 test('clock retirement logs only the capture path and fault category, once per watch', () => {
