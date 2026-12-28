@@ -154,6 +154,20 @@ clock returned to within 0.7 ms. The strict candidate-watch assertions remain
 unchanged. The revised guard has a deterministic regression for those
 intervals; real-browser repeatability is separately measured.
 
+The repeat run 52350310910 reached a different fault: opening the second
+unassigned candidate caused hidden A to retire on a **27.3 ms** step
+(expected 21.333 ms), with no reported discard and independently located
+contiguous PCM (0 samples missing, clock +5.967 ms, cumulative +5.9 ms).
+The following raw sample was not measured against that retired anchor, so
+a compensating return has not yet been established. The isolated handoff
+diagnostic now records at most eight immediate same-reader/same-media
+post-retirement pairs against the original anchor (up to 150 ms after the
+fault, including the discard delta), without rejoining the Watch or
+changing any acceptance condition. The fixture's synthetic unit tests
+distinguish a compensating return from a whole-buffer loss. Real Chrome
+must supply the next evidence before considering any product change to
+positive gaps.
+
 The synthetic Chrome clock probe accepts a 67-second stationary diagnostic (`BROWSER_PORT_CHROME_CLOCK_PROBE=1 BROWSER_PORT_CHROME_PROBE_SECONDS=67`) for the negotiated 63-second Watch on A/B. It reports continuity and generation without reconnecting; a negative readiness result is not a successful match.
 
 The paced loopback Agent regression uses synthetic PCM only: replacement

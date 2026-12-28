@@ -63,6 +63,41 @@ assert.ok(['default','bounded','strict'].includes(clockVariant));
 assert.ok(clockVariant==='default'||fingerprintProbe,'clock alternative is isolated fixture-only');
 const dropProbe=process.env.BROWSER_PORT_CHROME_DROP_PROBE==='1';
 assert.ok(!dropProbe||(fingerprintProbe&&clockVariant==='default'&&audioProbeSeconds===17),'deliberate loss uses the product path in a separate short fixture');
+// Diagnostic only: inspect the *next* actually delivered AudioData after
+// the product has already retired a suspect long-interval Watch. No
+// restoration or acceptance of the old Watch. One-shot and same-reader,
+// same-media only. Its original sample anchor is retained for analysis.
+function createPostRetirementProbe(){
+  let pending=null, remaining=8;
+  function same(a,b){
+    return !!a&&!!b&&a.valid&&b.valid&&a.rate===48000&&b.rate===48000
+      &&a.identity.length===b.identity.length
+      &&a.identity.every((part,i)=>part===b.identity[i]);
+  }
+  function eligible(f){
+    return !!f&&f.valid&&f.mono.length>=512&&f.mono.length<=8192
+      &&Number.isSafeInteger(f.timestamp)&&Number.isFinite(f.wall)
+      &&Number.isSafeInteger(f.discards)&&f.discards>=0;
+  }
+  return {
+    arm(frame,anchor,inputFrames){
+      pending=null;
+      if(!remaining||!eligible(frame)||!eligible(anchor)||!same(frame,anchor)
+        ||!Number.isSafeInteger(inputFrames)||inputFrames<anchor.mono.length)return false;
+      pending={frame,anchor,inputFrames:inputFrames+frame.mono.length};
+      remaining--;
+      return true;
+    },
+    observe(frame){
+      const old=pending;pending=null;
+      if(!old||!eligible(frame)||!same(old.frame,frame))return null;
+      const wall=frame.wall-old.frame.wall;
+      if(wall<0||wall>150||frame.discards<old.frame.discards)return null;
+      return {before:old.frame,after:frame,anchor:old.anchor,inputFrames:old.inputFrames,
+        wallDeltaMs:+wall.toFixed(3),discardDelta:frame.discards-old.frame.discards};
+    }
+  };
+}
 async function stageProbeExtension(dir) {
   const staged=join(dir,'extension');
   await cp(extensionDir,staged,{recursive:true});
@@ -107,6 +142,7 @@ async function stageProbeExtension(dir) {
       let fixturePreviousPcm=null, fixtureCurrentPcm=null, fixtureAnchorPcm=null;
       let fixtureCalibration=false, fixtureFaults=0, fixtureAccepted=0, fixtureReturns=0;
       let fixtureDropNext=false;
+      const fixturePostRetirement=${handoffClockProbe?'('+createPostRetirementProbe.toString()+')()':'null'};
       ${dropProbe?"document.addEventListener('browserport-fixture-drop-pcm',()=>{fixtureDropNext=true;},{once:true});":""}
       function fixtureDropPcm(mono,rate){
         if(!fixtureDropNext||!audioScope||audioCaptureMode!=='track') return false;
@@ -121,6 +157,24 @@ async function stageProbeExtension(dir) {
       function fixtureObservePcm(mono,rate,position,timestamp){
         const frame={mono,rate,position,timestamp,track:audioTrack,
           video:videoElement,capture:currentCaptureId,media:controlMediaId};
+        if(fixturePostRetirement){
+          Object.assign(frame,{
+            identity:[audioTrackReader,audioTrackProcessor,audioTrack,mediaStream,
+              videoElement,currentCaptureId,controlMediaId,webSocket,watchMediaKey,
+              location.href,lastVideoSrc,lastVideoStream,nativeGrant?.seekEpoch??0],
+            valid:audioCaptureMode==='track'&&!!audioTrackReader&&captureActive
+              &&!!controlMediaId&&capturedAudioTracksCurrent()
+              &&capturedVideoIsCurrent(videoElement)&&!videoElement.paused
+              &&!videoElement.seeking&&!videoElement.ended&&Math.abs(videoElement.playbackRate-1)<=0.001,
+            wall:performance.now(),discards:readAudioTrackDiscardCount()
+          });
+          const follow=fixturePostRetirement.observe(frame);
+          if(follow)console.debug('[BrowserPort fixture] post-retirement PCM pair '+JSON.stringify({
+            kind:'post-long-interval',before:fixturePackPcm(follow.before),
+            after:fixturePackPcm(follow.after),anchor:fixturePackPcm(follow.anchor),
+            inputFrames:follow.inputFrames,wallDeltaMs:follow.wallDeltaMs,discardDelta:follow.discardDelta
+          }));
+        }
         const old=fixtureCurrentPcm;
         fixturePreviousPcm=fixtureSamePcm(old,frame)?old:null;
         fixtureCurrentPcm=frame;
@@ -135,13 +189,7 @@ async function stageProbeExtension(dir) {
           fixtureCalibration=fixtureLogPcmPair('calibration');
         }
       }
-      function fixtureLogPcmPair(kind){
-        const before=fixturePreviousPcm, after=fixtureCurrentPcm;
-        if(!audioScope||!before||!after||audioMediaClock?.previousUs!==before.timestamp
-          ||before.rate!==48000||after.rate!==48000
-          ||before.mono.length<512||before.mono.length>8192
-          ||after.mono.length<512||after.mono.length>8192) return false;
-        function pack(frame){
+      function fixturePackPcm(frame){
           const bytes=new Uint8Array(Math.ceil(frame.mono.length/4)*2);
           const view=new DataView(bytes.buffer);
           for(let i=0;i<frame.mono.length;i+=4){
@@ -150,19 +198,25 @@ async function stageProbeExtension(dir) {
           return {rate:frame.rate,position:frame.position,timestamp:frame.timestamp,
             frames:frame.mono.length,samples:btoa(String.fromCharCode(...bytes))};
         }
+      function fixtureLogPcmPair(kind){
+        const before=fixturePreviousPcm, after=fixtureCurrentPcm;
+        if(!audioScope||!before||!after||audioMediaClock?.previousUs!==before.timestamp
+          ||before.rate!==48000||after.rate!==48000
+          ||before.mono.length<512||before.mono.length>8192
+          ||after.mono.length<512||after.mono.length>8192) return false;
         const anchor=fixtureAnchorPcm;
         const anchored=fixtureSamePcm(anchor,after)&&anchor.timestamp===audioMediaClock?.sourceUs
           &&anchor.mono.length>=512&&anchor.mono.length<=8192;
         console.debug('[BrowserPort fixture] PCM pair '+JSON.stringify({
-          kind,before:pack(before),after:pack(after),
-          ...(anchored?{anchor:pack(anchor),inputFrames:audioMediaClock.inputFrames}:{})}));
+          kind,before:fixturePackPcm(before),after:fixturePackPcm(after),
+          ...(anchored?{anchor:fixturePackPcm(anchor),inputFrames:audioMediaClock.inputFrames}:{})}));
         return true;
       }
     `+hook);
     replaceOnce('sendAudioChunk(mono, audioData.sampleRate, currentTime, audioData.timestamp);',
       'if(fixtureDropPcm(mono, audioData.sampleRate)) return;\n    fixtureObservePcm(mono, audioData.sampleRate, currentTime, audioData.timestamp);\n    sendAudioChunk(mono, audioData.sampleRate, currentTime, audioData.timestamp);');
     replaceOnce("  function handleAudioClockFault(cause) {",
-      "  function handleAudioClockFault(cause) {\n    if(fixtureFaults<8&&fixtureLogPcmPair(cause)) fixtureFaults++;");
+      "  function handleAudioClockFault(cause) {\n    if(fixtureFaults<8&&fixtureLogPcmPair(cause)){fixtureFaults++;\n      if(cause==='long-interval'&&fixturePostRetirement&&fixtureAnchorPcm?.timestamp===audioMediaClock?.sourceUs)\n        fixturePostRetirement.arm(fixtureCurrentPcm,fixtureAnchorPcm,audioMediaClock.inputFrames);\n    }");
     if(code.includes('function allowBoundedTrackClockJitter(')){
       replaceOnce('c.minStepUs = minStepUs;',`
         if(c.mode==='track'&&strictCause!==null){
@@ -368,6 +422,9 @@ test('fixture-only capture variant preserves product source and clock guard', {
   assert.ok(code.includes('Math.abs(residualUs) > 2000'));
   assert.ok(code.includes('Math.abs(observedUs - predicted) > 200000'));
   assert.ok(!source.includes('fixtureLogPcmPair'));
+  assert.doesNotThrow(()=>new Function(code));
+  assert.ok(!source.includes('createPostRetirementProbe'));
+  if(handoffClockProbe)assert.ok(code.includes('function createPostRetirementProbe'));
   assert.equal(code.includes('fixtureNextAudio=audioTrack.clone()'),audioTrackProbe);
   assert.ok(!source.includes('browserport-fixture-remove-audio'));
   assert.equal(code.includes('fixture: use real video callback'),callbackCadenceProbe);
@@ -651,6 +708,56 @@ test('handoff waveform packet evidence rejects a different deck and a silent pac
     assert.equal(fixturePacketMatches(packet,i+1,refs[1-i]),false);
   }
   assert.equal(fixturePacketMatches(makePacket(new Float32Array(64000),1),1,refs[0]),false);
+});
+test('post-retirement observation retains the original anchor only for the immediate same reader frame',()=>{
+  const identity=[{}, {}, 'a', 'capture-1',0], mono=new Float32Array(1024);
+  const frame=(timestamp,wall,parts=identity,discards=0)=>({
+    timestamp,wall,identity:parts,discards,valid:true,rate:48000,mono
+  });
+  const anchor=frame(0,0), fault=frame(27300,27.3), recovery=frame(42667,42.667);
+  const probe=createPostRetirementProbe();
+  assert.equal(probe.arm(fault,anchor,1024),true);
+  const pair=probe.observe(recovery);
+  assert.equal(pair.before,fault);assert.equal(pair.after,recovery);
+  assert.equal(pair.anchor,anchor);assert.equal(pair.inputFrames,2048);
+  assert.equal(pair.discardDelta,0);assert.equal(pair.wallDeltaMs,15.367);
+  assert.equal(probe.observe(recovery),null);
+  for(const changed of [
+    frame(42667,42.667,[{},...identity.slice(1)]),
+    frame(42667,42.667,[...identity.slice(0,3),'capture-2',0]),
+    frame(42667,42.667,[...identity.slice(0,4),1]),
+    frame(42667,200),frame(42667,42.667,identity,null),
+    {...recovery,valid:false}
+  ]){
+    const guarded=createPostRetirementProbe();
+    assert.ok(guarded.arm(fault,anchor,1024));
+    assert.equal(guarded.observe(changed),null);
+    assert.equal(guarded.observe(recovery),null);
+  }
+  const discarded=createPostRetirementProbe();
+  assert.ok(discarded.arm(fault,anchor,1024));
+  assert.equal(discarded.observe(frame(42667,42.667,identity,1)).discardDelta,1);
+});
+test('post-retirement waveform can distinguish fixed-anchor return from a whole-buffer loss',()=>{
+  let seed=883;
+  const reference=Float32Array.from({length:64000},()=>{
+    seed=(Math.imul(seed,1664525)+1013904223)>>>0;
+    return (seed/4294967296-0.5)*0.3;
+  });
+  const frame=(index,timestamp)=>{
+    const frames=1024, samples=Buffer.alloc(frames/2);
+    for(let i=0;i<frames;i+=4)samples.writeInt16LE(Math.round(reference[index+i]*32768),i/2);
+    return {rate:48000,frames,timestamp,position:index/48000,samples:samples.toString('base64')};
+  };
+  const anchor=frame(24000,500000),fault=frame(25024,527300);
+  const next=frame(26048,542667);
+  const returned=analyzeFixturePair(reference,{before:fault,after:next,anchor,inputFrames:2048});
+  assert.equal(returned.category,'pcm-contiguous-clock-gap');
+  assert.equal(returned.pcmGapMs,0);assert.equal(returned.cumulative.category,'contiguous');
+  assert.equal(returned.cumulative.pcmGapMs,0);
+  const lost=analyzeFixturePair(reference,{before:fault,after:frame(27072,564000),anchor,inputFrames:2048});
+  assert.notEqual(lost.category,'contiguous');
+  assert.ok(lost.cumulative.pcmGapMs>20);
 });
 // Diagnostic only. Measure sample-clock runs inside one bound generation,
 // not the cadence of JS callbacks or network arrivals. A discontinuity
@@ -956,7 +1063,7 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
   }
   const [initial]=await browser.pages();
   const a=initial || await browser.newPage();
-  const audioPaths=[[],[]], audioGraph=[[],[]], fingerprintPairs=[[],[]], droppedPcm=[[],[]];
+  const audioPaths=[[],[]], audioGraph=[[],[]], fingerprintPairs=[[],[]], postRetirementPairs=[[],[]], droppedPcm=[[],[]];
   function observeAudioPath(page,i){
     if(!clockProbe&&!handoffClockProbe) return;
     page.on('console',m=>{
@@ -968,6 +1075,11 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
       if((fingerprintProbe||handoffClockProbe)&&m.text().startsWith(prefix)&&fingerprintPairs[i].length<25){
         try{fingerprintPairs[i].push(JSON.parse(m.text().slice(prefix.length)));}
         catch{fingerprintPairs[i].push({kind:'unreadable'});}
+      }
+      const postPrefix='[BrowserPort fixture] post-retirement PCM pair ';
+      if(handoffClockProbe&&m.text().startsWith(postPrefix)&&postRetirementPairs[i].length<8){
+        try{postRetirementPairs[i].push(JSON.parse(m.text().slice(postPrefix.length)));}
+        catch{postRetirementPairs[i].push({kind:'unreadable'});}
       }
       const dropPrefix='[BrowserPort fixture] dropped PCM ';
       if(dropProbe&&m.text().startsWith(dropPrefix)&&droppedPcm[i].length<1)
@@ -1023,6 +1135,10 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
       // No calibration means even a matching timestamp is not evidence of
       // sample continuity. Never override strict Watch identity assertions.
       t.diagnostic('Candidate handoff '+deck+' waveform calibrated: '+summary.some(row=>row.kind==='calibration'&&row.category==='contiguous'));
+      const follow=postRetirementPairs[i].map(pair=>({kind:pair.kind,
+        wallDeltaMs:pair.wallDeltaMs,discardDelta:pair.discardDelta,
+        ...analyzeFixturePair(fingerprintReference[i],pair)}));
+      t.diagnostic('Candidate handoff '+deck+' post-retirement next-frame evidence: '+JSON.stringify(follow));
     }
   });
   await observeHandoff(a,'A');
