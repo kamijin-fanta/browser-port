@@ -188,3 +188,26 @@ This does not enlarge the queue, bypass
 source invalidation, skip compressed frames, or reconnect a Watch.
 The real Chrome HD fixture enables this for each isolated Agent and
 reports the bounded reason lines before Agent shutdown.
+
+### Reproduce synthetic two-deck extension relay cadence
+
+After building the SDK-free Agent, run this from the repository root
+(Node 24+, no browser or hardware):
+
+```sh
+BROWSER_PORT_RELAY_AGENT="$PWD/agent/target/debug/browser-port" \
+BROWSER_PORT_VIDEO_WATCH_DIAGNOSTICS=1 \
+BROWSER_PORT_RELAY_BENCH=1 BROWSER_PORT_RELAY_BENCH_FPS=60 \
+BROWSER_PORT_RELAY_BENCH_BITRATE=30000000 \
+node --test --test-name-pattern='two-deck sustained packet benchmark' tests/background-assignment.test.mjs
+```
+
+Repeat at 20/30/60 fps with 8/12/30 Mbps per deck (5 seconds each).
+`RELAY_BENCH` is printed even after a delivery failure. It distinguishes
+producer wall cadence/lateness and time spent submitting packets, receiver
+arrival cadence, exact in-order byte-validated deliveries, and closures.
+The separate Agent lines report ingress spacing, queue residence and socket
+send duration. Incomplete delivery is still a failing benchmark; a late
+producer, arrival burst, or short socket send alone does not establish an
+Agent bottleneck. This fixture exercises the JSON/Port relay path using
+simulated browser APIs, not H.264 encoding, Chrome presentation or VJ output.

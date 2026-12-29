@@ -961,10 +961,49 @@ test('extension-owned transport relays independent PCM, video and control throug
 // Opt-in paced synthetic transport benchmark: no WebCodecs, no rendering,
 // no native browser CPU claim. The two source packets are created once,
 // just as an encoder supplies a typed buffer; only timestamps and flags vary.
+// Crucially, report producer cadence and Watch arrivals even on failure.
+// Queue loss must still fail; diagnostics are not a weaker acceptance gate.
+function distribution(values) {
+  if (!values.length) return null;
+  const ordered = [...values].sort((a,b) => a-b);
+  const get = frac => Number(ordered[Math.ceil(frac*ordered.length)-1].toFixed(3));
+  return { p50: get(.50), p95: get(.95), max: get(1) };
+}
+
+function cadence(timestamps, period) {
+  const gaps = timestamps.slice(1).map((time,i) => time-timestamps[i]);
+  const span = timestamps.length > 1 ? timestamps.at(-1)-timestamps[0] : 0;
+  return {
+    count: timestamps.length,
+    spanMs: Number(span.toFixed(3)),
+    wallFps: span > 0 ? Number(((timestamps.length-1)*1000/span).toFixed(2)) : null,
+    gapMs: distribution(gaps),
+    gapsOverTwoPeriods: gaps.filter(gap => gap > 2*period).length,
+  };
+}
+
+test('relay benchmark separately reports sparse producer cadence and bursty Watch arrivals', () => {
+  assert.deepEqual(cadence([], 10), {count:0,spanMs:0,wallFps:null,gapMs:null,gapsOverTwoPeriods:0});
+  assert.deepEqual(cadence([0], 10), {count:1,spanMs:0,wallFps:null,gapMs:null,gapsOverTwoPeriods:0});
+  assert.deepEqual(cadence([0,10,20,60], 10),
+    {count:4,spanMs:60,wallFps:50,gapMs:{p50:10,p95:40,max:40},gapsOverTwoPeriods:1});
+  assert.deepEqual(cadence([0,40,41,42], 10),
+    {count:4,spanMs:42,wallFps:71.43,gapMs:{p50:1,p95:40,max:40},gapsOverTwoPeriods:1});
+  assert.equal(distribution([]), null);
+});
+
 test('extension relay two-deck sustained packet benchmark', {
   skip: !process.env.BROWSER_PORT_RELAY_AGENT || process.env.BROWSER_PORT_RELAY_BENCH !== '1',
   timeout: 30000,
 }, async t => {
+  const fps = Number(process.env.BROWSER_PORT_RELAY_BENCH_FPS || 60);
+  const bitrate = Number(process.env.BROWSER_PORT_RELAY_BENCH_BITRATE || 30_000_000);
+  const seconds = 5;
+  assert.ok([20,30,60].includes(fps), 'benchmark target must be 20, 30 or 60 fps');
+  assert.ok([8_000_000,12_000_000,30_000_000].includes(bitrate), 'benchmark bitrate must be 8, 12 or 30 Mbps');
+  const frameCount = fps * seconds;
+  const bytes = Math.ceil(bitrate / (8 * fps));
+  const period = 1000 / fps;
   const address = await startRealAgent(t);
   const { a, b } = await realPublishers(t, address);
   const watchers = [
@@ -972,17 +1011,20 @@ test('extension relay two-deck sustained packet benchmark', {
     await nativeWatch(address + '/video-watch-v1', 'video', 2),
   ];
   t.after(() => { for (const watcher of watchers) watcher.ws.close(); });
-  const fps = 60, bitrate = 30_000_000, seconds = 5;
-  const frameCount = fps * seconds;
-  const bytes = bitrate / (8 * fps);
   const sources = [a, b];
-  const sentAt = [[], []], latency = [[], []], received = [0, 0];
+  const sentAt = [[], []], arrivedAt = [[], []], latency = [[], []], received = [0, 0];
+  const sendCost = [], perDeckSendCost = [[], []], firstError = [null, null];
   const expected = [1, 2].map(player => Buffer.from(
     Uint8Array.from({ length: bytes }, (_, i) => (i*17 + player*31) & 255)));
   let failure = null;
   for (let i = 0; i < 2; i++) {
     sources[i].makeFrame(bytes);
     watchers[i].consume(data => {
+      const now = performance.now();
+      // Keep the observed packet cadence even when validation fails on a
+      // later frame, but never count an invalid one as delivery.
+      if (data instanceof ArrayBuffer) arrivedAt[i].push(now);
+      if (firstError[i]) return;
       try {
         assert.equal(typeof data, 'object');
         const chunk = Buffer.from(data), seq = Number(chunk.readBigUInt64LE(8));
@@ -995,47 +1037,67 @@ test('extension relay two-deck sustained packet benchmark', {
         assert.equal(chunk.length, 20 + bytes);
         assert.equal(seq, received[i], 'sequence gap or duplicate');
         assert.ok(chunk.subarray(20).equals(expected[i]), 'packet bytes changed');
-        latency[i].push(performance.now() - sentAt[i][seq]);
+        assert.ok(Number.isFinite(sentAt[i][seq]), 'packet was actually sent');
+        latency[i].push(now - sentAt[i][seq]);
         received[i]++;
-      } catch (error) { failure = error; }
+      } catch (error) {
+        firstError[i] = error.message;
+        failure ??= error;
+      }
     });
   }
   const cpu = process.cpuUsage();
-  const start = performance.now(), sendCost = [];
-  for (let seq = 0; seq < frameCount; seq++) {
-    const wait = start + seq * 1000 / fps - performance.now();
-    if (wait > 0) await new Promise(resolve => setTimeout(resolve, wait));
-    if (failure) throw failure;
-    for (let i = 0; i < 2; i++) {
-      assert.equal(sources[i].closed(), false, 'relay closed while sending');
-      sentAt[i][seq] = performance.now();
-      sources[i].sendFrame(seq);
-      sendCost.push(performance.now() - sentAt[i][seq]);
-    }
-  }
+  const start = performance.now();
   try {
-    await until(() => failure || received.every(n => n === frameCount), 'all frames delivered', 5000);
-  } catch (error) {
-    throw Error('received=' + received.join('/') + ' sourcesClosed=' + sources.map(x => x.closed())
-      + ' watchesClosed=' + watchers.map(x => x.closed()) + ': ' + error.message);
+    for (let seq = 0; seq < frameCount; seq++) {
+      const wait = start + seq * period - performance.now();
+      if (wait > 0) await new Promise(resolve => setTimeout(resolve, wait));
+      if (failure) throw failure;
+      for (let i = 0; i < 2; i++) {
+        assert.equal(sources[i].closed(), false, 'relay closed while sending');
+        const sent = performance.now();
+        sentAt[i][seq] = sent;
+        sources[i].sendFrame(seq);
+        const cost = performance.now() - sent;
+        sendCost.push(cost);
+        perDeckSendCost[i].push(cost);
+      }
+    }
+    try {
+      await until(() => failure || received.every(n => n === frameCount), 'all frames delivered', 5000);
+    } catch (error) {
+      throw Error('received=' + received.join('/') + ' sourcesClosed=' + sources.map(x => x.closed())
+        + ' watchesClosed=' + watchers.map(x => x.closed()) + ': ' + error.message);
+    }
+    if (failure) throw failure;
+    assert.deepEqual(received, [frameCount, frameCount]);
+    assert.ok(sources.every(source => !source.closed()));
+    assert.ok(watchers.every(watch => !watch.closed()));
+  } finally {
+    // Separate the actual producer spacing, arrival spacing, and full-run
+    // throughput. A late sender can otherwise appear to be Agent loss.
+    const elapsed = performance.now() - start;
+    const used = process.cpuUsage(cpu);
+    const delivered = received.every(n => n === frameCount) && !failure
+      && sources.every(source => !source.closed()) && watchers.every(watch => !watch.closed());
+    console.log('RELAY_BENCH ' + JSON.stringify({
+      targetFps: fps, bitratePerDeck: bitrate, targetFramesPerDeck: frameCount,
+      frames: received, bytesPerFrame: bytes, passedDelivery: delivered,
+      elapsedMs: Number(elapsed.toFixed(1)),
+      deliveredFpsPerDeck: delivered ? Number((1000*frameCount/elapsed).toFixed(2)) : null,
+      nodeCpuMs: Number(((used.user + used.system)/1000).toFixed(1)),
+      sendMs: distribution(sendCost), latencyMs: latency.map(distribution),
+      producer: sentAt.map((times,i) => ({ ...cadence(times, period),
+        sendMs: distribution(perDeckSendCost[i]),
+        latenessMs: distribution(times.map((time,seq) => Math.max(0,time-(start+seq*period)))) })),
+      watchArrival: arrivedAt.map(times=>cadence(times, period)),
+      firstError, sourcesClosed: sources.map(source=>source.closed()), watchesClosed: watchers.map(w=>w.closed()),
+    }));
+    for (const watcher of watchers) watcher.ws.close();
+    // Agent opt-in timing is printed on Watch retirement. Give the close
+    // handshake time to finish before the test's Agent cleanup logs it.
+    await until(()=>watchers.every(w=>w.closed()), 'benchmark Watch close', 500).catch(()=>{});
   }
-  if (failure) throw failure;
-  assert.deepEqual(received, [frameCount, frameCount]);
-  assert.ok(sources.every(source => !source.closed()));
-  const elapsed = performance.now() - start;
-  const used = process.cpuUsage(cpu);
-  const p = values => {
-    const ordered = [...values].sort((a,b) => a-b);
-    const get = frac => Number(ordered[Math.ceil(frac*ordered.length)-1].toFixed(3));
-    return { p50: get(.50), p95: get(.95), max: get(1) };
-  };
-  console.log('RELAY_BENCH ' + JSON.stringify({
-    targetFps: fps, bitratePerDeck: bitrate, frames: received, bytesPerFrame: bytes,
-    elapsedMs: Number(elapsed.toFixed(1)),
-    deliveredFpsPerDeck: Number((1000*frameCount/elapsed).toFixed(2)),
-    nodeCpuMs: Number(((used.user + used.system)/1000).toFixed(1)),
-    sendMs: p(sendCost), latencyMs: latency.map(p),
-  }));
 });
 
 test('advertisement hold reserves only its assignment and refuses old playback until a new media is bound', async () => {
