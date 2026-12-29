@@ -29,7 +29,7 @@ jobs:
   rate-independence-diagnostic:
     # Explicitly requested investigation only; keep the regular full
     # integration job and its failures independent of repeated diagnostics.
-    if: github.event_name == 'push' && github.ref == 'refs/heads/yt-deck-browserport-integration' && (contains(github.event.head_commit.message, '[rate-independence]') || contains(github.event.head_commit.message, '[canonical-independence]'))
+    if: github.event_name == 'push' && github.ref == 'refs/heads/yt-deck-browserport-integration' && (contains(github.event.head_commit.message, '[rate-independence]') || contains(github.event.head_commit.message, '[canonical-independence]') || contains(github.event.head_commit.message, '[canonical-waveform]'))
     name: Deck independence diagnostic
     runs-on: ubuntu-latest
     timeout-minutes: 12
@@ -91,11 +91,30 @@ jobs:
             xvfb-run -a npm test || status=$?
           done
           exit "$status"
+      - name: Five isolated canonical rollover waveform fault trials
+        if: contains(github.event.head_commit.message, '[canonical-waveform]')
+        working-directory: tests/chrome
+        timeout-minutes: 6
+        env:
+          PUPPETEER_CACHE_DIR: ${{ runner.temp }}/browserport-chrome
+          BROWSER_PORT_REAL_CHROME_AGENT: ${{ github.workspace }}/agent/target/debug/browser-port
+          BROWSER_PORT_CHROME_NO_SANDBOX: '1'
+          BROWSER_PORT_CHROME_PAGE_IDENTITY_PROBE: '1'
+          BROWSER_PORT_CHROME_CANONICAL_WAVEFORM_PROBE: '1'
+        run: |
+          status=0
+          for trial in 1 2 3 4 5; do
+            echo "Canonical waveform trial: $trial"
+            xvfb-run -a npm test || status=$?
+          done
+          exit "$status"
 
   relay-only-linux:
     # Integration-branch smoke only: no proprietary NDI SDK, packaging,
-    # upload, release, or macOS/Windows runner.
-    if: github.event_name == 'push' && github.ref == 'refs/heads/yt-deck-browserport-integration'
+    # upload, release, or macOS/Windows runner. An explicit fixture-only
+    # waveform diagnostic uses its separate job; regular product pushes
+    # still run the full suite and preserve all prior failures.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/yt-deck-browserport-integration' && !contains(github.event.head_commit.message, '[canonical-waveform]')
     name: Relay-only Linux smoke
     runs-on: ubuntu-latest
     permissions:
