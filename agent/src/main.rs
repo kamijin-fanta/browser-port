@@ -17,7 +17,7 @@ use std::time::{Duration as StdDuration, Instant as StdInstant};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, RwLock};
 use tokio::time::{timeout, Duration};
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::{Bytes, Message};
 
 mod audio_watch;
 mod output_helper;
@@ -1730,7 +1730,7 @@ fn parse_helper_player_perf(value: &Value) -> Option<HelperPlayerPerf> {
 async fn handle_binary_message(
     conn_id: ConnId,
     role: Role,
-    payload: &[u8],
+    payload: &Bytes,
     state: &Arc<RwLock<SharedState>>,
     conn_tx: &mpsc::UnboundedSender<Message>,
 ) {
@@ -1792,7 +1792,9 @@ async fn handle_binary_message(
             .await
             .pcm(binary_info.player_id, conn_id, payload);
     }
-    broadcast_to_clients(state, Message::Binary(payload.to_vec().into())).await;
+    // Tungstenite already owns immutable message bytes. Both the scoped
+    // watcher and legacy fan-out can retain the same validated allocation.
+    broadcast_to_clients(state, Message::Binary(payload.clone())).await;
 }
 
 fn parse_binary_info(payload: &[u8]) -> Option<BinaryInfo> {
@@ -2188,6 +2190,40 @@ mod watch_identity_tests {
         assert_eq!(state.player_streams[&2].fps, Some(30.0));
         state.update_stream_status(2, &json!({"stats":null}));
         assert_eq!(state.player_streams[&2].fps, None);
+    }
+
+    #[tokio::test]
+    async fn binary_fanout_retains_ingress_bytes_without_copying() {
+        let state = Arc::new(RwLock::new(SharedState::default()));
+        let (owner, mut errors) = mpsc::unbounded_channel();
+        let (client_a, mut a) = mpsc::unbounded_channel();
+        let (client_b, mut b) = mpsc::unbounded_channel();
+        {
+            let mut state = state.write().await;
+            state.add_connection(10, Role::BrowserPortExtension, owner.clone());
+            state.add_connection(20, Role::Client, client_a);
+            state.add_connection(21, Role::Client, client_b);
+        }
+        let mut wire = vec![MSG_TYPE_VIDEO, 1, 1, 0];
+        wire.extend(1_u32.to_le_bytes());
+        wire.extend(10_000_u64.to_le_bytes());
+        wire.extend(4096_u32.to_le_bytes());
+        wire.extend([0x25; 4096]);
+        let payload = Bytes::from(wire);
+        let address = payload.as_ptr();
+        handle_binary_message(10, Role::BrowserPortExtension, &payload, &state, &owner).await;
+        let Some(Message::Binary(first)) = a.recv().await else {
+            panic!("missing first relay")
+        };
+        let Some(Message::Binary(second)) = b.recv().await else {
+            panic!("missing second relay")
+        };
+        assert_eq!(first.as_ptr(), address);
+        assert_eq!(second.as_ptr(), address);
+        drop(payload);
+        assert_eq!(first, second);
+        assert_eq!(first[20..], [0x25; 4096]);
+        assert!(errors.try_recv().is_err());
     }
 
     #[tokio::test]

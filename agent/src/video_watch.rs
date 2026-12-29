@@ -231,7 +231,7 @@ struct Selected {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WatchEnd {
     SourceRetired,
-    SubscriberLagged,
+    SubscriberLagged(u64),
     SourceChannelClosed,
     SubscriberClosed,
     SubscriberMessage,
@@ -244,7 +244,7 @@ impl WatchEnd {
     fn label(self) -> &'static str {
         match self {
             Self::SourceRetired => "source-retired",
-            Self::SubscriberLagged => "subscriber-lagged",
+            Self::SubscriberLagged(_) => "subscriber-lagged",
             Self::SourceChannelClosed => "source-channel-closed",
             Self::SubscriberClosed => "subscriber-closed",
             Self::SubscriberMessage => "subscriber-message",
@@ -266,6 +266,52 @@ impl WatchEnd {
     }
 }
 
+// Only enabled by the existing opt-in watch diagnostics. Keep bounded
+// timing/counter metadata, independent of source identity or message bytes.
+// A long gap before dequeue and a slow socket send have different remedies.
+#[derive(Default)]
+struct WatchTiming {
+    last_dequeue: Option<Instant>,
+    last_dequeue_gap: Duration,
+    max_dequeue_gap: Duration,
+    last_send: Duration,
+    max_send: Duration,
+    max_pending: usize,
+    sent_count: u64,
+}
+
+impl WatchTiming {
+    fn dequeued(&mut self, now: Instant, pending: usize) {
+        if let Some(previous) = self.last_dequeue.replace(now) {
+            self.last_dequeue_gap = now.saturating_duration_since(previous);
+            self.max_dequeue_gap = self.max_dequeue_gap.max(self.last_dequeue_gap);
+        }
+        self.max_pending = self.max_pending.max(pending);
+    }
+
+    fn sent(&mut self, elapsed: Duration, flushed: bool) {
+        self.last_send = elapsed;
+        self.max_send = self.max_send.max(elapsed);
+        self.sent_count = self.sent_count.saturating_add(u64::from(flushed));
+    }
+
+    fn summary(&self, now: Instant, reason: WatchEnd) -> String {
+        let since_dequeue_us = self
+            .last_dequeue
+            .map(|at| now.saturating_duration_since(at).as_micros());
+        let missed = match reason {
+            WatchEnd::SubscriberLagged(missed) => missed,
+            _ => 0,
+        };
+        format!(
+            "sent={} missed={} max_pending={} last_dequeue_gap_us={} max_dequeue_gap_us={} since_dequeue_us={:?} last_send_us={} max_send_us={}",
+            self.sent_count, missed, self.max_pending, self.last_dequeue_gap.as_micros(),
+            self.max_dequeue_gap.as_micros(), since_dequeue_us, self.last_send.as_micros(),
+            self.max_send.as_micros()
+        )
+    }
+}
+
 impl Selected {
     async fn next(&mut self) -> Result<Bytes, WatchEnd> {
         if self.stopped.load(Ordering::Acquire) {
@@ -278,7 +324,7 @@ impl Selected {
             return Err(WatchEnd::SourceRetired);
         }
         received.map_err(|error| match error {
-            broadcast::error::RecvError::Lagged(_) => WatchEnd::SubscriberLagged,
+            broadcast::error::RecvError::Lagged(missed) => WatchEnd::SubscriberLagged(missed),
             broadcast::error::RecvError::Closed => WatchEnd::SourceChannelClosed,
         })
     }
@@ -350,7 +396,7 @@ impl Registry {
         }
     }
 
-    pub(crate) fn send(&self, player: u32, owner: ConnId, payload: &[u8]) {
+    pub(crate) fn send(&self, player: u32, owner: ConnId, payload: &Bytes) {
         let Some(source) = index(player).and_then(|i| self.players[i].as_ref()) else {
             return;
         };
@@ -358,7 +404,8 @@ impl Registry {
             && source.frames.receiver_count() != 0
             && payload.len() <= MAX_FRAME
         {
-            let _ = source.frames.send(Bytes::copy_from_slice(payload));
+            // The complete immutable WebSocket message is already owned.
+            let _ = source.frames.send(payload.clone());
         }
     }
 
@@ -654,6 +701,7 @@ pub(crate) async fn serve(
     let bound = json!({"type":"video-bound-v1","playerId":player,"generation":generation});
     timeout(SEND, ws.send(Message::Text(bound.to_string().into()))).await??;
     let diagnostics = std::env::var("BROWSER_PORT_VIDEO_WATCH_DIAGNOSTICS").as_deref() == Ok("1");
+    let mut timing = diagnostics.then(WatchTiming::default);
     let reason = loop {
         let frame = tokio::select! {
             biased;
@@ -673,21 +721,41 @@ pub(crate) async fn serve(
         if selected.stopped.load(Ordering::Acquire) {
             break WatchEnd::SourceRetired;
         }
-        match timeout(SEND, ws.send(Message::Binary(frame))).await {
+        let before_send = timing.as_mut().map(|timing| {
+            let now = Instant::now();
+            timing.dequeued(now, selected.frames.len());
+            now
+        });
+        let result = timeout(SEND, ws.send(Message::Binary(frame))).await;
+        if let (Some(timing), Some(before_send)) = (timing.as_mut(), before_send) {
+            timing.sent(before_send.elapsed(), matches!(result, Ok(Ok(()))));
+        }
+        match result {
             Ok(Ok(())) => {}
             Ok(Err(err)) => {
-                WatchEnd::SendError.report(diagnostics, player);
+                report_watch_end(diagnostics, player, timing.as_ref(), WatchEnd::SendError);
                 return Err(err.into());
             }
             Err(err) => {
-                WatchEnd::SendTimeout.report(diagnostics, player);
+                report_watch_end(diagnostics, player, timing.as_ref(), WatchEnd::SendTimeout);
                 return Err(err.into());
             }
         }
     };
-    reason.report(diagnostics, player);
+    report_watch_end(diagnostics, player, timing.as_ref(), reason);
     let _ = timeout(SEND, ws.close(None)).await;
     Ok(())
+}
+
+fn report_watch_end(enabled: bool, player: u32, timing: Option<&WatchTiming>, reason: WatchEnd) {
+    // Keep the existing reason line stable for acceptance tools.
+    reason.report(enabled, player);
+    if let Some(timing) = timing {
+        eprintln!(
+            "BrowserPort video-watch timing player={player} {}",
+            timing.summary(Instant::now(), reason)
+        );
+    }
 }
 
 // This companion endpoint never subscribes to media or mutates a watch.
@@ -779,8 +847,8 @@ mod tests {
         r.start(2, 20, "B");
         let mut a = r.select(1, "1").unwrap();
         let mut b = r.select(2, "2").unwrap();
-        r.send(1, 10, b"A1");
-        r.send(2, 20, b"B1");
+        r.send(1, 10, &Bytes::from_static(b"A1"));
+        r.send(2, 20, &Bytes::from_static(b"B1"));
         r.start(1, 10, "same connection, next video");
         assert!(r.select(1, "1").is_none());
         assert_eq!(
@@ -792,13 +860,42 @@ mod tests {
         r.start(1, 11, "new connection");
         let mut new_a = r.select(1, "4").unwrap();
         r.stop(1, 10);
-        r.send(1, 10, b"retired");
-        r.send(1, 11, b"A2");
+        r.send(1, 10, &Bytes::from_static(b"retired"));
+        r.send(1, 11, &Bytes::from_static(b"A2"));
         assert_eq!(new_a.next().await.unwrap().as_ref(), b"A2");
         r.disconnect(11);
         assert_eq!(new_a.next().await, Err(WatchEnd::SourceRetired));
-        r.send(2, 20, b"B2");
+        r.send(2, 20, &Bytes::from_static(b"B2"));
         assert_eq!(b.next().await.unwrap().as_ref(), b"B2");
+    }
+
+    #[tokio::test]
+    async fn scoped_watch_shares_ingress_allocation_until_retired() {
+        let mut registry = Registry::default();
+        registry.start(1, 10, "A");
+        registry.start(2, 20, "B");
+        let mut a = registry.select(1, "1").unwrap();
+        let mut a_second = registry.select(1, "1").unwrap();
+        let mut b = registry.select(2, "2").unwrap();
+        let payload = Bytes::from(vec![0x35; 256 * 1024]);
+        let address = payload.as_ptr();
+        registry.send(1, 10, &payload);
+        drop(payload);
+        let first = a.next().await.unwrap();
+        let second = a_second.next().await.unwrap();
+        assert_eq!(first.as_ptr(), address);
+        assert_eq!(second.as_ptr(), address);
+        assert_eq!(first, second);
+        assert!(b.frames.is_empty());
+        registry.send(1, 20, &Bytes::from_static(b"wrong owner"));
+        assert!(a.frames.is_empty());
+        registry.send(1, 10, &first);
+        registry.start(1, 10, "replacement");
+        assert_eq!(a.next().await, Err(WatchEnd::SourceRetired));
+        assert_eq!(a_second.next().await, Err(WatchEnd::SourceRetired));
+        registry.send(2, 20, &Bytes::from_static(b"B still live"));
+        assert_eq!(b.next().await.unwrap().as_ref(), b"B still live");
+        assert_eq!(first[0], 0x35);
     }
 
     #[tokio::test]
@@ -812,8 +909,30 @@ mod tests {
         assert_eq!(selected.next().await, Err(WatchEnd::SourceChannelClosed));
         selected.stopped.store(true, Ordering::Release);
         assert_eq!(selected.next().await, Err(WatchEnd::SourceRetired));
-        assert_eq!(WatchEnd::SubscriberLagged.label(), "subscriber-lagged");
+        assert_eq!(WatchEnd::SubscriberLagged(1).label(), "subscriber-lagged");
         assert_eq!(WatchEnd::SendTimeout.label(), "send-timeout");
+    }
+
+    #[test]
+    fn watch_timing_reports_lag_separately_from_socket_send() {
+        let start = Instant::now();
+        let mut timing = WatchTiming::default();
+        timing.dequeued(start, 0);
+        timing.sent(Duration::from_micros(100), true);
+        timing.dequeued(start + Duration::from_millis(40), 3);
+        timing.sent(Duration::from_millis(2), true);
+        timing.dequeued(start + Duration::from_millis(100), 1);
+        timing.sent(Duration::from_micros(200), true);
+        let now = start + Duration::from_millis(420);
+        assert_eq!(
+            timing.summary(now, WatchEnd::SubscriberLagged(5)),
+            "sent=3 missed=5 max_pending=3 last_dequeue_gap_us=60000 max_dequeue_gap_us=60000 since_dequeue_us=Some(320000) last_send_us=200 max_send_us=2000"
+        );
+        timing.sent(Duration::from_millis(250), false);
+        assert_eq!(
+            timing.summary(now, WatchEnd::SendTimeout),
+            "sent=3 missed=0 max_pending=3 last_dequeue_gap_us=60000 max_dequeue_gap_us=60000 since_dequeue_us=Some(320000) last_send_us=250000 max_send_us=250000"
+        );
     }
 
     #[tokio::test]
@@ -821,10 +940,14 @@ mod tests {
         let mut r = Registry::default();
         r.start(1, 10, "A");
         let mut a = r.select(1, "1").unwrap();
-        for _ in 0..=CAPACITY {
-            r.send(1, 10, b"frame");
+        r.start(2, 20, "B");
+        let mut b = r.select(2, "2").unwrap();
+        for _ in 0..CAPACITY + 3 {
+            r.send(1, 10, &Bytes::from_static(b"frame"));
         }
-        assert_eq!(a.next().await, Err(WatchEnd::SubscriberLagged));
+        r.send(2, 20, &Bytes::from_static(b"B fresh"));
+        assert_eq!(a.next().await, Err(WatchEnd::SubscriberLagged(3)));
+        assert_eq!(b.next().await.unwrap().as_ref(), b"B fresh");
     }
     #[tokio::test]
     async fn rate_permission_is_separate_exact_and_clears_the_clock() {
