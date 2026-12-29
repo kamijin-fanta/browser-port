@@ -219,3 +219,24 @@ Use `node --js-base-64 --test ...` instead of `node --test ...` in the
 above fixture **only** on Node/V8 builds exposing that experimental flag
 to compare the native typed-array path. The real Chrome fixture uses the
 browser's available methods without forcing any flags.
+
+### Optional bound Audio Watch end reason
+
+The Audio Watch v1 list now advertises `endReasonV1: true`. A client may
+include exactly `"endReasonV1": true` in the existing reviewed bind;
+the bound acknowledgement echoes it. Without that opt-in, the legacy
+close-only behavior is unchanged. The opt-in changes neither capture
+authority, allowed length, timing, nor queue limits.
+
+A bound Watch that terminates normally on a local scope/freshness condition
+can send one `audio-ended-v1` control before closing, carrying only its
+`playerId`, `generation`, and a fixed `reason`:
+
+- `source-retired`: the selected source ended, changed, or was invalidated.
+- `subscriber-lagged`: the receiver missed packets in its bounded queue.
+- `pcm-timeout`: no new PCM arrived within the existing gap deadline.
+- `watch-deadline`: the existing fixed Watch lifetime expired.
+
+A disconnected or blocked socket can still close without a notice. No
+reason authorizes reconnect, a replacement generation, or partial receipt
+acceptance, and no source metadata or sample content is included.

@@ -628,12 +628,21 @@ async function startAgent(t) {
 function nativeSocket(address) {
   const ws = new WebSocket(address);
   ws.binaryType = 'arraybuffer';
-  let closed = false, queueDrops=0;
+  let closed = false, queueDrops=0, endNotice=null;
   const queue = [];
-  ws.onmessage = e => { queue.push(e.data); if (queue.length>512){queue.shift();queueDrops++;} };
+  ws.onmessage = e => {
+    if(rateIndependenceTrace&&address.endsWith('/audio-watch-v1')&&typeof e.data==='string'){
+      try{
+        const row=JSON.parse(e.data);
+        if(row.type==='audio-ended-v1')endNotice={playerId:row.playerId??null,generation:row.generation??null,reason:row.reason??null};
+      }catch{}
+    }
+    queue.push(e.data);
+    if (queue.length>512){queue.shift();queueDrops++;}
+  };
   ws.onclose = () => { closed=true; };
   ws.onerror = () => { closed=true; };
-  return { ws, closed:()=>closed, dropped:()=>queueDrops,
+  return { ws, closed:()=>closed, dropped:()=>queueDrops, endNotice:()=>endNotice,
     next: () => until(() => queue.length ? { data:queue.shift() } : closed ? {closed:true}:null, 'watch message'),
     drain() { return queue.splice(0); },
   };
@@ -667,14 +676,17 @@ async function watch(address, kind, player, {allowRebind=false,pair=false,long=f
       }else assert.equal(long?list.longCaptureV1:list.pairedCaptureV1,true,'Agent must explicitly support the requested capture');
       assert.ok(source.mediaIdentity,'extended capture requires correlated media');
     }
+    const endReason=rateIndependenceTrace&&kind==='audio'&&list.endReasonV1===true;
     socket.ws.send(JSON.stringify({type:continuous?'audio-bind-continuous-v1':kind+'-bind-v1',playerId:player,generation:source.generation,
-      ...(continuous?{mediaIdentity:source.mediaIdentity}:{}),...(seconds!==undefined?{captureSeconds:seconds}:{})}));
+      ...(continuous?{mediaIdentity:source.mediaIdentity}:{}),...(seconds!==undefined?{captureSeconds:seconds}:{}),
+      ...(endReason?{endReasonV1:true}:{})}));
     const bound = JSON.parse((await socket.next()).data);
     if(allowRebind && bound.type===kind+'-ended-v1' && bound.reason==='selection no longer available') return null;
     assert.equal(bound.type, continuous?'audio-bound-continuous-v1':kind+'-bound-v1');
     if(continuous)assert.equal(bound.mediaIdentity,source.mediaIdentity);
     assert.equal(bound.generation,source.generation);
     assert.equal(bound.captureSeconds,seconds,'Agent must confirm the requested bounded watch');
+    if(endReason)assert.equal(bound.endReasonV1,true,'Agent must confirm the requested end reason diagnostic');
     keep=true;
     return {...socket, source, instance:list.instance};
   } finally {
@@ -2838,9 +2850,9 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
   t.diagnostic('Real A navigation: stale permissions rejected before/after explicit reassignment; B video unchanged, B audio '+(navigationAudioRebound?'retired and rebound':'unchanged')+'; A/B PCM and keyframes delivered.');
 
   const [av,aw]=newA;
-  independenceMark('A','baseline before B grant',{generation:aw.source.generation,closed:aw.closed()});
+  independenceMark('A','baseline before B grant',{generation:aw.source.generation,closed:aw.closed(),end:aw.endNotice()});
   c=await grantPlayer(browser,extension,b,address,2);
-  independenceMark('A','after B ordinary grant',{closed:aw.closed()});
+  independenceMark('A','after B ordinary grant',{closed:aw.closed(),end:aw.endNotice()});
   grant=c.list.sources[0];
   const aBefore=await a.$eval('video',v=>v.currentTime);
   c.ws.send(JSON.stringify({type:'video-control-v1',playerId:2,generation:grant.generation,token:grant.token,action:'seek',time:60}));
@@ -2877,7 +2889,7 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
     return position>=59_500_000n && position<72_000_000n && pcm.hz>650 && pcm.hz<1150;
   }),'B audio from the new playhead before A retirement');
   t.diagnostic('B seek retired its previous PCM watch and delivered the same clip near the new playhead before stopping A.');
-  independenceMark('A','after B seek and PCM recovery',{closed:aw.closed()});
+  independenceMark('A','after B seek and PCM recovery',{closed:aw.closed(),end:aw.endNotice()});
 
   // Exercise rate consent while the same two actual assigned tabs and
   // their independently observed PCM/video generations are still live.
@@ -2894,7 +2906,7 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
   };
   assert.equal(grant.rateAllowed,undefined);
   assert.notEqual(await sendRate(grant,1.04),'accepted');
-  independenceMark('A','after unauthorized B rate rejected',{closed:aw.closed()});
+  independenceMark('A','after unauthorized B rate rejected',{closed:aw.closed(),end:aw.endNotice()});
   popup=await popupFor(browser,extension,b);
   await popup.waitForSelector('#allow-native-rate',{visible:true});
   await popup.click('#allow-native-rate');
@@ -2912,7 +2924,7 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
   const videoBefore=(await sourceList(address,'video')).sources;
   const aAudioBefore=(await sourceList(address,'audio')).sources.find(x=>x.playerId===1);
   independenceMark('A','before authorized B rate command',{
-    listedGeneration:aAudioBefore?.generation??null,closed:aw.closed(),
+    listedGeneration:aAudioBefore?.generation??null,closed:aw.closed(),end:aw.endNotice(),
     sameMedia:aAudioBefore?.mediaIdentity===aw.source.mediaIdentity,
     bSeekWatchClosed:seekAudio.closed(),
   });
@@ -2937,7 +2949,7 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
   assert.equal(whileRate.some(x=>x.playerId===2),false);
   independenceMark('A','while B rate changed',{
     listedGeneration:whileRate.find(x=>x.playerId===1)?.generation??null,
-    closed:aw.closed(),
+    closed:aw.closed(),end:aw.endNotice(),
   });
   assert.equal(whileRate.find(x=>x.playerId===1)?.generation,aAudioBefore.generation);
   const videoAfter=(await sourceList(address,'video')).sources;

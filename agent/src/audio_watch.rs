@@ -65,14 +65,40 @@ struct Selected {
     events: broadcast::Receiver<Packet>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum EndReason {
+    SourceRetired,
+    SubscriberLagged,
+    PcmTimeout,
+    WatchDeadline,
+}
+
+impl EndReason {
+    fn label(self) -> &'static str {
+        match self {
+            Self::SourceRetired => "source-retired",
+            Self::SubscriberLagged => "subscriber-lagged",
+            Self::PcmTimeout => "pcm-timeout",
+            Self::WatchDeadline => "watch-deadline",
+        }
+    }
+}
+
 impl Selected {
-    async fn next(&mut self) -> Option<Packet> {
+    async fn next(&mut self) -> Result<Packet, EndReason> {
         if self.stopped.load(Ordering::Acquire) {
-            return None;
+            return Err(EndReason::SourceRetired);
         }
         // Lag closes the scope: never hide packet loss by skipping forward.
-        let packet = self.events.recv().await.ok()?;
-        (!self.stopped.load(Ordering::Acquire)).then_some(packet)
+        let packet = self.events.recv().await;
+        if self.stopped.load(Ordering::Acquire) {
+            return Err(EndReason::SourceRetired);
+        }
+        match packet {
+            Ok(packet) => Ok(packet),
+            Err(broadcast::error::RecvError::Lagged(_)) => Err(EndReason::SubscriberLagged),
+            Err(broadcast::error::RecvError::Closed) => Err(EndReason::SourceRetired),
+        }
     }
 }
 
@@ -310,7 +336,7 @@ pub(crate) async fn serve(
     };
     let hello = json!({"type":"audio-sources-v1","protocolVersion":PROTOCOL_VERSION,"instance":instance,"pairedCaptureV1":true,"longCaptureV1":true,
         "continuousCaptureV1":{"minSeconds":CONTINUOUS_MIN_SECONDS,"maxSeconds":CONTINUOUS_MAX_SECONDS},
-        "sources":list});
+        "endReasonV1":true,"sources":list});
     timeout(SEND, ws.send(Message::Text(hello.to_string().into()))).await??;
     let choice = match timeout(CHOOSE, ws.next()).await {
         Ok(Some(Ok(Message::Text(text)))) if text.len() <= 256 => {
@@ -345,20 +371,36 @@ pub(crate) async fn serve(
     if let Some(seconds) = mode.capture_seconds() {
         bound["captureSeconds"] = json!(seconds);
     }
+    // Only opted-in bound clients receive an extra terminal control.
+    // This conveys a fixed category, not source data or new authority.
+    let end_reason = choice
+        .as_ref()
+        .is_some_and(|row| row["endReasonV1"] == true);
+    if end_reason {
+        bound["endReasonV1"] = json!(true);
+    }
     timeout(SEND, ws.send(Message::Text(bound.to_string().into()))).await??;
     let end = Instant::now() + mode.limit();
     let mut last_pcm = Instant::now();
-    loop {
-        let deadline = end.min(last_pcm + PCM_GAP);
+    let reason = loop {
+        let gap_deadline = last_pcm + PCM_GAP;
+        let deadline = end.min(gap_deadline);
         let packet = tokio::select! {
             biased;
-            _ = sleep_until(deadline) => break,
-            _ = ws.next() => break, // No further input, control or targets.
+            _ = sleep_until(deadline) => break Some(if end <= gap_deadline {
+                EndReason::WatchDeadline
+            } else {
+                EndReason::PcmTimeout
+            }),
+            _ = ws.next() => break None, // No further input, control or targets.
             packet = selected.next() => packet,
         };
-        let Some(packet) = packet else { break };
+        let packet = match packet {
+            Ok(packet) => packet,
+            Err(reason) => break Some(reason),
+        };
         if selected.stopped.load(Ordering::Acquire) {
-            break;
+            break Some(EndReason::SourceRetired);
         }
         let outgoing = match packet {
             Packet::Playback(body) => Message::Text(body.into()),
@@ -368,6 +410,11 @@ pub(crate) async fn serve(
             }
         };
         timeout(SEND, ws.send(outgoing)).await??;
+    };
+    if let Some(reason) = reason.filter(|_| end_reason) {
+        let terminal = json!({"type":"audio-ended-v1","playerId":player,
+            "generation":generation,"reason":reason.label()});
+        let _ = timeout(SEND, ws.send(Message::Text(terminal.to_string().into()))).await;
     }
     let _ = timeout(SEND, ws.close(None)).await;
     Ok(())
@@ -445,6 +492,21 @@ mod tests {
     }
 
     #[test]
+    fn end_reason_opt_in_fits_existing_bind_limit_at_maximum_identity() {
+        let owner = u64::MAX;
+        let generation = u64::MAX.to_string();
+        let media = format!("{owner}:aabbccdd-1111-4444-8888-123456789abc");
+        let list = [json!({"playerId":4,"generation":generation,"mediaIdentity":media})];
+        let choice = json!({"type":CONTINUOUS_BIND,"playerId":4,
+            "generation":generation,"mediaIdentity":media,"captureSeconds":383,"endReasonV1":true});
+        assert!(choice.to_string().len() <= 256);
+        assert_eq!(
+            reviewed_request(&choice, &list),
+            Some((4, generation.as_str(), WatchMode::Continuous(383)))
+        );
+    }
+
+    #[test]
     fn continuous_watch_has_separate_exact_media_and_duration_negotiation() {
         let source = json!({"playerId":1,"generation":"8","mediaIdentity":"1:reviewed"});
         let list = [source.clone()];
@@ -504,9 +566,9 @@ mod tests {
             let mut clock = json!({"currentTime":59.9,"duration":60.0,
                 "paused":false,"seeking":false,"playbackRate":1.0,"ended":false});
             registry.playback(1, 10, &clock);
-            assert!(matches!(a.next().await, Some(Packet::Playback(_))));
+            assert!(matches!(a.next().await, Ok(Packet::Playback(_))));
             registry.playback(2, 20, &clock);
-            assert!(matches!(b.next().await, Some(Packet::Playback(_))));
+            assert!(matches!(b.next().await, Ok(Packet::Playback(_))));
             clock["currentTime"] = json!(60.0);
             clock["ended"] = ended;
             // A different publisher cannot retire the selected scope.
@@ -514,11 +576,11 @@ mod tests {
             assert!(registry.select(1, "1").is_some());
             registry.playback(1, 10, &clock);
             registry.pcm(1, 10, &pcm(1, 0.25));
-            assert!(a.next().await.is_none());
+            assert!(matches!(a.next().await, Err(EndReason::SourceRetired)));
             assert!(registry.select(1, "1").is_none());
             registry.pcm(2, 20, &pcm(2, -0.25));
             assert!(
-                matches!(b.next().await, Some(Packet::Pcm(data)) if data.as_ref() == pcm(2, -0.25))
+                matches!(b.next().await, Ok(Packet::Pcm(data)) if data.as_ref() == pcm(2, -0.25))
             );
         }
     }
@@ -538,25 +600,23 @@ mod tests {
             Err(broadcast::error::TryRecvError::Empty)
         ));
         r.playback(1, 10, &play);
-        let Some(Packet::Playback(play)) = a.next().await else {
+        let Ok(Packet::Playback(play)) = a.next().await else {
             panic!("expected clock")
         };
         assert!(!play.contains("private"));
         r.pcm(1, 10, &pcm(1, 0.25));
         r.pcm(2, 20, &pcm(2, -0.25));
-        assert!(matches!(a.next().await, Some(Packet::Pcm(data)) if data.as_ref() == pcm(1, 0.25)));
+        assert!(matches!(a.next().await, Ok(Packet::Pcm(data)) if data.as_ref() == pcm(1, 0.25)));
         r.pcm(1, 10, &pcm(1, 0.5)[..29]);
-        assert!(a.next().await.is_none());
+        assert!(matches!(a.next().await, Err(EndReason::SourceRetired)));
         assert!(r.select(1, "1").is_none());
-        assert!(
-            matches!(b.next().await, Some(Packet::Pcm(data)) if data.as_ref() == pcm(2, -0.25))
-        );
+        assert!(matches!(b.next().await, Ok(Packet::Pcm(data)) if data.as_ref() == pcm(2, -0.25)));
         r.playback(
             2,
             20,
             &json!({"currentTime":8.0,"paused":true,"seeking":false,"playbackRate":1.0}),
         );
-        assert!(b.next().await.is_none());
+        assert!(matches!(b.next().await, Err(EndReason::SourceRetired)));
     }
 
     #[tokio::test]
@@ -567,7 +627,7 @@ mod tests {
         for _ in 0..=CAPACITY {
             r.pcm(1, 10, &pcm(1, 0.25));
         }
-        assert!(a.next().await.is_none());
+        assert!(matches!(a.next().await, Err(EndReason::SubscriberLagged)));
     }
 
     async fn receive(ws: &mut Client) -> Message {
@@ -655,6 +715,7 @@ mod tests {
         assert_eq!(list["type"], "audio-sources-v1");
         assert_eq!(list["pairedCaptureV1"], true);
         assert_eq!(list["longCaptureV1"], true);
+        assert_eq!(list["endReasonV1"], true);
         assert_eq!(
             list["continuousCaptureV1"],
             json!({"minSeconds":60,"maxSeconds":383})
@@ -666,6 +727,7 @@ mod tests {
             serde_json::from_str(receive(&mut listen).await.to_text().unwrap()).unwrap();
         assert_eq!(bound["type"], "audio-bound-v1");
         assert!(bound.get("captureSeconds").is_none());
+        assert!(bound.get("endReasonV1").is_none());
         let (mut paired, _) = connect_async(&endpoint).await.unwrap();
         let _: Value = serde_json::from_str(receive(&mut paired).await.to_text().unwrap()).unwrap();
         let mut pair_choice = choice.clone();
@@ -692,11 +754,13 @@ mod tests {
         full_choice["type"] = json!(CONTINUOUS_BIND);
         full_choice["captureSeconds"] = json!(383);
         full_choice["mediaIdentity"] = list["sources"][0]["mediaIdentity"].clone();
+        full_choice["endReasonV1"] = json!(true);
         send(&mut continuous, full_choice.clone()).await;
         let full_bound: Value =
             serde_json::from_str(receive(&mut continuous).await.to_text().unwrap()).unwrap();
         assert_eq!(full_bound["type"], CONTINUOUS_BOUND);
         assert_eq!(full_bound["captureSeconds"], 383);
+        assert_eq!(full_bound["endReasonV1"], true);
         assert_eq!(full_bound["generation"], bound["generation"]);
         assert_eq!(full_bound["mediaIdentity"], full_choice["mediaIdentity"]);
         let (mut wrong_identity, _) = connect_async(&endpoint).await.unwrap();
@@ -711,11 +775,12 @@ mod tests {
         let (mut other, _) = connect_async(&endpoint).await.unwrap();
         let _: Value = serde_json::from_str(receive(&mut other).await.to_text().unwrap()).unwrap();
         let other_choice = json!({"type":"audio-bind-v1","playerId":2,
-            "generation":list["sources"][1]["generation"],"captureSeconds":63});
+            "generation":list["sources"][1]["generation"],"captureSeconds":63,"endReasonV1":true});
         send(&mut other, other_choice).await;
         let other_bound: Value =
             serde_json::from_str(receive(&mut other).await.to_text().unwrap()).unwrap();
         assert_eq!(other_bound["captureSeconds"], 63);
+        assert_eq!(other_bound["endReasonV1"], true);
         b.send(Message::Binary(pcm(1, 1.0).into())).await.unwrap();
         b.send(Message::Binary(pcm(2, 1.0).into())).await.unwrap();
         pong(&mut b).await;
@@ -753,6 +818,13 @@ mod tests {
         assert!(receive(&mut listen).await.is_close());
         assert!(receive(&mut paired).await.is_close());
         assert!(receive(&mut long).await.is_close());
+        let terminal: Value =
+            serde_json::from_str(receive(&mut continuous).await.to_text().unwrap()).unwrap();
+        assert_eq!(
+            terminal,
+            json!({"type":"audio-ended-v1","playerId":1,
+            "generation":full_bound["generation"],"reason":"source-retired"})
+        );
         assert!(receive(&mut continuous).await.is_close());
         b.send(Message::Binary(pcm(2, -0.5).into())).await.unwrap();
         assert_eq!(receive(&mut other).await.into_data().as_ref(), pcm(2, -0.5));
@@ -761,6 +833,16 @@ mod tests {
         let ended: Value =
             serde_json::from_str(receive(&mut stale).await.to_text().unwrap()).unwrap();
         assert_eq!(ended["type"], "audio-ended-v1");
+        // Other deck kept delivering; its own PCM deadline still terminates
+        // without borrowing the retired A generation or extending the watch.
+        let terminal: Value =
+            serde_json::from_str(receive(&mut other).await.to_text().unwrap()).unwrap();
+        assert_eq!(
+            terminal,
+            json!({"type":"audio-ended-v1","playerId":2,
+            "generation":other_bound["generation"],"reason":"pcm-timeout"})
+        );
+        assert!(receive(&mut other).await.is_close());
         server.abort();
     }
 }
