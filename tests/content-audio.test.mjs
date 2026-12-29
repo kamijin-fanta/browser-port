@@ -372,6 +372,8 @@ function scopedFixture(youtube = false, code = source) {
         startAudioCaptureWebAudio = () => { graphSwitches++; audioCaptureMode = 'webaudio'; };
       },
       trackDiscards: count => { audioTrackProcessor = { discardedFrames: count }; },
+      updateTrackDiscards: count => { audioTrackProcessor.discardedFrames = count; },
+      replaceReader: () => { audioTrackReader = {}; },
       graphSwitches: () => graphSwitches,
       packet: (rate = 48000, frames = 2048, clockUs = testClockUs, value = 0) => {
         sendAudioChunk(new Float32Array(frames).fill(value), rate, tab.currentTime, clockUs);
@@ -555,7 +557,7 @@ test('reviewed TrackProcessor accepts bounded wobble only with unchanged usable 
       assert.deepEqual(f.count.filter(m=>m.state==='start'||m.state==='stop').map(m=>m.state),['start']);
     }
   }
-  for(const [delta,cause] of [[42_667,'long-interval'],[28_667,'long-interval'],[0,'duplicate'],[-1,'backward']]){
+  for(const [delta,cause] of [[42_667,'long-interval'],[30_000,'long-interval'],[0,'duplicate'],[-1,'backward']]){
     const f=setup(0);f.tab.currentTime+=1024/48000;f.packet(48000,1024,1_000_000+delta);
     assert.deepEqual(states(f.count).slice(-2),['stop','pcm']);
     assert.equal(f.diagnostics.at(-1).at(2),cause);
@@ -590,7 +592,7 @@ test('a short clock step may compensate one bounded late step without widening t
   assert.deepEqual(ok.count.filter(m=>m.type==='pcm').map(m=>m.positionUs),
     Array.from({length:5},(_,i)=>Math.round(8e6+i*step)));
   // Neither a missing buffer nor an unpaired short interval gets this path.
-  for(const [ts,cause] of [[1_015_900,'short-interval'],[1_028_667,'long-interval'],[1_042_667,'long-interval']]){
+  for(const [ts,cause] of [[1_015_900,'short-interval'],[1_030_000,'long-interval'],[1_042_667,'long-interval']]){
     const f=setup();emit(f,1,ts);
     assert.equal(f.diagnostics.at(-1).at(2),cause);
   }
@@ -723,6 +725,87 @@ test('a cumulative excursion with a smaller positive interval must also prove th
   assert.equal(pcm(revised).length,3);
   const wide=start();emit(wide,2,1_050_000); // residual > existing pair limit
   assert.deepEqual(watch(wide),['start','stop']);
+});
+
+test('observed 8ms Chrome excursion holds actual PCM until a tightly compensated return', () => {
+  // Real Chrome fourth unassigned candidate: previous residual +32us;
+  // +8.068ms long interval, then -8.134ms short interval, cumulative -34us.
+  const rate=48000,frames=1024,step=frames*1e6/rate;
+  const start=(prior=32)=>{
+    const f=scopedFixture();f.enable();f.trackClockFixture();f.trackDiscards(7);
+    f.packet(rate,frames,1_000_000);
+    f.tab.currentTime=8+frames/rate;
+    f.packet(rate,frames,Math.round(1e6+step+prior));
+    return f;
+  };
+  const late=1_050_767,returned=1_063_966;
+  const emit=(f,i,t,frameCount=frames,sampleRate=rate)=>{
+    f.tab.currentTime=8+i*frames/rate;f.packet(sampleRate,frameCount,t,i);
+  };
+  const pcm=f=>f.count.filter(m=>m.type==='pcm');
+  const watch=f=>f.count.filter(m=>m.state==='start'||m.state==='stop').map(m=>m.state);
+  const good=start();emit(good,2,late);
+  assert.deepEqual(watch(good),['start']);
+  assert.equal(pcm(good).length,2,'no speculative sample publication');
+  good.tick(12.6);emit(good,3,returned);
+  assert.deepEqual(watch(good),['start']);
+  assert.deepEqual(pcm(good).map(m=>m.positionUs),Array.from({length:4},(_,i)=>Math.round(8e6+i*step)));
+  assert.deepEqual(pcm(good).map(m=>m.firstSample),[0,0,2,3]);
+  emit(good,4,1_085_333);good.tick(100);good.runTimers();
+  assert.deepEqual(watch(good),['start']);
+  assert.equal(pcm(good).length,5);
+
+  for (const [name,alter,next,nextFrames,nextRate] of [
+    ['no compensation',()=>{},1_072_100],
+    ['whole missing frame',()=>{},1_093_433],
+    ['duplicate',()=>{},late],
+    ['backward',()=>{},late-1],
+    ['not within 500us of anchor',()=>{},1_064_900],
+    ['too early return',()=>{},1_063_200],
+    ['discarded',f=>f.updateTrackDiscards(8),returned],
+    ['discard stat unavailable',f=>f.updateTrackDiscards(undefined),returned],
+    ['processor replaced',f=>f.trackDiscards(7),returned],
+    ['reader replaced',f=>f.replaceReader(),returned],
+    ['late callback',f=>f.tick(100),returned],
+    ['geometry changed',()=>{},returned,1536],
+    ['rate changed',()=>{},returned,1024,44100],
+  ]){
+    const f=start();emit(f,2,late);assert.equal(pcm(f).length,2,name);
+    alter(f);emit(f,3,next,nextFrames,nextRate);
+    assert.deepEqual(watch(f),['start','stop'],name);
+    assert.equal(pcm(f).length,3,name);
+    assert.deepEqual(states(f.count).slice(-2),['stop','pcm'],name);
+  }
+  const timed=start();emit(timed,2,late);timed.tick(100);timed.runTimers();
+  assert.deepEqual(watch(timed),['start','stop']);
+  assert.equal(pcm(timed).length,2);
+  const oldBoundary=start(0);emit(oldBoundary,2,1_050_000);
+  assert.equal(pcm(oldBoundary).length,2);
+  oldBoundary.tick(100);oldBoundary.runTimers();
+  assert.deepEqual(watch(oldBoundary),['start','stop']);
+  const revised=start();emit(revised,2,late);revised.replaceRevision();
+  revised.tick(201);revised.runTimers();emit(revised,3,returned);
+  assert.deepEqual(watch(revised),['start','stop','start']);
+  assert.equal(pcm(revised).length,3);
+  for (const [name,f,t] of [
+    ['above 8.5ms cap',start(),1_051_500],
+    ['prior drift above 500us',start(900),1_051_635],
+  ]){
+    emit(f,2,t);assert.deepEqual(watch(f),['start','stop'],name);
+  }
+  // Other buffer geometries and WebAudio retain their prior bounds.
+  for(const [mode,r,n] of [['track',44100,1024],['track',48000,1536],['track',48000,512],['webaudio',48000,1024]]){
+    const f=scopedFixture();f.enable();
+    if(mode==='track'){f.trackClockFixture();f.trackDiscards(7);}
+    f.packet(r,n,1_000_000);f.tab.currentTime+=n/r;
+    f.packet(r,n,Math.round(1e6+n*1e6/r+8068));
+    assert.deepEqual(watch(f),['start','stop'],mode+'/'+r+'/'+n);
+  }
+  const smaller=scopedFixture();smaller.enable();smaller.trackClockFixture();smaller.trackDiscards(7);
+  smaller.packet(rate,512,1_000_000);smaller.tab.currentTime+=512/rate;
+  smaller.packet(rate,frames,1_010_667);smaller.tab.currentTime+=frames/rate;
+  smaller.packet(rate,frames,1_040_068);
+  assert.deepEqual(watch(smaller),['start','stop'],'previous smaller frame limits all subsequent holds');
 });
 
 test('clock retirement logs only the capture path and fault category, once per watch', () => {

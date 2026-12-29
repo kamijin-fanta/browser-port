@@ -2298,8 +2298,17 @@ if (!window.__BrowserPort_listener) {
     const residualUs = timestamp - c.sourceUs - elapsed;
     const bound = Math.min(5000, minStepUs * 0.25);
     const strict = Math.min(2000, minStepUs * 0.2);
+    const pairBound = Math.min(bound + strict, minStepUs / 3);
+    // Chrome's 48 kHz / 1024-frame reader has exhibited an isolated
+    // +8.068 ms step followed by -8.134 ms, with continuous fixture PCM
+    // and a return to within 34 us of the original sample anchor.
+    // Limit the extra hold allowance to that observed geometry, never
+    // a stream that has previously produced a shorter buffer.
+    const extendedPairBound = rate === 48000 && previousFrames === 1024
+      && samples.length === 1024 && minStepUs >= 1024 * 1e6 / 48000
+      ? Math.min(8500, minStepUs * 0.4) : pairBound;
     return { position, minStepUs, intervalError, residualUs, bound, strict,
-      pairBound: Math.min(bound + strict, minStepUs / 3) };
+      pairBound, extendedPairBound };
   }
 
   function stageTrackClockPair(samples, rate, mediaSec, timestamp) {
@@ -2313,12 +2322,15 @@ if (!window.__BrowserPort_listener) {
     // prior residual, followed by a +3.7ms interval). Hold that packet too:
     // the same pair limits, fixed anchor and actual compensating next
     // buffer are required. Do not treat incremental drift as an excursion.
-    if (!first || first.intervalError <= first.strict || first.intervalError > first.pairBound
-      || first.residualUs <= first.bound || first.residualUs > first.pairBound
-      || Math.abs(first.residualUs - first.intervalError) > first.strict
+    if (!first || first.intervalError <= first.strict || first.residualUs <= first.bound
       || !trackClockPairCurrent(scope, c, audioTrackReader, audioTrackProcessor)) return false;
+    const extended = first.intervalError > first.pairBound || first.residualUs > first.pairBound;
+    const limit = extended ? first.extendedPairBound : first.pairBound;
+    const anchorTolerance = extended ? 500 : first.strict;
+    if (first.intervalError > limit || first.residualUs > limit
+      || Math.abs(first.residualUs - first.intervalError) > anchorTolerance) return false;
     const pending = { scope, c, reader: audioTrackReader, processor: audioTrackProcessor,
-      samples, rate, mediaSec, timestamp, first,
+      samples, rate, mediaSec, timestamp, first, extended,
       deadline: performance.now() + Math.min(100, 2 * first.minStepUs / 1000 + 20) };
     pendingTrackClockPair = pending;
     pending.timer = setTimeout(() => {
@@ -2333,9 +2345,14 @@ if (!window.__BrowserPort_listener) {
       || !trackClockPairCurrent(scope, c, pending.reader, pending.processor)) return false;
     const second = trackClockPairSample(c, samples, rate, mediaSec, timestamp,
       c.inputFrames + pending.samples.length, pending.timestamp, pending.samples.length, first.minStepUs);
-    if (!second || first.intervalError > second.pairBound || first.residualUs > second.pairBound
-      || second.intervalError >= -second.strict || -second.intervalError > second.pairBound
-      || Math.abs(second.residualUs) > second.strict) return false;
+    if (!second) return false;
+    const limit = pending.extended ? second.extendedPairBound : second.pairBound;
+    const anchorTolerance = pending.extended ? 500 : second.strict;
+    if (first.intervalError > limit || first.residualUs > limit
+      || second.intervalError >= -second.strict || -second.intervalError > limit
+      || Math.abs(second.residualUs) > anchorTolerance
+      || (pending.extended && Math.abs(second.residualUs
+        - (first.residualUs - first.intervalError)) > anchorTolerance)) return false;
     // Commit both real packets together, in source order, at the original
     // sample positions. No synthetic samples, provisional sends or new anchor.
     c.minStepUs = second.minStepUs;
