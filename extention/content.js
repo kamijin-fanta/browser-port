@@ -1047,12 +1047,23 @@ if (!window.__BrowserPort_listener) {
           const bytes = value instanceof ArrayBuffer ? new Uint8Array(value)
             : ArrayBuffer.isView(value) ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength) : null;
           if (!bytes || 4 * Math.ceil(bytes.byteLength / 3) > limit) { finish(true); return; }
-          // Avoid one huge spread call; preserve the exact binary frame.
-          let raw = '';
-          for (let i = 0; i < bytes.length; i += 8192) {
-            raw += String.fromCharCode(...bytes.subarray(i, i + 8192));
-          }
-          data = btoa(raw);
+          try {
+            // Modern Chromium can encode the exact typed-array view directly,
+            // avoiding intermediate JS strings and per-chunk spread calls.
+            // Chrome 116+ still uses the bounded legacy path if unavailable.
+            if (typeof bytes.toBase64 === 'function') {
+              // Some early implementations ignored byteOffset. A nonzero
+              // offset must never expose bytes preceding the supplied view.
+              // Normal complete encoded packets already start at offset 0.
+              data = (bytes.byteOffset === 0 ? bytes : bytes.slice()).toBase64();
+            } else {
+              let raw = '';
+              for (let i = 0; i < bytes.length; i += 8192) {
+                raw += String.fromCharCode(...bytes.subarray(i, i + 8192));
+              }
+              data = btoa(raw);
+            }
+          } catch { finish(true); return; }
           kind = 'binary';
         }
         const size = data.length * (kind === 'text' ? 4 : 1) + 64;

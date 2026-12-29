@@ -13,8 +13,8 @@ const page = id => 'https://video.example/watch/' + id;
 const activeTab = id => ({ id, url: page(id), status: 'complete', windowId: id + 100 });
 const tick = () => new Promise(setImmediate);
 
-function fixture({ nativeAddress = null, grantTimers = false } = {}) {
-  let listener, update, remove, connect, selected = activeTab(11);
+function fixture({ nativeAddress = null, grantTimers = false, forceLegacyBase64 = false } = {}) {
+  let listener, update, remove, connect, selected = activeTab(11), legacyDecodes=0;
   const calls = [];
   const sockets = [];
   const hook = {};
@@ -35,7 +35,7 @@ function fixture({ nativeAddress = null, grantTimers = false } = {}) {
   }
   const ctx = {
     console: { log() {}, warn() {} },
-    crypto: { randomUUID }, URL, atob,
+    crypto: { randomUUID }, URL, atob: value => { legacyDecodes++; return atob(value); },
     setInterval() {},
     setTimeout(fn, ms) { if (grantTimers && ms <= 150) return setTimeout(fn, ms); },
     clearTimeout(timer) { if (grantTimers) clearTimeout(timer); },
@@ -84,7 +84,8 @@ function fixture({ nativeAddress = null, grantTimers = false } = {}) {
       },
     },
   };
-  runInNewContext(source, ctx);
+  runInNewContext((forceLegacyBase64 ? 'delete Uint8Array.fromBase64;\n' : '') + source
+    + '\nglobalThis.nativeDecodeAvailable = typeof Uint8Array.fromBase64 === "function";', ctx);
   const request = (message, sender = { url: popup }) => new Promise(resolve => {
     if (!listener(message, sender, resolve)) resolve(undefined);
   });
@@ -106,11 +107,12 @@ function fixture({ nativeAddress = null, grantTimers = false } = {}) {
     return port;
   };
   return { calls, hook, request, assign, assignments, update, remove, sockets, openPort,
+    nativeDecodeAvailable: ctx.nativeDecodeAvailable, legacyDecodes: () => legacyDecodes,
     select: id => { selected = activeTab(id); } };
 }
 
-async function seeded() {
-  const f = fixture();
+async function seeded(options) {
+  const f = fixture(options);
   assert.equal((await f.assign(11, 1)).success, true);
   f.select(12);
   assert.equal((await f.assign(12, 2)).success, true);
@@ -529,8 +531,8 @@ const relayBinary = (seq, player, kind = 1) => {
   return { seq, kind: 'binary', data: bytes.toString('base64') };
 };
 
-async function relaySeeded() {
-  const f = await seeded();
+async function relaySeeded(options) {
+  const f = await seeded(options);
   assert.equal((await f.request({ type: 'SAVE_SETTINGS', settings: { extensionRelay: true } })).success, true);
   return f;
 }
@@ -588,6 +590,40 @@ test('extension relay preserves binary packets and separate A/B lifetimes', asyn
   b.receive(relayText(3, 'playback', 2));
   assert.equal(sb.sent.length, 3);
   assert.equal(f.openPort(rows[1]).disconnected, true, 'retired capture cannot reconnect');
+});
+
+test('relay decodes padded packets exactly in native and legacy modes without bypassing identity checks', async () => {
+  for (const forceLegacyBase64 of [true,false]) {
+    const f=await relaySeeded({forceLegacyBase64});
+    const row=(await f.assignments())[1], port=f.openPort(row), socket=f.sockets.at(-1);
+    socket.open();
+    for(const [i,length] of [1,2,3,62500].entries()){
+      const bytes=Buffer.alloc(20+length);
+      bytes[0]=1;bytes[1]=1;bytes.writeUInt32LE(1,4);bytes.writeUInt32LE(length,16);
+      for(let j=20;j<bytes.length;j++) bytes[j]=(j*13)&255;
+      port.receive({seq:i+1,kind:'binary',data:bytes.toString('base64')});
+      assert.deepEqual(Buffer.from(socket.sent.at(-1)),bytes);
+    }
+    assert.equal(f.legacyDecodes(),f.nativeDecodeAvailable?0:4);
+    assert.equal(port.disconnected,false);
+    const invalid=relayBinary(5,2);
+    port.receive(invalid);
+    assert.equal(port.disconnected,true);
+    assert.equal(socket.sent.length,4,'a valid binary encoding cannot bypass the pinned player');
+  }
+});
+
+test('native relay decoder never falls back to lenient decoding of an incomplete final chunk', async () => {
+  const f=await relaySeeded();
+  if (!f.nativeDecodeAvailable) return;
+  const row=(await f.assignments())[1], port=f.openPort(row), socket=f.sockets.at(-1);
+  socket.open();
+  const bytes=Buffer.alloc(22);
+  bytes[0]=1;bytes[1]=1;bytes.writeUInt32LE(1,4);bytes.writeUInt32LE(2,16);
+  port.receive({seq:1,kind:'binary',data:bytes.toString('base64').replace(/=+$/,'')});
+  assert.equal(port.disconnected,true);
+  assert.equal(socket.sent.length,0);
+  assert.equal(f.legacyDecodes(),0);
 });
 
 test('relay rejects wrong-player, invalid, out-of-order and buffered packets instead of dropping a frame', async () => {

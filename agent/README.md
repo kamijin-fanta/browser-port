@@ -211,3 +211,11 @@ send duration. Incomplete delivery is still a failing benchmark; a late
 producer, arrival burst, or short socket send alone does not establish an
 Agent bottleneck. This fixture exercises the JSON/Port relay path using
 simulated browser APIs, not H.264 encoding, Chrome presentation or VJ output.
+
+The extension detects native `Uint8Array.toBase64`/`fromBase64` when
+available and otherwise uses the bounded legacy conversion. The same
+packet validation, Port credit limits and Watch retirement rules apply.
+Use `node --js-base-64 --test ...` instead of `node --test ...` in the
+above fixture **only** on Node/V8 builds exposing that experimental flag
+to compare the native typed-array path. The real Chrome fixture uses the
+browser's available methods without forcing any flags.

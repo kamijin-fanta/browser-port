@@ -6,9 +6,9 @@ import { runInNewContext } from 'node:vm';
 const source = readFileSync(new URL('../extention/content.js', import.meta.url), 'utf8');
 const entry = '  consumePendingSearchRequest();\n}\n';
 
-function fixture({ failConnect = false } = {}) {
+function fixture({ failConnect = false, forceLegacyBase64 = false } = {}) {
   const sent = [], seen = [];
-  let onMessage, onDisconnect, disconnected = false, name;
+  let onMessage, onDisconnect, disconnected = false, name, legacyEncodes = 0;
   const port = {
     postMessage(value) { sent.push(value); },
     disconnect() { disconnected = true; onDisconnect?.(); },
@@ -27,10 +27,11 @@ function fixture({ failConnect = false } = {}) {
       connect(value) { name = value.name; if (failConnect) throw Error('blocked'); return port; },
       sendMessage() { return Promise.resolve(); },
       onMessage: { addListener() {} },
-    } }, btoa, URL, console, seen,
+    } }, btoa: value => { legacyEncodes++; return btoa(value); }, URL, console, seen,
   };
   assert.ok(source.endsWith(entry));
-  runInNewContext(source.slice(0, -entry.length) + `
+  runInNewContext((forceLegacyBase64 ? 'delete Uint8Array.prototype.toBase64;\n' : '') + source.slice(0, -entry.length) + `
+    globalThis.nativeEncodeAvailable = typeof Uint8Array.prototype.toBase64 === 'function';
     globalThis.attempt = () => {
       captureActive = true; currentPlayerId = 1; currentCaptureId = 'capture-a';
       CONFIG.EXTENSION_RELAY = true;
@@ -43,13 +44,18 @@ function fixture({ failConnect = false } = {}) {
     relay.onmessage = event => seen.push(event.data);
     globalThis.sendBinary = () => relay.send(new Uint8Array([0, 255, 128, 3]));
     globalThis.sendRawAudio = () => relay.send(new Uint8Array([2, 50, 0, 127]).buffer);
+    globalThis.sendSlice = (length, dataView) => {
+      const backing = new Uint8Array(length + 3);
+      for (let i=0; i<backing.length; i++) backing[i]=(i*31+17)&255;
+      relay.send(dataView ? new DataView(backing.buffer, 1, length) : backing.subarray(1,1+length));
+    };
     globalThis.sendMany = n => { for (let i = 0; i < n; i++) relay.send('x'); };
     globalThis.sendHuge = () => relay.send(new Uint8Array(7 * 1024 * 1024));
     }
   }`, ctx);
   if (!failConnect) assert.equal(name, 'browserport-local-relay-v1:capture-a');
   return { ctx, sent, seen, message: m => onMessage(m), disconnected: () => disconnected,
-    remoteClose: () => onDisconnect() };
+    remoteClose: () => onDisconnect(), legacyEncodes: () => legacyEncodes };
 }
 const open = f => f.message({ kind: 'open' });
 const flush = () => Promise.resolve();
@@ -76,6 +82,22 @@ test('content port sends exact text and binary in ordered sequence, accepts ACKs
   f.ctx.relay.send('old');
   assert.equal(f.sent.length, 3);
   assert.deepEqual(f.seen, ['open', 'command', 'close']);
+});
+
+test('relay encodes exact typed-array slices and padding in native and legacy modes', () => {
+  for (const forceLegacyBase64 of [true,false]) {
+    const f=fixture({forceLegacyBase64});open(f);
+    for(const length of [1,2,3,8193,62520]){
+      for(const dataView of [false,true]){
+        f.ctx.sendSlice(length,dataView);
+        const expected=Buffer.from(Uint8Array.from({length},(_,i)=>((i+1)*31+17)&255));
+        assert.equal(f.sent.at(-1).data,expected.toString('base64'));
+        f.message({kind:'ack',seq:f.sent.at(-1).seq});
+      }
+    }
+    assert.equal(f.legacyEncodes(),f.ctx.nativeEncodeAvailable?0:10);
+    assert.equal(f.disconnected(),false);
+  }
 });
 
 test('bounded pending messages fail closed, ordered ACKs release capacity, large frames do not queue', async () => {
