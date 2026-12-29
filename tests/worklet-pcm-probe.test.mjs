@@ -61,7 +61,7 @@ test('long focus comparison spreads four switches past the midpoint',()=>{
 });
 test('long waveform readiness requires both fixed generations, full waveform and observed focus',()=>{
   const deck={sameGeneration:true,closed:false,gaps:0,longestSec:67};
-  const waveform={verified:true,checkedSeconds:67};
+  const waveform={verified:true,checkedSeconds:67,offsets:{stable:true}};
   const focus=Array.from({length:4},()=>({targetVisible:true,otherHidden:true}));
   const ready=(rows=[deck,deck],waves=[waveform,waveform],vis=focus)=>
     waveformReceiptReady(rows,waves,67,vis);
@@ -72,5 +72,55 @@ test('long waveform readiness requires both fixed generations, full waveform and
   assert.equal(ready([deck,{...deck,longestSec:65}]),false);
   assert.equal(ready(undefined,[waveform,{...waveform,verified:false}]),false);
   assert.equal(ready(undefined,[waveform,{...waveform,checkedSeconds:65}]),false);
+  assert.equal(ready(undefined,[waveform,{...waveform,offsets:{stable:false}}]),false);
+  assert.equal(ready(undefined,[waveform,{...waveform,offsets:null}]),false);
   assert.equal(ready(undefined,undefined,[...focus.slice(0,3),{targetVisible:true,otherHidden:false}]),false);
+});
+
+test('fixed waveform diagnostics distinguish sample slips from clock offsets without reanchoring',()=>{
+  let seed=851;
+  const reference=Float32Array.from({length:120000},()=>{
+    seed=(Math.imul(seed,1664525)+1013904223)>>>0;
+    return (seed/2**32-0.5)*0.25;
+  });
+  const packet=(m,source,clock)=>m.accept({
+    samples:reference.slice(source,source+1024),rate:48000,position:clock/48000});
+  const shiftedClock=fixedWaveformMeter(reference);
+  packet(shiftedClock,24000,24000);
+  packet(shiftedClock,25024,25028);
+  assert.equal(shiftedClock.stats().verified,true);
+  assert.deepEqual(shiftedClock.stats().offsets,{
+    firstSamples:0,lastSamples:-4,minSamples:-4,maxSamples:0,minDisplacement:0,maxDisplacement:0,
+    spanSamples:4,stable:true,absoluteAligned:true});
+  packet(shiftedClock,26048,26304);
+  assert.equal(shiftedClock.stats().verified,true);
+  assert.equal(shiftedClock.stats().offsets.stable,false);
+  assert.equal(shiftedClock.stats().offsets.absoluteAligned,false);
+  // Stable timestamp but one missing sample, followed by a true return.
+  const slip=fixedWaveformMeter(reference);
+  packet(slip,24000,24000);
+  packet(slip,25025,25024);
+  packet(slip,26048,26048);
+  const s=slip.stats();
+  assert.equal(s.verified,false);
+  assert.equal(s.failed,1);
+  assert.equal(s.faults.relocationMatches,1);
+  assert.equal(s.faults.first.relocated.sourceDisplacementSamples,1);
+  assert.equal(s.faults.first.relocated.clockOffsetSamples,1);
+  assert.equal(s.faults.recoveredRuns,1);
+  assert.equal(s.offsets.maxDisplacement,1);
+  // A 1024-sample drop can be located independently but cannot be accepted.
+  const lost=fixedWaveformMeter(reference);
+  packet(lost,24000,24000);
+  packet(lost,26048,25024);
+  packet(lost,27072,26048);
+  assert.equal(lost.stats().verified,false);
+  assert.equal(lost.stats().faults.first.relocated.sourceDisplacementSamples,1024);
+  assert.equal(lost.stats().faults.relocationAttempts,1);
+  const unknown=fixedWaveformMeter(reference);
+  packet(unknown,24000,24000);
+  unknown.accept({samples:new Float32Array(1024),rate:48000,position:25024/48000});
+  assert.equal(unknown.stats().faults.first.relocated,null);
+  assert.equal(unknown.stats().faults.unlocatedFaults,1);
+  assert.equal(unknown.stats().verified,false);
 });

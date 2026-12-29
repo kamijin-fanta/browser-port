@@ -120,6 +120,15 @@ export function stageWorkletProbe(source){
 
 export function fixedWaveformMeter(reference){
   let anchor=null,framesSeen=0,packets=0,checked=0,failed=0,minimum=1;
+  let firstFault=null,lastFault=null,lastRelocationPacket=-Infinity,relocationAttempts=0,
+    relocationMatches=0,unlocatedFaults=0,recoveredRuns=0,wasFault=false;
+  let firstOffset=null,lastOffset=null,minOffset=Infinity,maxOffset=-Infinity;
+  let minDisplacement=Infinity,maxDisplacement=-Infinity;
+  const samplesPerSecond=48000;
+  // At most 1 bounded relocalization per ~second within a fault run,
+  // plus the first faulty packet of a new run. Hard cap protects the
+  // test's browser/event-loop cadence even with alternating good/bad PCM.
+  const relocationLimit=96;
   function correlation(samples,index){
     if(index<0||index+samples.length>reference.length)return 0;
     let s=0,r=0,ss=0,rr=0,sr=0,n=0;
@@ -131,32 +140,87 @@ export function fixedWaveformMeter(reference){
     const x=ss-s*s/n,y=rr-r*r/n;
     return x/n>1e-6&&y/n>1e-6?(sr-s*r/n)/Math.sqrt(x*y):0;
   }
+  function locate(samples,position,expected=null){
+    // Search all nearby sample phases first, not just a stride-four grid:
+    // a one-sample insertion or deletion may destroy a noise correlation.
+    // Require a unique peak separated from other plausible candidates.
+    if(expected!==null){
+      const peaks=[];
+      for(let delta=-256;delta<=256;delta++){
+        const index=expected+delta;
+        if(index>=0&&index+samples.length<=reference.length)
+          peaks.push({index,correlation:correlation(samples,index)});
+      }
+      peaks.sort((a,b)=>b.correlation-a.correlation);
+      const best=peaks[0];
+      if(best&&best.correlation>=0.68){
+        const alternative=peaks.find(p=>Math.abs(p.index-best.index)>=96);
+        const margin=best.correlation-Math.max(0,alternative?.correlation??0);
+        if(margin>=0.08)return {...best,margin};
+      }
+    }
+    const raw=Buffer.alloc(Math.ceil(samples.length/4)*2);
+    for(let i=0;i<samples.length;i+=4){
+      if(!Number.isFinite(samples[i]))return null;
+      raw.writeInt16LE(Math.round(Math.max(-1,Math.min(32767/32768,samples[i]))*32768),i/2);
+    }
+    return locateFixtureFrame(reference,{rate:samplesPerSecond,frames:samples.length,
+      position,timestamp:Math.round(position*1e6),samples:raw.toString('base64')});
+  }
+  function recordOffset(index,expected,position){
+    const offset=index-Math.round(position*samplesPerSecond);
+    const displacement=index-expected;
+    if(firstOffset===null)firstOffset=offset;
+    lastOffset=offset; minOffset=Math.min(minOffset,offset); maxOffset=Math.max(maxOffset,offset);
+    minDisplacement=Math.min(minDisplacement,displacement);
+    maxDisplacement=Math.max(maxDisplacement,displacement);
+    return {clockOffsetSamples:offset,sourceDisplacementSamples:displacement};
+  }
   return {
     accept({samples,rate,position}){
       packets++;
-      if(rate!==48000||!(samples instanceof Float32Array)||samples.length<512||samples.length>8192
-        ||!Number.isFinite(position)) {failed++;return;}
+      if(rate!==samplesPerSecond||!(samples instanceof Float32Array)||samples.length<512||samples.length>8192
+        ||!Number.isFinite(position)||position<0) {failed++;return;}
       if(anchor===null){
-        const raw=Buffer.alloc(Math.ceil(samples.length/4)*2);
-        for(let i=0;i<samples.length;i+=4){
-          if(!Number.isFinite(samples[i])){failed++;return;}
-          raw.writeInt16LE(Math.round(Math.max(-1,Math.min(32767/32768,samples[i]))*32768),i/2);
-        }
-        const located=locateFixtureFrame(reference,{rate,frames:samples.length,
-          position,timestamp:Math.round(position*1e6),samples:raw.toString('base64')});
+        const located=locate(samples,position);
         if(!located){failed++;return;}
         anchor=located.index;
       }
-      // Fixed position from first uniquely located packet; no per-packet
-      // lag search or reanchor to hide dropped/duplicated source samples.
-      const c=correlation(samples,anchor+framesSeen);
+      // Fixed position from the first uniquely located packet. Relocation
+      // below is evidence only: never amend the anchor or the verdict.
+      const expected=anchor+framesSeen;
+      const c=correlation(samples,expected);
       minimum=Math.min(minimum,c);
       checked++;framesSeen+=samples.length;
-      if(c<0.68)failed++;
+      if(c>=0.68){
+        recordOffset(expected,expected,position);
+        if(wasFault)recoveredRuns++;
+        wasFault=false;
+        return;
+      }
+      failed++;
+      if(relocationAttempts<relocationLimit&&(!wasFault||packets-lastRelocationPacket>=48)){
+        relocationAttempts++;
+        lastRelocationPacket=packets;
+        const located=locate(samples,position,expected);
+        const fault={packet:packets,position,expectedSample:expected,correlation:+c.toFixed(4),
+          relocated:located?{sample:located.index,correlation:+located.correlation.toFixed(4),
+            ...recordOffset(located.index,expected,position)}:null};
+        if(located)relocationMatches++;else unlocatedFaults++;
+        if(firstFault===null)firstFault=fault;
+        lastFault=fault;
+      }
+      wasFault=true;
     },
     stats:()=>({packets,checked,failed,anchored:anchor!==null,
-      checkedSeconds:framesSeen/48000,minimumCorrelation:checked?+minimum.toFixed(4):null,
-      verified:anchor!==null&&failed===0&&checked===packets})
+      checkedSeconds:framesSeen/samplesPerSecond,minimumCorrelation:checked?+minimum.toFixed(4):null,
+      verified:anchor!==null&&failed===0&&checked===packets,
+      offsets:firstOffset===null?null:{firstSamples:firstOffset,lastSamples:lastOffset,
+        minSamples:minOffset,maxSamples:maxOffset,minDisplacement,maxDisplacement,
+        spanSamples:maxOffset-minOffset,stable:maxOffset-minOffset<=96,
+        absoluteAligned:Math.max(Math.abs(minOffset),Math.abs(maxOffset))<=96},
+      faults:{relocationAttempts,relocationMatches,unlocatedFaults,recoveredRuns,
+        first:firstFault,last:lastFault}})
   };
 }
 
@@ -168,10 +232,13 @@ export function waveformFocusSchedule(seconds,longFocus){
   return Array.from({length:4},(_,i)=>(i+1)*(longFocus?seconds*1000/5:3000));
 }
 
+// The fixed source-to-clock offset may be corrected by audio matching.
+// A changing offset over 2ms is never advertised as ready in this diagnostic,
+// independently of the relay clock continuity or a static absolute offset.
 export function waveformReceiptReady(rows,waveforms,seconds,focusEvidence=[]){
   return rows.length===2&&waveforms.length===2
     &&focusEvidence.every(row=>row.targetVisible && row.otherHidden)
     &&rows.every((row,i)=>row.sameGeneration&&!row.closed&&row.gaps===0
       &&row.longestSec>=seconds-0.5&&waveforms[i].verified
-      &&waveforms[i].checkedSeconds>=seconds-0.5);
+      &&waveforms[i].checkedSeconds>=seconds-0.5&&waveforms[i].offsets?.stable===true);
 }
