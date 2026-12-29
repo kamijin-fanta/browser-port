@@ -1098,8 +1098,20 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
   skip: !binary, timeout: hdStress?330000:threeMinuteWaveformProbe?300000:terminalProbe?170000:150000,
 }, async t => {
   const dir=await mkdtemp(join(tmpdir(),'browserport-chrome-fixture-'));
-  let browser, server;
+  let browser, server, relayTraceSession;
+  const relayCloseTrace={workerObserved:false,stage:'startup',content:[],worker:[]};
+  const relayTraceStart=performance.now();
+  const recordRelayClose=(side,reason,player)=>{
+    const rows=relayCloseTrace[side];
+    if(rows.length>=32||typeof reason!=='string'||!/^[a-z-]{1,40}$/.test(reason))return;
+    rows.push({ms:Math.round(performance.now()-relayTraceStart),stage:relayCloseTrace.stage,
+      ...(player?{player}:{}),reason});
+  };
   t.after(async()=>{
+    // Report before closing the browser, so teardown cannot look like a
+    // failure during a measured high-rate focus transition.
+    if(hdCadenceProbe)t.diagnostic('HD relay close categories: '+JSON.stringify(relayCloseTrace));
+    if(relayTraceSession)await relayTraceSession.detach().catch(()=>{});
     try { if (browser) await browser.close(); }
     finally {
       if (server) {
@@ -1152,6 +1164,23 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
   t.diagnostic(await browser.version());
   const extension=await browser.installExtension(clockProbe||readerProbe||audioTrackProbe||callbackCadenceProbe||independentWaveformProbe||clockMetadataProbe ? await stageProbeExtension(dir) : extensionDir);
   assert.ok(extension.id);
+  if(hdCadenceProbe){
+    // Capture only numeric timing and closed reason categories from the
+    // temporary fixture's service worker. No diagnostic is a success
+    // condition or a substitute for the original Watch/frame assertions.
+    try{
+      const target=await browser.waitForTarget(t=>t.type()==='service_worker'&&t.url()===`chrome-extension://${extension.id}/background.js`,{timeout:10000});
+      relayTraceSession=await target.createCDPSession();
+      relayTraceSession.on('Runtime.consoleAPICalled',event=>{
+        if(event.args?.[0]?.value==='[BrowserPort] Worker relay closed:')recordRelayClose('worker',event.args[1]?.value);
+      });
+      await relayTraceSession.send('Runtime.enable');
+      relayCloseTrace.workerObserved=true;
+    }catch{
+      // The original HD assertions still run if this separate observer
+      // cannot attach. Distinguish no events from no observation.
+    }
+  }
   // Observe Chrome's actual loading boundary, without altering assignment
   // state or permissions. A loading notification is conservatively treated
   // as a new document by the product; same-document events without one may
@@ -1244,6 +1273,10 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
   function observeCadence(page, player){
     if(!videoCadenceProbe)return;
     page.on('console',m=>{
+      const closePrefix='[BrowserPort] Content relay closed: ';
+      const message=m.text();
+      if(hdCadenceProbe&&message.startsWith(closePrefix))
+        recordRelayClose('content',message.slice(closePrefix.length),player);
       const prefix='[BrowserPort fixture] Video callback counters ';
       if(callbackCadenceProbe&&m.text().startsWith(prefix)){
         try{cadenceCounters.set(player,JSON.parse(m.text().slice(prefix.length)));}
@@ -1498,6 +1531,7 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
       }
     };
     for(let round=1;round<=hdFocusRounds;round++)for(const focus of [0,1]){
+      relayCloseTrace.stage='round-'+round+'-focus-'+(focus+1);
       await pages[focus].bringToFront();
       for(let i=0;i<20;i++){await wait(50);drain();}
       const before=await Promise.all(pages.map(snapshot));
@@ -1555,6 +1589,7 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
       t.diagnostic('Real Chrome HD continuity: '+JSON.stringify({height:fixtureSize[1],rounds:hdFocusRounds,
         player:i+1,packets,maxPtsGapMs,transitionMaxPtsGapMs,transitionPackets,queueDrops:w.dropped()-initialDrops[i]}));
     }
+    relayCloseTrace.stage='decode-after-capture';
     // Decode only after the continuous capture. Blocking the event loop
     // with FFprobe during the trial would distort socket reception.
     watches.forEach(w=>w.ws.close());

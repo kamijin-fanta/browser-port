@@ -1036,7 +1036,7 @@ if (!window.__BrowserPort_listener) {
     const socket = {
       readyState: WebSocket.CONNECTING,
       onopen: null, onmessage: null, onclose: null, onerror: null,
-      close: () => finish(true),
+      close: () => finish(true, 'local-close'),
       send(value) {
         if (socket.readyState !== WebSocket.OPEN) return;
         let data, kind;
@@ -1046,7 +1046,15 @@ if (!window.__BrowserPort_listener) {
         } else {
           const bytes = value instanceof ArrayBuffer ? new Uint8Array(value)
             : ArrayBuffer.isView(value) ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength) : null;
-          if (!bytes || 4 * Math.ceil(bytes.byteLength / 3) > limit) { finish(true); return; }
+          if (!bytes) { finish(true, 'invalid-binary'); return; }
+          const encodedSize = 4 * Math.ceil(bytes.byteLength / 3);
+          if (encodedSize > limit) { finish(true, 'packet-too-large'); return; }
+          // Check the exact base64 cost before encoding. If the relay is
+          // already full, do not allocate/copy another multi-MiB string.
+          if (outstanding + encodedSize + 64 > limit || pending.size >= 256) {
+            finish(true, 'content-queue-limit');
+            return;
+          }
           try {
             // Modern Chromium can encode the exact typed-array view directly,
             // avoiding intermediate JS strings and per-chunk spread calls.
@@ -1063,20 +1071,23 @@ if (!window.__BrowserPort_listener) {
               }
               data = btoa(raw);
             }
-          } catch { finish(true); return; }
+          } catch { finish(true, 'base64-failed'); return; }
           kind = 'binary';
         }
         const size = data.length * (kind === 'text' ? 4 : 1) + 64;
-        if (outstanding + size > limit || pending.size >= 256) { finish(true); return; }
+        if (outstanding + size > limit || pending.size >= 256) { finish(true, 'content-queue-limit'); return; }
         const seq = ++sequence;
         pending.set(seq, size);
         outstanding += size;
-        try { port.postMessage({ kind, data, seq }); } catch { finish(true); }
+        try { port.postMessage({ kind, data, seq }); } catch { finish(true, 'port-send-failed'); }
       },
     };
-    function finish(disconnect) {
+    function finish(disconnect, reason) {
       if (socket.readyState === WebSocket.CLOSED) return;
       socket.readyState = WebSocket.CLOSED;
+      // Closed categories only; never log data, URL, token, player or
+      // media identifiers. One notification per relay lifetime.
+      console.debug?.('[BrowserPort] Content relay closed:', reason);
       pending.clear();
       outstanding = 0;
       if (disconnect) { try { port.disconnect(); } catch {} }
@@ -1084,7 +1095,7 @@ if (!window.__BrowserPort_listener) {
       // a send hits the queue cap inside an encoder callback.
       Promise.resolve().then(() => socket.onclose?.());
     }
-    port.onDisconnect.addListener(() => finish(false));
+    port.onDisconnect.addListener(() => finish(false, 'port-disconnected'));
     port.onMessage.addListener(message => {
       if (socket.readyState === WebSocket.CLOSED) return;
       if (message?.kind === 'open' && socket.readyState === WebSocket.CONNECTING) {
@@ -1099,7 +1110,7 @@ if (!window.__BrowserPort_listener) {
         && typeof message.data === 'string') {
         socket.onmessage?.({ data: message.data });
       } else {
-        finish(true);
+        finish(true, 'unexpected-port-message');
       }
     });
     return socket;

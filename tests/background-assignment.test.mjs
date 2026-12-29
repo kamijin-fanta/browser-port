@@ -15,7 +15,7 @@ const tick = () => new Promise(setImmediate);
 
 function fixture({ nativeAddress = null, grantTimers = false, forceLegacyBase64 = false } = {}) {
   let listener, update, remove, connect, selected = activeTab(11), legacyDecodes=0;
-  const calls = [];
+  const calls = [], diagnostics = [];
   const sockets = [];
   const hook = {};
   class Socket {
@@ -34,7 +34,7 @@ function fixture({ nativeAddress = null, grantTimers = false, forceLegacyBase64 
     constructor(url) { super(url); sockets.push(this); }
   }
   const ctx = {
-    console: { log() {}, warn() {} },
+    console: { log() {}, warn() {}, debug:(...args)=>diagnostics.push(args) },
     crypto: { randomUUID }, URL, atob: value => { legacyDecodes++; return atob(value); },
     setInterval() {},
     setTimeout(fn, ms) { if (grantTimers && ms <= 150) return setTimeout(fn, ms); },
@@ -106,7 +106,7 @@ function fixture({ nativeAddress = null, grantTimers = false, forceLegacyBase64 
     connect(port);
     return port;
   };
-  return { calls, hook, request, assign, assignments, update, remove, sockets, openPort,
+  return { calls, diagnostics, hook, request, assign, assignments, update, remove, sockets, openPort,
     nativeDecodeAvailable: ctx.nativeDecodeAvailable, legacyDecodes: () => legacyDecodes,
     select: id => { selected = activeTab(id); } };
 }
@@ -642,6 +642,31 @@ test('relay rejects wrong-player, invalid, out-of-order and buffered packets ins
     p.receive(fault);
     assert.equal(p.disconnected, true);
     assert.equal(sock.sent.length, 0);
+  }
+});
+
+test('worker queue overload, protocol error and remote socket loss have distinct closed reasons', async () => {
+  for(const fault of ['worker-queue-limit','unexpected-sequence','invalid-packet','socket-closed','socket-error','assignment-retired','port-disconnected']){
+    const f=await relaySeeded();
+    const rows=await f.assignments();
+    const a=f.openPort(rows[1]), sa=f.sockets.at(-1);
+    const b=f.openPort(rows[2]), sb=f.sockets.at(-1);
+    sa.open();sb.open();
+    if(fault==='worker-queue-limit'){sa.bufferedAmount=8*1024*1024;a.receive(relayBinary(1,1));}
+    if(fault==='unexpected-sequence')a.receive(relayBinary(2,1));
+    if(fault==='invalid-packet')a.receive(relayBinary(1,2));
+    if(fault==='socket-closed')sa.close();
+    if(fault==='socket-error')sa.onerror();
+    if(fault==='assignment-retired')await f.request({type:'UNASSIGN_PLAYER',playerId:1});
+    if(fault==='port-disconnected')a.disconnect();
+    assert.equal(a.disconnected,true);
+    assert.equal(sa.readyState,3);
+    assert.equal(sa.sent.length,0);
+    a.disconnect();
+    assert.deepEqual(f.diagnostics,[['[BrowserPort] Worker relay closed:',fault]]);
+    assert.equal(b.disconnected,false);
+    b.receive(relayBinary(1,2));
+    assert.equal(sb.sent.length,1);
   }
 });
 

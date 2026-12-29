@@ -7,7 +7,7 @@ const source = readFileSync(new URL('../extention/content.js', import.meta.url),
 const entry = '  consumePendingSearchRequest();\n}\n';
 
 function fixture({ failConnect = false, forceLegacyBase64 = false } = {}) {
-  const sent = [], seen = [];
+  const sent = [], seen = [], diagnostics = [];
   let onMessage, onDisconnect, disconnected = false, name, legacyEncodes = 0;
   const port = {
     postMessage(value) { sent.push(value); },
@@ -27,7 +27,7 @@ function fixture({ failConnect = false, forceLegacyBase64 = false } = {}) {
       connect(value) { name = value.name; if (failConnect) throw Error('blocked'); return port; },
       sendMessage() { return Promise.resolve(); },
       onMessage: { addListener() {} },
-    } }, btoa: value => { legacyEncodes++; return btoa(value); }, URL, console, seen,
+    } }, btoa: value => { legacyEncodes++; return btoa(value); }, URL, console: {...console,debug:(...args)=>diagnostics.push(args)}, seen,
   };
   assert.ok(source.endsWith(entry));
   runInNewContext((forceLegacyBase64 ? 'delete Uint8Array.prototype.toBase64;\n' : '') + source.slice(0, -entry.length) + `
@@ -51,10 +51,11 @@ function fixture({ failConnect = false, forceLegacyBase64 = false } = {}) {
     };
     globalThis.sendMany = n => { for (let i = 0; i < n; i++) relay.send('x'); };
     globalThis.sendHuge = () => relay.send(new Uint8Array(7 * 1024 * 1024));
+    globalThis.sendSized = n => relay.send(new Uint8Array(n));
     }
   }`, ctx);
   if (!failConnect) assert.equal(name, 'browserport-local-relay-v1:capture-a');
-  return { ctx, sent, seen, message: m => onMessage(m), disconnected: () => disconnected,
+  return { ctx, sent, seen, diagnostics, message: m => onMessage(m), disconnected: () => disconnected,
     remoteClose: () => onDisconnect(), legacyEncodes: () => legacyEncodes };
 }
 const open = f => f.message({ kind: 'open' });
@@ -134,4 +135,31 @@ test('a failed opt-in extension port never falls back to a page-origin socket', 
   f.ctx.attempt();
   assert.deepEqual(f.seen, []);
   assert.equal(f.sent.length, 0);
+});
+
+test('content relay reports closed categories once and preflights binary credits before allocating base64', async () => {
+  const f=fixture({forceLegacyBase64:true});open(f);
+  f.ctx.sendMany(256);
+  f.ctx.sendBinary();
+  assert.equal(f.legacyEncodes(),0,'message cap rejects before conversion');
+  assert.equal(f.sent.length,256);
+  assert.equal(f.disconnected(),true);
+  f.remoteClose();
+  await flush();
+  assert.deepEqual(f.diagnostics,[['[BrowserPort] Content relay closed:','content-queue-limit']]);
+  const g=fixture({forceLegacyBase64:true});open(g);
+  g.ctx.sendSized(3*1024*1024); // 4 MiB base64 + header accounting
+  g.ctx.sendSized(3*1024*1024); // exact prior cap would reject
+  assert.equal(g.legacyEncodes(),1,'byte cap rejects before conversion');
+  assert.equal(g.sent.length,1);
+  assert.equal(g.disconnected(),true);
+  assert.deepEqual(g.diagnostics,[['[BrowserPort] Content relay closed:','content-queue-limit']]);
+  const h=fixture();open(h);
+  h.ctx.sendHuge();
+  assert.deepEqual(h.diagnostics,[['[BrowserPort] Content relay closed:','packet-too-large']]);
+  const i=fixture();open(i);
+  i.message({kind:'ack',seq:7});
+  assert.deepEqual(i.diagnostics,[['[BrowserPort] Content relay closed:','unexpected-port-message']]);
+  const j=fixture();open(j);j.remoteClose();
+  assert.deepEqual(j.diagnostics,[['[BrowserPort] Content relay closed:','port-disconnected']]);
 });

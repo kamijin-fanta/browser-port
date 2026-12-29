@@ -745,9 +745,12 @@ function startLocalRelay(port) {
   const relay = { close, activate };
   const current = () => !closed && localRelays.get(captureId) === relay
     && state.settings.wsUrl === address && relayPlayer(port, captureId) === playerId;
-  function close() {
+  function close(reason = 'assignment-retired') {
     if (closed) return;
     closed = true;
+    // Closed categories only, without endpoint, packet or tab identity.
+    // Keep one reason per relay; downstream closure never overwrites it.
+    console.debug?.('[BrowserPort] Worker relay closed:', reason);
     if (localRelays.get(captureId) === relay) localRelays.delete(captureId);
     if (socket) {
       socket.onopen = socket.onmessage = socket.onerror = socket.onclose = null;
@@ -756,45 +759,47 @@ function startLocalRelay(port) {
     try { port.disconnect(); } catch {}
   }
   function post(message) {
-    if (!current()) { close(); return; }
-    try { port.postMessage(message); } catch { close(); }
+    if (!current()) { close('assignment-retired'); return; }
+    try { port.postMessage(message); } catch { close('port-send-failed'); }
   }
   localRelays.set(captureId, relay);
-  port.onDisconnect.addListener(close);
+  port.onDisconnect.addListener(() => close('port-disconnected'));
   port.onMessage.addListener(message => {
-    if (!current() || socket?.readyState !== WebSocket.OPEN
-      || message?.seq !== lastSeq + 1) { close(); return; }
+    if (!current()) { close('assignment-retired'); return; }
+    if (socket?.readyState !== WebSocket.OPEN) { close('socket-not-open'); return; }
+    if (message?.seq !== lastSeq + 1) { close('unexpected-sequence'); return; }
     const packet = relayPacket(message, playerId);
     // text may require four UTF-8 bytes per code unit; account
     // conservatively. Never drop individual H.264 frames to catch up.
     const bytes = typeof packet === 'string' ? packet.length * 4 : packet?.byteLength;
-    if (!packet || !Number.isFinite(bytes) || !Number.isFinite(socket.bufferedAmount)
-      || socket.bufferedAmount + bytes > LOCAL_RELAY_MAX) {
-      close();
+    if (!packet || !Number.isFinite(bytes)) { close('invalid-packet'); return; }
+    if (!Number.isFinite(socket.bufferedAmount)) { close('invalid-socket-buffer'); return; }
+    if (socket.bufferedAmount + bytes > LOCAL_RELAY_MAX) {
+      close('worker-queue-limit');
       return;
     }
     try {
       socket.send(packet);
       lastSeq = message.seq;
       post({ kind: 'ack', seq: lastSeq });
-    } catch { close(); }
+    } catch { close('socket-send-failed'); }
   });
   function activate() {
     if (socket || closed) return;
     if (!current() || state.assignments[playerId]?.captureId !== captureId) return;
     // START_CAPTURE may open the port before its acknowledgment. Do not
     // register a new socket with the Agent until the handoff is committed.
-    try { socket = new WebSocket(address); } catch { close(); return; }
+    try { socket = new WebSocket(address); } catch { close('socket-connect-failed'); return; }
     socket.onopen = () => post({ kind: 'open' });
     socket.onmessage = event => {
       // Agent-to-extension commands are JSON only. Bound message cost too.
       if (typeof event.data !== 'string' || event.data.length > LOCAL_RELAY_MAX / 4) {
-        close(); return;
+        close('invalid-agent-message'); return;
       }
       post({ kind: 'message', data: event.data });
     };
-    socket.onerror = close;
-    socket.onclose = close;
+    socket.onerror = () => close('socket-error');
+    socket.onclose = () => close('socket-closed');
   }
   activate();
 }
