@@ -55,6 +55,10 @@ const cadenceTarget=hdCadenceProbe?60:callbackCadenceProbe?15:30;
 const fixtureSize=hdCadenceProbe?(hdCadenceProfile==='720'?[1280,720]:[1920,1080]):[320,180];
 assert.ok([clockProbe,readerProbe,pauseProbe,loopProbe,Boolean(terminalProbe),assignmentGrantProbe,audioTrackProbe,videoCadenceProbe,pageIdentityProbe,crossTabProbe].filter(Boolean).length <= 1,'test arms use independent profiles');
 const rateIndependenceTrace=process.env.BROWSER_PORT_CHROME_RATE_INDEPENDENCE_TRACE==='1';
+const canonicalIndependenceTrace=process.env.BROWSER_PORT_CHROME_CANONICAL_INDEPENDENCE_TRACE==='1';
+assert.ok(!canonicalIndependenceTrace||pageIdentityProbe,'canonical trace requires the canonical page fixture');
+assert.ok(!canonicalIndependenceTrace||!rateIndependenceTrace,'one independence trace at a time');
+const independenceTrace=rateIndependenceTrace||canonicalIndependenceTrace;
 assert.ok(!rateIndependenceTrace||![clockProbe,readerProbe,pauseProbe,loopProbe,terminalProbe,assignmentGrantProbe,audioTrackProbe,videoCadenceProbe,pageIdentityProbe,crossTabProbe].some(Boolean),
   'rate independence diagnostics observe the regular unmodified dual-deck acceptance');
 
@@ -631,7 +635,7 @@ function nativeSocket(address) {
   let closed = false, queueDrops=0, endNotice=null;
   const queue = [];
   ws.onmessage = e => {
-    if(rateIndependenceTrace&&address.endsWith('/audio-watch-v1')&&typeof e.data==='string'){
+    if(independenceTrace&&address.endsWith('/audio-watch-v1')&&typeof e.data==='string'){
       try{
         const row=JSON.parse(e.data);
         if(row.type==='audio-ended-v1')endNotice={playerId:row.playerId??null,generation:row.generation??null,reason:row.reason??null};
@@ -676,7 +680,7 @@ async function watch(address, kind, player, {allowRebind=false,pair=false,long=f
       }else assert.equal(long?list.longCaptureV1:list.pairedCaptureV1,true,'Agent must explicitly support the requested capture');
       assert.ok(source.mediaIdentity,'extended capture requires correlated media');
     }
-    const endReason=rateIndependenceTrace&&kind==='audio'&&list.endReasonV1===true;
+    const endReason=independenceTrace&&kind==='audio'&&list.endReasonV1===true;
     socket.ws.send(JSON.stringify({type:continuous?'audio-bind-continuous-v1':kind+'-bind-v1',playerId:player,generation:source.generation,
       ...(continuous?{mediaIdentity:source.mediaIdentity}:{}),...(seconds!==undefined?{captureSeconds:seconds}:{}),
       ...(endReason?{endReasonV1:true}:{})}));
@@ -1162,24 +1166,24 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
   const independenceEvents=[];
   const independenceStart=performance.now();
   function independenceMark(deck,event,details={}){
-    if(!rateIndependenceTrace)return;
+    if(!independenceTrace)return;
     independenceEvents.push({ms:Math.round(performance.now()-independenceStart),deck,event,...details});
     if(independenceEvents.length>160)independenceEvents.shift();
   }
   async function observeIndependence(page,deck){
-    if(!rateIndependenceTrace)return;
+    if(!independenceTrace)return;
     page.on('console',message=>{
       const value=message.text();
       if(value.startsWith('[BrowserPort] Audio watch retired:')||
         value.startsWith('[BrowserPort] Audio clock fault:')||
         value.startsWith('[BrowserPort] Audio track reader')||
-        value.startsWith('[Rate independence fixture] '))
+        value.startsWith('[Independence fixture] '))
         independenceMark(deck,'browser',{message:value.slice(0,350)});
     });
     await page.evaluateOnNewDocument(()=>{
       function log(event){
         const video=document.querySelector('video');
-        console.debug('[Rate independence fixture] '+JSON.stringify({
+        console.debug('[Independence fixture] '+JSON.stringify({
           event,visibility:document.visibilityState,
           paused:video?.paused,seeking:video?.seeking,
           rate:video?.playbackRate,readyState:video?.readyState,
@@ -1191,7 +1195,8 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
         document.addEventListener(event,()=>log(event),true);
     });
   }
-  if(rateIndependenceTrace)t.after(()=>t.diagnostic('Rate independence bounded trace: '+JSON.stringify(independenceEvents)));
+  if(independenceTrace)t.after(()=>t.diagnostic(
+    (canonicalIndependenceTrace?'Canonical independence bounded trace: ':'Rate independence bounded trace: ')+JSON.stringify(independenceEvents)));
   await observeIndependence(a,'A');
 
   const audioPaths=[[],[]], audioGraph=[[],[]], fingerprintPairs=[[],[]], postRetirementPairs=[[],[]], droppedPcm=[[],[]];
@@ -1840,6 +1845,11 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
     assert.equal(av.source.youtubePageVideoId,fixtureVideoIds[0]);
     assert.equal(bv.source.youtubePageVideoId,undefined);
     assert.equal(av.source.generation,grant.generation);
+    function markCanonicalB(stage,details={}){
+      independenceMark('B',stage,{generation:bw.source.generation,closed:bw.closed(),
+        end:bw.endNotice(),videoClosed:bv.closed(),...details});
+    }
+    markCanonicalB('before A page identity change');
     const originalElement=await a.$eval('video',v=>{
       v.dataset.canonicalFixture='original';
       return {src:v.currentSrc,time:v.currentTime};
@@ -1854,6 +1864,7 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
     });
     await a.evaluate(id=>history.replaceState(null,'','/watch?v='+id),fixtureVideoIds[1]);
     await until(()=>av.closed()&&aw.closed(),'old canonical A video and PCM watches retired');
+    markCanonicalB('after A old Watches retired');
     await staleGrantRejected(address,grant);
     // The only canonical test tab is A. A loading notification can carry
     // either the old or new tab URL; keep the observed event itself.
@@ -1888,6 +1899,7 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
       t.diagnostic('Relay audio players: '+JSON.stringify((await sourceList(address,'audio')).sources.map(({playerId,generation})=>({playerId,generation}))));
       throw error;
     }
+    markCanonicalB('after A new video ready',{loading:observedLoading});
     const newAV=await watch(address,'video',1);
     t.after(()=>newAV.ws.close());
     assert.equal(newAV.source.generation,fresh.generation);
@@ -1905,6 +1917,7 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
       until(()=>newAV.drain().some(raw=>videoEvidence(raw,1)),'new canonical A keyframe'),
       until(()=>newAW.drain().some(raw=>pcmEvidence(raw,1)),'new canonical A PCM frames'),
     ]);
+    markCanonicalB('after A new PCM ready');
     // A query/fragment change preserving the exact page keeps the video
     // Watch alive; this is not a claim of continuous audio permission.
     await pageUpdateWorker.evaluate(()=>{globalThis.__canonicalFixtureUpdates.length=0});
@@ -1932,6 +1945,7 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
     assert.equal(videoRows.find(row=>row.playerId===2)?.generation,bv.source.generation);
     assert.equal(bv.closed(),false);
     const bAudio=(await sourceList(address,'audio')).sources.find(row=>row.playerId===2);
+    markCanonicalB('after A same-ID query change',{loading:sameIdLoading,listedGeneration:bAudio?.generation??null});
     assert.equal(bAudio?.generation,bw.source.generation,'independent B audio generation');
     assert.equal(bw.closed(),false);
     await Promise.all([
