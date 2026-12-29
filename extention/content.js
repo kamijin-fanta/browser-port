@@ -2304,11 +2304,15 @@ if (!window.__BrowserPort_listener) {
     // and a return to within 34 us of the original sample anchor.
     // Limit the extra hold allowance to that observed geometry, never
     // a stream that has previously produced a shorter buffer.
-    const extendedPairBound = rate === 48000 && previousFrames === 1024
-      && samples.length === 1024 && minStepUs >= 1024 * 1e6 / 48000
-      ? Math.min(8500, minStepUs * 0.4) : pairBound;
+    const exactChromeGeometry = rate === 48000 && previousFrames === 1024
+      && samples.length === 1024 && minStepUs >= 1024 * 1e6 / 48000;
+    // Chrome 160 also produced a +8.533ms residual, just inside 40%
+    // of this exact period, followed by a fully compensated return.
+    // One nanosecond is only floating-point comparison slack at the
+    // exact rational boundary; it is far below timestamp resolution.
+    const extendedPairBound = exactChromeGeometry ? minStepUs * 0.4 + 0.001 : pairBound;
     return { position, minStepUs, intervalError, residualUs, bound, strict,
-      pairBound, extendedPairBound };
+      pairBound, extendedPairBound, exactChromeGeometry };
   }
 
   function stageTrackClockPair(samples, rate, mediaSec, timestamp) {
@@ -2322,15 +2326,25 @@ if (!window.__BrowserPort_listener) {
     // prior residual, followed by a +3.7ms interval). Hold that packet too:
     // the same pair limits, fixed anchor and actual compensating next
     // buffer are required. Do not treat incremental drift as an excursion.
-    if (!first || first.intervalError <= first.strict || first.residualUs <= first.bound
+    if (!first || first.intervalError <= first.strict) return false;
+    const priorResidual = first.residualUs - first.intervalError;
+    // A late step can instead cross the original anchor from a previously
+    // accepted negative residual. Chrome measured -4.699 -> +0.667 ->
+    // -4.765ms with contiguous fixture PCM. Do not widen the existing
+    // cumulative envelope or allow arbitrary incremental clock drift.
+    const crossing = first.exactChromeGeometry && priorResidual < -first.strict
+      && priorResidual >= -first.bound && first.intervalError > first.bound
+      && first.intervalError <= first.pairBound && Math.abs(first.residualUs) <= first.strict;
+    if ((!crossing && first.residualUs <= first.bound)
       || !trackClockPairCurrent(scope, c, audioTrackReader, audioTrackProcessor)) return false;
-    const extended = first.intervalError > first.pairBound || first.residualUs > first.pairBound;
+    const extended = !crossing
+      && (first.intervalError > first.pairBound || first.residualUs > first.pairBound);
     const limit = extended ? first.extendedPairBound : first.pairBound;
     const anchorTolerance = extended ? 500 : first.strict;
     if (first.intervalError > limit || first.residualUs > limit
-      || Math.abs(first.residualUs - first.intervalError) > anchorTolerance) return false;
+      || (!crossing && Math.abs(priorResidual) > anchorTolerance)) return false;
     const pending = { scope, c, reader: audioTrackReader, processor: audioTrackProcessor,
-      samples, rate, mediaSec, timestamp, first, extended,
+      samples, rate, mediaSec, timestamp, first, extended, crossing, priorResidual,
       deadline: performance.now() + Math.min(100, 2 * first.minStepUs / 1000 + 20) };
     pendingTrackClockPair = pending;
     pending.timer = setTimeout(() => {
@@ -2349,10 +2363,13 @@ if (!window.__BrowserPort_listener) {
     const limit = pending.extended ? second.extendedPairBound : second.pairBound;
     const anchorTolerance = pending.extended ? 500 : second.strict;
     if (first.intervalError > limit || first.residualUs > limit
-      || second.intervalError >= -second.strict || -second.intervalError > limit
-      || Math.abs(second.residualUs) > anchorTolerance
-      || (pending.extended && Math.abs(second.residualUs
-        - (first.residualUs - first.intervalError)) > anchorTolerance)) return false;
+      || second.intervalError >= -second.strict || -second.intervalError > limit) return false;
+    if (pending.crossing) {
+      if (!second.exactChromeGeometry || Math.abs(second.residualUs) > second.bound
+        || Math.abs(second.residualUs - pending.priorResidual) > 500) return false;
+    } else if (Math.abs(second.residualUs) > anchorTolerance
+      || (pending.extended
+        && Math.abs(second.residualUs - pending.priorResidual) > anchorTolerance)) return false;
     // Commit both real packets together, in source order, at the original
     // sample positions. No synthetic samples, provisional sends or new anchor.
     c.minStepUs = second.minStepUs;

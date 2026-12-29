@@ -808,6 +808,84 @@ test('observed 8ms Chrome excursion holds actual PCM until a tightly compensated
   assert.deepEqual(watch(smaller),['start','stop'],'previous smaller frame limits all subsequent holds');
 });
 
+test('Chrome crossing the fixed anchor only publishes a tightly returned pair', () => {
+  // Chrome 160 candidate browsing: prior residual -4.699ms,
+  // +5.366ms interval gives +0.667ms residual, then -5.432ms gives
+  // -4.765ms residual. Independent PCM reference confirmed zero gap.
+  const rate=48000,frames=1024,step=frames*1e6/rate;
+  const start=(prior=-4699)=>{
+    const f=scopedFixture();f.enable();f.trackClockFixture();f.trackDiscards(7);
+    f.packet(rate,frames,1_000_000);f.tab.currentTime=8+frames/rate;
+    f.packet(rate,frames,Math.round(1e6+step+prior));return f;
+  };
+  const late=1_043_334,returned=1_059_235;
+  const emit=(f,i,t,n=frames,r=rate)=>{
+    f.tab.currentTime=8+i*frames/rate;f.packet(r,n,t,i);
+  };
+  const pcm=f=>f.count.filter(m=>m.type==='pcm');
+  const watch=f=>f.count.filter(m=>m.state==='start'||m.state==='stop').map(m=>m.state);
+  const good=start();emit(good,2,late);
+  assert.equal(pcm(good).length,2,'no early publication');
+  assert.deepEqual(watch(good),['start']);
+  good.tick(15.8);emit(good,3,returned);
+  assert.deepEqual(watch(good),['start']);
+  assert.deepEqual(pcm(good).map(m=>m.positionUs),Array.from({length:4},(_,i)=>Math.round(8e6+i*step)));
+  assert.deepEqual(pcm(good).map(m=>m.firstSample),[0,0,2,3]);
+  emit(good,4,1_080_568);
+  assert.equal(pcm(good).at(-1).positionUs,Math.round(8e6+4*step));
+  assert.deepEqual(watch(good),['start']);
+  for(const [name,alter,next,n,r] of [
+    ['no compensation',()=>{},1_064_667],
+    ['return to zero instead of previous residual',()=>{},1_064_000],
+    ['drift over 500us',()=>{},1_059_899],
+    ['outside existing residual envelope',()=>{},1_058_000],
+    ['whole missing buffer',()=>{},1_085_333],
+    ['duplicate',()=>{},late],
+    ['backward',()=>{},late-1],
+    ['discarded',f=>f.updateTrackDiscards(8),returned],
+    ['processor replaced',f=>f.trackDiscards(7),returned],
+    ['reader replaced',f=>f.replaceReader(),returned],
+    ['late callback',f=>f.tick(100),returned],
+    ['changed geometry',()=>{},returned,1536],
+    ['changed rate',()=>{},returned,frames,44100],
+  ]){
+    const f=start();emit(f,2,late);assert.equal(pcm(f).length,2,name);
+    alter(f);emit(f,3,next,n,r);
+    assert.deepEqual(watch(f),['start','stop'],name);
+    assert.equal(pcm(f).length,3,name);
+  }
+  const timed=start();emit(timed,2,late);timed.tick(100);timed.runTimers();
+  assert.deepEqual(watch(timed),['start','stop']);
+  assert.equal(pcm(timed).length,2);
+  const revised=start();emit(revised,2,late);revised.replaceRevision();
+  revised.tick(201);revised.runTimers();emit(revised,3,returned);
+  assert.deepEqual(watch(revised),['start','stop','start']);
+  assert.equal(pcm(revised).length,3);
+
+  // No wider envelope for a different geometry or after a smaller
+  // period was observed earlier in this same scope.
+  const other=scopedFixture();other.enable();other.trackClockFixture();other.trackDiscards(7);
+  other.packet(rate,960,1_000_000);other.tab.currentTime+=960/rate;
+  other.packet(rate,960,1_015_301);other.tab.currentTime+=960/rate;
+  other.packet(rate,960,1_040_667);
+  assert.deepEqual(watch(other),['start','stop']);
+  const smaller=scopedFixture();smaller.enable();smaller.trackClockFixture();smaller.trackDiscards(7);
+  smaller.packet(rate,960,1_000_000);smaller.tab.currentTime+=960/rate;
+  smaller.packet(rate,frames,1_015_301);smaller.tab.currentTime+=frames/rate;
+  smaller.packet(rate,frames,1_042_000);
+  assert.deepEqual(watch(smaller),['start','stop']);
+  // Independently measured A: prior +0.166ms, excursion +8.367ms,
+  // residual +8.533ms, then -8.533ms exactly to the original anchor.
+  const a=start(166);
+  emit(a,2,1_051_200);assert.equal(pcm(a).length,2);
+  a.tick(12.4);emit(a,3,1_064_000);
+  assert.deepEqual(watch(a),['start']);
+  assert.equal(pcm(a).length,4);
+  // Strictly beyond 40% of a buffer is still rejected.
+  const beyond=start(166);emit(beyond,2,1_051_201);
+  assert.deepEqual(watch(beyond),['start','stop']);
+});
+
 test('clock retirement logs only the capture path and fault category, once per watch', () => {
   const cases = [
     ['track', 'duplicate', [1_000_000]],
