@@ -10,7 +10,6 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import puppeteer from 'puppeteer';
 import {analyzeFixturePair,locateFixtureFrame} from './pcm-fingerprint.mjs';
 import {stageClockVariant} from './pcm-clock-variant.mjs';
 import {stageClockFaultTrace} from './clock-fault-trace.mjs';
@@ -392,8 +391,8 @@ async function stageProbeExtension(dir) {
       '    encoder.encode(frame, { keyFrame });\n    fixtureCadence.encoded++;\n    if(compensated)fixtureCadence.compensated++;');
     replaceOnce('  function handleEncodedChunk(chunk, metadata) {',
       '  function handleEncodedChunk(chunk, metadata) {\n    fixtureCadence.chunks++;');
-    replaceOnce('    markVideoChunkEncoded(data.byteLength);',
-      '    markVideoChunkEncoded(data.byteLength);\n    fixtureCadence.sent++;');
+    replaceOnce('    markVideoChunkEncoded(payloadSize);',
+      '    markVideoChunkEncoded(payloadSize);\n    fixtureCadence.sent++;');
   }
   if(audioTrackProbe){
     // A captured MediaStream can change tracks without changing its video
@@ -466,7 +465,7 @@ async function stageProbeExtension(dir) {
 
 // Exercise the actual staging hook even without a locally available Chrome.
 test('fixture-only capture variant preserves product source and clock guard', {
-  skip: !clockProbe && !audioTrackProbe && !callbackCadenceProbe && !independentWaveformProbe && !clockMetadataProbe,
+  skip: !clockProbe && !readerProbe && !audioTrackProbe && !callbackCadenceProbe && !independentWaveformProbe && !clockMetadataProbe,
 }, async t => {
   const dir=await mkdtemp(join(tmpdir(),'browserport-probe-stage-'));
   t.after(()=>rm(dir,{recursive:true,force:true}));
@@ -492,6 +491,9 @@ test('fixture-only capture variant preserves product source and clock guard', {
   assert.equal(code.includes('Video callback counters'),callbackCadenceProbe);
   assert.ok(!source.includes('Video callback counters'));
   assert.ok(!source.includes('fixture: use real video callback'));
+  assert.equal(code.includes('fixtureCadence.sent++'),callbackCadenceProbe);
+  assert.equal(code.includes('browserport-fixture-end-reader'),readerProbe);
+  assert.ok(!source.includes('browserport-fixture-end-reader'));
   assert.ok(source.includes('audioScope.initialTrackDiscards'));
   assert.equal(code.includes('fixtureObserveRead'),independentWaveformProbe);
   assert.ok(!source.includes('fixtureObserveRead'));
@@ -1224,6 +1226,7 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
   const args=['--no-first-run','--disable-background-networking','--disable-sync','--no-proxy-server','--disable-background-timer-throttling','--disable-renderer-backgrounding','--disable-backgrounding-occluded-windows'];
   if(canonicalProbe) args.push('--host-resolver-rules=MAP www.youtube.com ~NOTFOUND');
   if(process.env.BROWSER_PORT_CHROME_NO_SANDBOX==='1') args.push('--no-sandbox','--disable-setuid-sandbox');
+  const {default:puppeteer}=await import('puppeteer');
   browser=await puppeteer.launch({
     executablePath:process.env.BROWSER_PORT_CHROME_BINARY || undefined,
     headless:false,enableExtensions:true,userDataDir:join(dir,'profile'),args,

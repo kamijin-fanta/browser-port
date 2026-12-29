@@ -25,6 +25,7 @@ jobs:
           node --check extention/content.js
           node --check extention/popup.js
           node --test tests/*.test.mjs
+          node tests/chrome/staging-preflight.mjs
 
   rate-independence-diagnostic:
     # Explicitly requested investigation only; keep the regular full
