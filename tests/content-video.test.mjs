@@ -309,6 +309,41 @@ test('slow support detection cannot configure the replacement encoder', async ()
   assert.deepEqual(f.configured, [[1, 640]]);
 });
 
+test('encoded chunks copy directly into the exact wire payload without altering header or other deck', async () => {
+  const a=encoderFixture(), b=encoderFixture();
+  for(const [f,player] of [[a,1],[b,2]]){
+    const ready=f.begin(player,320); f.checks[0](); await ready;
+  }
+  const inputs=[
+    {f:a,id:1,type:'key',timestamp:0,length:62500},
+    {f:b,id:2,type:'delta',timestamp:281474976710651,length:8193},
+    {f:a,id:1,type:'delta',timestamp:16667,length:251},
+  ];
+  const packets=[];
+  for(const {f,id,type,timestamp,length} of inputs){
+    const payload=Uint8Array.from({length},(_,i)=>(i*31+id*7)&255);
+    let destination;
+    f.encoders[0].output({byteLength:length,type,timestamp,copyTo:out=>{
+      destination=out;
+      out.set(payload);
+    }});
+    const packet=f.sent.filter(p=>typeof p!=='string').at(-1);
+    assert.equal(packet.byteLength,length+20);
+    assert.equal(destination.buffer,packet.buffer,'no separate payload copy');
+    assert.equal(destination.byteOffset,20);
+    assert.equal(destination.byteLength,length);
+    const header=new DataView(packet.buffer);
+    assert.deepEqual([...packet.subarray(0,4)],[1,1,type==='key'?1:0,0]);
+    assert.equal(header.getUint32(4,true),id);
+    assert.equal(header.getBigUint64(8,true),BigInt(timestamp));
+    assert.equal(header.getUint32(16,true),length);
+    assert.deepEqual(Buffer.from(packet.subarray(20)),Buffer.from(payload));
+    packets.push({packet,expected:Buffer.from(packet)});
+  }
+  // Later frames and the other player must not mutate already-sent bytes.
+  for(const {packet,expected} of packets)assert.deepEqual(Buffer.from(packet),expected);
+});
+
 test('a late video chunk from a retired encoder cannot be labeled as the replacement player', async () => {
   const f = encoderFixture();
   const old = f.begin(1, 320);

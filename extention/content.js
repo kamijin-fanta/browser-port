@@ -1644,24 +1644,23 @@ if (!window.__BrowserPort_listener) {
   function sendEncodedChunk(chunk) {
     if (!webSocket || webSocket.readyState !== WebSocket.OPEN) return;
 
-    const data = new Uint8Array(chunk.byteLength);
-    chunk.copyTo(data);
-
-    const header = new ArrayBuffer(CHUNK_HEADER_SIZE);
-    const view = new DataView(header);
+    const payloadSize = chunk.byteLength;
+    const message = new Uint8Array(CHUNK_HEADER_SIZE + payloadSize);
+    const view = new DataView(message.buffer);
     view.setUint8(0, CHUNK_TYPE_VIDEO);
     view.setUint8(1, CHUNK_VERSION);
     view.setUint8(2, chunk.type === 'key' ? CHUNK_FLAG_KEYFRAME : 0);
     view.setUint8(3, 0);
     view.setUint32(4, currentPlayerId ?? 0, true);
     view.setBigUint64(8, BigInt(chunk.timestamp ?? 0), true);
-    view.setUint32(16, data.byteLength, true);
+    view.setUint32(16, payloadSize, true);
 
-    const message = new Uint8Array(CHUNK_HEADER_SIZE + data.byteLength);
-    message.set(new Uint8Array(header), 0);
-    message.set(data, CHUNK_HEADER_SIZE);
+    // WebCodecs accepts a typed-array destination with a byte offset.
+    // Copy directly after the header, avoiding a second full H.264 copy
+    // and per-packet temporary allocation even at high bitrates.
+    chunk.copyTo(message.subarray(CHUNK_HEADER_SIZE));
     webSocket.send(message);
-    markVideoChunkEncoded(data.byteLength);
+    markVideoChunkEncoded(payloadSize);
   }
 
   function resetMetricsWindow() {
