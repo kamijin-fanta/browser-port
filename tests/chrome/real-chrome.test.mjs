@@ -125,6 +125,21 @@ function createPostRetirementProbe(){
     }
   };
 }
+// The normal fault hook cannot describe a rejected staged pair: the
+// previous PCM is the held frame, not the last committed clock sample.
+// Only diagnose the exact same live reader/scope and actual held frame.
+function fixtureRejectedPairFrames(pending,before,after,scope,clock,reader,processor){
+  if(!pending||!scope||!clock||!reader||!processor||!before||!after
+    ||pending.scope!==scope||pending.c!==clock
+    ||pending.reader!==reader||pending.processor!==processor
+    ||pending.samples!==before.mono||pending.timestamp!==before.timestamp
+    ||pending.rate!==before.rate||before.rate!==after.rate
+    ||before.rate!==clock.rate||before.track!==after.track
+    ||before.capture!==after.capture||before.media!==after.media
+    ||before.video!==after.video||!Number.isSafeInteger(after.timestamp)||after.timestamp<0
+    ||!Number.isSafeInteger(clock.inputFrames)||clock.inputFrames<1)return 0;
+  return before.mono.length;
+}
 async function stageProbeExtension(dir) {
   const staged=join(dir,'extension');
   await cp(extensionDir,staged,{recursive:true});
@@ -168,7 +183,8 @@ async function stageProbeExtension(dir) {
     const hook='  function handleAudioData(audioData) {';
     replaceOnce(hook,`
       let fixturePreviousPcm=null, fixtureCurrentPcm=null, fixtureAnchorPcm=null;
-      let fixtureCalibration=false, fixtureFaults=0, fixtureAccepted=0, fixtureReturns=0, fixturePairChecks=0, fixturePairStages=0;
+      let fixtureCalibration=false, fixtureFaults=0, fixtureAccepted=0, fixtureReturns=0, fixturePairChecks=0, fixturePairStages=0, fixturePairRejected=0;
+      const fixtureRejectedPairFrames=(${fixtureRejectedPairFrames.toString()});
       let fixtureDropNext=false;
       const fixturePostRetirement=${independentWaveformProbe?'('+createPostRetirementProbe.toString()+')()':'null'};
       ${dropProbe?"document.addEventListener('browserport-fixture-drop-pcm',()=>{fixtureDropNext=true;},{once:true});":""}
@@ -250,6 +266,13 @@ async function stageProbeExtension(dir) {
         pendingTrackClockPair = pending;`);
       replaceOnce('c.minStepUs = second.minStepUs;',`if(fixturePairChecks<8&&fixtureLogPcmPair('product-pair-accepted',pending.samples.length)) fixturePairChecks++;
         c.minStepUs = second.minStepUs;`);
+      replaceOnce("      // An unproved late step is a discontinuity, even if the next packet",`
+      if(fixturePairRejected<8){
+        const held=fixtureRejectedPairFrames(pending,fixturePreviousPcm,fixtureCurrentPcm,
+          audioScope,audioMediaClock,audioTrackReader,audioTrackProcessor);
+        if(held&&fixtureLogPcmPair('product-pair-rejected',held))fixturePairRejected++;
+      }
+      // An unproved late step is a discontinuity, even if the next packet`);
     }
     if(code.includes('function allowBoundedTrackClockJitter(')){
       replaceOnce('c.minStepUs = minStepUs;',`
@@ -458,6 +481,8 @@ test('fixture-only capture variant preserves product source and clock guard', {
   assert.ok(code.includes('Math.abs(residualUs) > 2000'));
   assert.ok(code.includes('Math.abs(observedUs - predicted) > 200000'));
   assert.ok(!source.includes('fixtureLogPcmPair'));
+  assert.equal(code.includes("fixtureLogPcmPair('product-pair-rejected',held)"),fingerprintProbe||independentWaveformProbe);
+  assert.ok(!source.includes('fixtureRejectedPairFrames'));
   assert.doesNotThrow(()=>new Function(code));
   assert.ok(!source.includes('createPostRetirementProbe'));
   if(independentWaveformProbe)assert.ok(code.includes('function createPostRetirementProbe'));
@@ -796,6 +821,49 @@ test('post-retirement observation retains the original anchor only for the immed
   const discarded=createPostRetirementProbe();
   assert.ok(discarded.arm(fault,anchor,1024));
   assert.equal(discarded.observe(frame(42667,42.667,identity,1)).discardDelta,1);
+});
+test('rejected held PCM pair keeps the committed anchor and rejects stale or different input',()=>{
+  const scope={},clock={rate:48000,inputFrames:3072},reader={},processor={},track={},video={};
+  const before={mono:new Float32Array(1024),timestamp:69131,rate:48000,track,video,capture:'A',media:'a'};
+  const after={...before,mono:new Float32Array(1024),timestamp:87931};
+  const pending={scope,c:clock,reader,processor,samples:before.mono,timestamp:before.timestamp,rate:48000};
+  const check=(p=pending,b=before,a=after,s=scope,c=clock,r=reader,pr=processor)=>
+    fixtureRejectedPairFrames(p,b,a,s,c,r,pr);
+  assert.equal(check(),1024);
+  assert.equal(clock.inputFrames+check(),4096,'include the held frame only once in cumulative analysis');
+  assert.equal(clock.inputFrames,3072,'never advance the product clock');
+  for(const a of [{...after,track:{}},{...after,capture:'B'},{...after,media:'b'},
+    {...after,video:{}},{...after,rate:44100},{...after,timestamp:NaN}]){
+    assert.equal(check(pending,before,a),0);
+  }
+  assert.equal(check({...pending,samples:after.mono}),0);
+  assert.equal(check({...pending,timestamp:before.timestamp-1}),0);
+  assert.equal(check(pending,before,after,{}),0);
+  assert.equal(check(pending,before,after,scope,{...clock}),0);
+  assert.equal(check(pending,before,after,scope,clock,{}),0);
+  assert.equal(check(pending,before,after,scope,clock,reader,{}),0);
+});
+test('partial pair return can be diagnosed against the original sample anchor without admitting it',()=>{
+  let seed=421;
+  const reference=Float32Array.from({length:64000},()=>{
+    seed=(Math.imul(seed,1664525)+1013904223)>>>0;
+    return (seed/4294967296-0.5)*0.3;
+  });
+  const frame=(index,timestamp)=>{
+    const frames=1024,samples=Buffer.alloc(frames/2);
+    for(let i=0;i<frames;i+=4)samples.writeInt16LE(Math.round(reference[index+i]*32768),i/2);
+    return {rate:48000,frames,timestamp,position:index/48000,samples:samples.toString('base64')};
+  };
+  // Real metadata shape: held +5.101ms, incomplete return to +2.568ms.
+  const anchor=frame(24000,500000), before=frame(27072,569101);
+  const actual=analyzeFixturePair(reference,{before,after:frame(28096,587901),anchor,inputFrames:4096});
+  assert.equal(actual.pcmGapMs,0);
+  assert.equal(actual.cumulative.category,'pcm-contiguous-clock-gap');
+  assert.equal(actual.cumulative.pcmGapMs,0);
+  assert.ok(Math.abs(actual.cumulative.clockGapMs-2.568)<0.002);
+  const lost=analyzeFixturePair(reference,{before,after:frame(28224,587901),anchor,inputFrames:4096});
+  assert.ok(lost.cumulative.pcmGapMs>2.6);
+  assert.equal(lost.cumulative.category,'pcm-clock-gap-agree');
 });
 test('post-retirement waveform can distinguish fixed-anchor return from a whole-buffer loss',()=>{
   let seed=883;
@@ -1245,7 +1313,7 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
   if(clockMetadataProbe)t.after(()=>t.diagnostic('Ordinary fixture clock metadata faults: '+JSON.stringify(clockMetadataFaults)));
   await observeIndependence(a,'A');
 
-  const audioPaths=[[],[]], audioGraph=[[],[]], fingerprintPairs=[[],[]], postRetirementPairs=[[],[]], droppedPcm=[[],[]];
+  const audioPaths=[[],[]], audioGraph=[[],[]], fingerprintPairs=[[],[]], rejectedPairs=[[],[]], postRetirementPairs=[[],[]], droppedPcm=[[],[]];
   function observeAudioPath(page,i){
     if(!clockProbe&&!independentWaveformProbe) return;
     page.on('console',m=>{
@@ -1254,9 +1322,14 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
       const graph=/^\[BrowserPort fixture\] Audio graph: (running|suspended|closed|interrupted|callback)$/.exec(m.text());
       if(graph && audioGraph[i].length<16) audioGraph[i].push(graph[1]);
       const prefix='[BrowserPort fixture] PCM pair ';
-      if((fingerprintProbe||independentWaveformProbe)&&m.text().startsWith(prefix)&&fingerprintPairs[i].length<25){
-        try{fingerprintPairs[i].push(JSON.parse(m.text().slice(prefix.length)));}
-        catch{fingerprintPairs[i].push({kind:'unreadable'});}
+      if((fingerprintProbe||independentWaveformProbe)&&m.text().startsWith(prefix)
+        &&(fingerprintPairs[i].length<25||rejectedPairs[i].length<8)){
+        try{
+          const pair=JSON.parse(m.text().slice(prefix.length));
+          if(pair.kind==='product-pair-rejected'){
+            if(rejectedPairs[i].length<8)rejectedPairs[i].push(pair);
+          }else if(fingerprintPairs[i].length<25)fingerprintPairs[i].push(pair);
+        }catch{if(fingerprintPairs[i].length<25)fingerprintPairs[i].push({kind:'unreadable'});}
       }
       const postPrefix='[BrowserPort fixture] post-retirement PCM pair ';
       if(independentWaveformProbe&&m.text().startsWith(postPrefix)&&postRetirementPairs[i].length<8){
@@ -1318,7 +1391,7 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
   if(independentWaveformProbe)t.after(()=>{
     const label=canonicalWaveformProbe?'Canonical waveform':'Candidate handoff';
     for(const [i,deck] of ['A','B'].entries()){
-      const summary=fingerprintPairs[i].map(pair=>({kind:pair.kind,...analyzeFixturePair(fingerprintReference[i],pair)}));
+      const summary=[...fingerprintPairs[i],...rejectedPairs[i]].map(pair=>({kind:pair.kind,...analyzeFixturePair(fingerprintReference[i],pair)}));
       t.diagnostic(label+' '+deck+' waveform evidence (synthetic reference): '+JSON.stringify(summary));
       // No calibration means even a matching timestamp is not evidence of
       // sample continuity. Never override strict Watch identity assertions.
@@ -2611,7 +2684,7 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
     }
     function reportFingerprints(requireCalibration){
       if(!fingerprintProbe) return;
-      const summary=fingerprintPairs.map((pairs,i)=>pairs.map(pair=>{
+      const summary=fingerprintPairs.map((pairs,i)=>[...pairs,...rejectedPairs[i]].map(pair=>{
         const analyzed=analyzeFixturePair(fingerprintReference[i],pair);
         // Different seeded audio on A/B: refuse an ambiguous cross-deck
         // match even if its timestamp might appear plausible.
