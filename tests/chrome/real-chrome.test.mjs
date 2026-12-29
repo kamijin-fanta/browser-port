@@ -13,6 +13,7 @@ import { fileURLToPath } from 'node:url';
 import {analyzeFixturePair,locateFixtureFrame} from './pcm-fingerprint.mjs';
 import {stageClockVariant} from './pcm-clock-variant.mjs';
 import {stageClockFaultTrace} from './clock-fault-trace.mjs';
+import {hdContinuousSpool} from './hd-continuous-spool.mjs';
 import {assessLoopPair,loopPairReceipt} from './loop-pair-receipt.mjs';
 import {stageWorkletProbe,workletRoute,workletSource,fixedWaveformMeter,waveformFocusSchedule,waveformReceiptReady,waveformWatchOptions} from './worklet-pcm-probe.mjs';
 
@@ -993,6 +994,21 @@ function videoEvidence(raw, player) {
   return b.length>20 && (b[2]&1)!==0;
 }
 
+function probeHdStream(path,size,expectedFrames){
+  const probe=spawnSync('ffprobe',['-v','error','-f','h264','-count_frames','-show_entries',
+    'stream=codec_name,width,height,nb_read_frames','-of','json',path],{timeout:60000,encoding:'utf8'});
+  assert.equal(probe.error,undefined);
+  assert.equal(probe.status,0,probe.stderr);
+  assert.equal(probe.stderr,'','no H.264 decoder errors');
+  const parsed=JSON.parse(probe.stdout);
+  assert.equal(parsed.streams.length,1);
+  const stream=parsed.streams[0];
+  assert.equal(stream.codec_name,'h264');
+  assert.deepEqual([stream.width,stream.height],size);
+  assert.equal(Number(stream.nb_read_frames),expectedFrames,'all captured access units decode');
+  return stream;
+}
+
 function makeHdContinuity(){
   return {packets:0,lastPts:null,lastTransition:false,maxPtsGapMs:0,transitionMaxPtsGapMs:0,transitionPackets:0};
 }
@@ -1583,6 +1599,8 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
         time:v.currentTime,width:v.videoWidth,height:v.videoHeight,paused:v.paused};
     });
     const continuity=pages.map(makeHdContinuity);
+    const continuous=pages.map((_,i)=>hdContinuousSpool(join(dir,'continuous-'+i+'.h264')));
+    t.after(()=>Promise.all(continuous.map(spool=>spool.dispose())));
     const measurements=[];
     // Anchor once after binding. After this point even packets received
     // between measurement windows are checked; no hidden warm-up gaps.
@@ -1597,6 +1615,7 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
           const b=Buffer.from(raw);
           const pts=Number(b.readBigUInt64LE(8));
           recordHdPts(continuity[i],pts,!r);
+          continuous[i].accept(b.subarray(20),key,!r);
           if(!r)continue;
           if(r.pts.length)r.gaps.push((pts-r.pts.at(-1))/1000);
           r.pts.push(pts);
@@ -1669,18 +1688,20 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
     // Decode only after the continuous capture. Blocking the event loop
     // with FFprobe during the trial would distort socket reception.
     watches.forEach(w=>w.ws.close());
+    // A fresh keyframe in each window can hide a focus-transition decode
+    // failure. Separately verify the single, unbroken bitstream from the
+    // first usable keyframe, with every subsequent actual payload.
+    for(const [i,spool] of continuous.entries()){
+      const stat=await spool.complete();
+      assert.equal(stat.frames+stat.skipped,continuity[i].packets);
+      assert.ok(stat.transitionFrames>0,'transition access units included in full decode');
+      const stream=probeHdStream(spool.path,fixtureSize,stat.frames);
+      t.diagnostic('Real Chrome HD continuous decode: '+JSON.stringify({
+        height:fixtureSize[1],rounds:hdFocusRounds,player:i+1,...stat,decodedFrames:Number(stream.nb_read_frames)
+      }));
+    }
     for(const {path,expectedFrames,metrics} of measurements){
-      const probe=spawnSync('ffprobe',['-v','error','-f','h264','-count_frames','-show_entries',
-        'stream=codec_name,width,height,nb_read_frames','-of','json',path],{timeout:30000,encoding:'utf8'});
-      assert.equal(probe.error,undefined);
-      assert.equal(probe.status,0,probe.stderr);
-      assert.equal(probe.stderr,'','no H.264 decoder errors');
-      const parsed=JSON.parse(probe.stdout);
-      assert.equal(parsed.streams.length,1);
-      const stream=parsed.streams[0];
-      assert.equal(stream.codec_name,'h264');
-      assert.deepEqual([stream.width,stream.height],fixtureSize);
-      assert.equal(Number(stream.nb_read_frames),expectedFrames,'all captured access units decode');
+      const stream=probeHdStream(path,fixtureSize,expectedFrames);
       t.diagnostic('Real Chrome HD cadence: '+JSON.stringify({...metrics,decodedFrames:Number(stream.nb_read_frames)}));
     }
     assert.equal(netA.created.size,0);assert.equal(netB.created.size,0);
