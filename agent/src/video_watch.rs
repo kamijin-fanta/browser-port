@@ -3,7 +3,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
-    Arc,
+    Arc, Mutex,
 };
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::{
@@ -31,6 +31,7 @@ pub(crate) struct Registry {
     players: [Option<Source>; PLAYER_COUNT],
     generation: u64,
     request_id: u64,
+    diagnostics: bool,
 }
 
 impl Default for Registry {
@@ -49,6 +50,8 @@ impl Default for Registry {
             players: Default::default(),
             generation: 0,
             request_id: 0,
+            diagnostics: std::env::var("BROWSER_PORT_VIDEO_WATCH_DIAGNOSTICS").as_deref()
+                == Ok("1"),
         }
     }
 }
@@ -61,7 +64,44 @@ struct Source {
     youtube_page_video_id: Option<String>,
     controls: Option<Controls>,
     stopped: Arc<AtomicBool>,
-    frames: broadcast::Sender<Bytes>,
+    frames: broadcast::Sender<VideoFrame>,
+    ingress: Option<Arc<Mutex<IngressTiming>>>,
+}
+
+// No additional media allocation. The diagnostic timestamp is local to this
+// Agent and is absent when diagnostics are off.
+#[derive(Clone)]
+struct VideoFrame {
+    payload: Bytes,
+    enqueued: Option<Instant>,
+}
+
+#[derive(Default)]
+struct IngressTiming {
+    count: u64,
+    last: Option<Instant>,
+    min_gap: Option<Duration>,
+    max_gap: Duration,
+}
+
+impl IngressTiming {
+    fn record(&mut self, now: Instant) {
+        self.count = self.count.saturating_add(1);
+        if let Some(previous) = self.last.replace(now) {
+            let gap = now.saturating_duration_since(previous);
+            self.min_gap = Some(self.min_gap.map_or(gap, |old| old.min(gap)));
+            self.max_gap = self.max_gap.max(gap);
+        }
+    }
+    fn summary(&self, now: Instant) -> String {
+        format!(
+            "source_enqueued={} source_min_gap_us={:?} source_max_gap_us={} source_last_age_us={:?}",
+            self.count,
+            self.min_gap.map(|d| d.as_micros()),
+            self.max_gap.as_micros(),
+            self.last.map(|at| now.saturating_duration_since(at).as_micros())
+        )
+    }
 }
 
 struct Controls {
@@ -225,7 +265,8 @@ impl Drop for Source {
 
 struct Selected {
     stopped: Arc<AtomicBool>,
-    frames: broadcast::Receiver<Bytes>,
+    frames: broadcast::Receiver<VideoFrame>,
+    ingress: Option<Arc<Mutex<IngressTiming>>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -277,16 +318,23 @@ struct WatchTiming {
     last_send: Duration,
     max_send: Duration,
     max_pending: usize,
+    last_queue_age: Option<Duration>,
+    max_queue_age: Option<Duration>,
     sent_count: u64,
 }
 
 impl WatchTiming {
-    fn dequeued(&mut self, now: Instant, pending: usize) {
+    fn dequeued(&mut self, now: Instant, pending: usize, enqueued: Option<Instant>) {
         if let Some(previous) = self.last_dequeue.replace(now) {
             self.last_dequeue_gap = now.saturating_duration_since(previous);
             self.max_dequeue_gap = self.max_dequeue_gap.max(self.last_dequeue_gap);
         }
         self.max_pending = self.max_pending.max(pending);
+        if let Some(at) = enqueued {
+            let age = now.saturating_duration_since(at);
+            self.last_queue_age = Some(age);
+            self.max_queue_age = Some(self.max_queue_age.map_or(age, |old| old.max(age)));
+        }
     }
 
     fn sent(&mut self, elapsed: Duration, flushed: bool) {
@@ -313,7 +361,12 @@ impl WatchTiming {
 }
 
 impl Selected {
+    #[cfg(test)]
     async fn next(&mut self) -> Result<Bytes, WatchEnd> {
+        self.next_frame().await.map(|frame| frame.payload)
+    }
+
+    async fn next_frame(&mut self) -> Result<VideoFrame, WatchEnd> {
         if self.stopped.load(Ordering::Acquire) {
             return Err(WatchEnd::SourceRetired);
         }
@@ -376,6 +429,9 @@ impl Registry {
             controls: None,
             stopped: Arc::new(AtomicBool::new(false)),
             frames,
+            ingress: self
+                .diagnostics
+                .then(|| Arc::new(Mutex::new(IngressTiming::default()))),
         });
     }
 
@@ -405,7 +461,17 @@ impl Registry {
             && payload.len() <= MAX_FRAME
         {
             // The complete immutable WebSocket message is already owned.
-            let _ = source.frames.send(payload.clone());
+            let enqueued = source.ingress.as_ref().map(|ingress| {
+                let now = Instant::now();
+                if let Ok(mut timing) = ingress.lock() {
+                    timing.record(now);
+                }
+                now
+            });
+            let _ = source.frames.send(VideoFrame {
+                payload: payload.clone(),
+                enqueued,
+            });
         }
     }
 
@@ -653,6 +719,7 @@ impl Registry {
         Some(Selected {
             stopped: Arc::clone(&source.stopped),
             frames: source.frames.subscribe(),
+            ingress: source.ingress.clone(),
         })
     }
 }
@@ -700,7 +767,7 @@ pub(crate) async fn serve(
     };
     let bound = json!({"type":"video-bound-v1","playerId":player,"generation":generation});
     timeout(SEND, ws.send(Message::Text(bound.to_string().into()))).await??;
-    let diagnostics = std::env::var("BROWSER_PORT_VIDEO_WATCH_DIAGNOSTICS").as_deref() == Ok("1");
+    let diagnostics = selected.ingress.is_some();
     let mut timing = diagnostics.then(WatchTiming::default);
     let reason = loop {
         let frame = tokio::select! {
@@ -712,7 +779,7 @@ pub(crate) async fn serve(
                 Some(Ok(_)) => WatchEnd::SubscriberMessage,
                 Some(Err(_)) => WatchEnd::SubscriberReadError,
             },
-            frame = selected.next() => frame,
+            frame = selected.next_frame() => frame,
         };
         let frame = match frame {
             Ok(frame) => frame,
@@ -723,31 +790,55 @@ pub(crate) async fn serve(
         }
         let before_send = timing.as_mut().map(|timing| {
             let now = Instant::now();
-            timing.dequeued(now, selected.frames.len());
+            timing.dequeued(now, selected.frames.len(), frame.enqueued);
             now
         });
-        let result = timeout(SEND, ws.send(Message::Binary(frame))).await;
+        let result = timeout(SEND, ws.send(Message::Binary(frame.payload))).await;
         if let (Some(timing), Some(before_send)) = (timing.as_mut(), before_send) {
             timing.sent(before_send.elapsed(), matches!(result, Ok(Ok(()))));
         }
         match result {
             Ok(Ok(())) => {}
             Ok(Err(err)) => {
-                report_watch_end(diagnostics, player, timing.as_ref(), WatchEnd::SendError);
+                report_watch_end(
+                    diagnostics,
+                    player,
+                    timing.as_ref(),
+                    selected.ingress.as_deref(),
+                    WatchEnd::SendError,
+                );
                 return Err(err.into());
             }
             Err(err) => {
-                report_watch_end(diagnostics, player, timing.as_ref(), WatchEnd::SendTimeout);
+                report_watch_end(
+                    diagnostics,
+                    player,
+                    timing.as_ref(),
+                    selected.ingress.as_deref(),
+                    WatchEnd::SendTimeout,
+                );
                 return Err(err.into());
             }
         }
     };
-    report_watch_end(diagnostics, player, timing.as_ref(), reason);
+    report_watch_end(
+        diagnostics,
+        player,
+        timing.as_ref(),
+        selected.ingress.as_deref(),
+        reason,
+    );
     let _ = timeout(SEND, ws.close(None)).await;
     Ok(())
 }
 
-fn report_watch_end(enabled: bool, player: u32, timing: Option<&WatchTiming>, reason: WatchEnd) {
+fn report_watch_end(
+    enabled: bool,
+    player: u32,
+    timing: Option<&WatchTiming>,
+    ingress: Option<&Mutex<IngressTiming>>,
+    reason: WatchEnd,
+) {
     // Keep the existing reason line stable for acceptance tools.
     reason.report(enabled, player);
     if let Some(timing) = timing {
@@ -755,6 +846,23 @@ fn report_watch_end(enabled: bool, player: u32, timing: Option<&WatchTiming>, re
             "BrowserPort video-watch timing player={player} {}",
             timing.summary(Instant::now(), reason)
         );
+        // Source-generation aggregates include enqueues not received by this
+        // watcher, including packets lost to a slow receiver. This is not
+        // sender wall-time or a media-clock measurement.
+        let source_summary = ingress.and_then(|source| {
+            source
+                .lock()
+                .ok()
+                .map(|timing| timing.summary(Instant::now()))
+        });
+        if let Some(source_summary) = source_summary {
+            eprintln!(
+                "BrowserPort video-watch ingress player={player} {} last_queue_age_us={:?} max_queue_age_us={:?}",
+                source_summary,
+                timing.last_queue_age.map(|d| d.as_micros()),
+                timing.max_queue_age.map(|d| d.as_micros())
+            );
+        }
     }
 }
 
@@ -904,6 +1012,7 @@ mod tests {
         let mut selected = Selected {
             stopped: Arc::new(AtomicBool::new(false)),
             frames,
+            ingress: None,
         };
         drop(sender);
         assert_eq!(selected.next().await, Err(WatchEnd::SourceChannelClosed));
@@ -917,13 +1026,23 @@ mod tests {
     fn watch_timing_reports_lag_separately_from_socket_send() {
         let start = Instant::now();
         let mut timing = WatchTiming::default();
-        timing.dequeued(start, 0);
+        timing.dequeued(start, 0, Some(start));
         timing.sent(Duration::from_micros(100), true);
-        timing.dequeued(start + Duration::from_millis(40), 3);
+        timing.dequeued(
+            start + Duration::from_millis(40),
+            3,
+            Some(start + Duration::from_millis(15)),
+        );
         timing.sent(Duration::from_millis(2), true);
-        timing.dequeued(start + Duration::from_millis(100), 1);
+        timing.dequeued(
+            start + Duration::from_millis(100),
+            1,
+            Some(start + Duration::from_millis(90)),
+        );
         timing.sent(Duration::from_micros(200), true);
         let now = start + Duration::from_millis(420);
+        assert_eq!(timing.last_queue_age, Some(Duration::from_millis(10)));
+        assert_eq!(timing.max_queue_age, Some(Duration::from_millis(25)));
         assert_eq!(
             timing.summary(now, WatchEnd::SubscriberLagged(5)),
             "sent=3 missed=5 max_pending=3 last_dequeue_gap_us=60000 max_dequeue_gap_us=60000 since_dequeue_us=Some(320000) last_send_us=200 max_send_us=2000"
@@ -932,6 +1051,62 @@ mod tests {
         assert_eq!(
             timing.summary(now, WatchEnd::SendTimeout),
             "sent=3 missed=0 max_pending=3 last_dequeue_gap_us=60000 max_dequeue_gap_us=60000 since_dequeue_us=Some(320000) last_send_us=250000 max_send_us=250000"
+        );
+    }
+
+    #[tokio::test]
+    async fn ingress_timing_is_opt_in_and_includes_frames_lost_to_a_slow_watch() {
+        let mut registry = Registry {
+            diagnostics: false,
+            ..Registry::default()
+        };
+        registry.start(1, 10, "A");
+        let mut off = registry.select(1, "1").unwrap();
+        registry.send(1, 10, &Bytes::from_static(b"A"));
+        assert!(off.next_frame().await.unwrap().enqueued.is_none());
+        assert!(off.ingress.is_none());
+
+        registry.diagnostics = true;
+        registry.start(1, 10, "new A");
+        registry.start(2, 20, "B");
+        let mut a = registry.select(1, "2").unwrap();
+        let mut b = registry.select(2, "3").unwrap();
+        registry.send(1, 20, &Bytes::from_static(b"wrong owner"));
+        for _ in 0..CAPACITY + 3 {
+            registry.send(1, 10, &Bytes::from_static(b"frame"));
+        }
+        registry.send(2, 20, &Bytes::from_static(b"B"));
+        assert!(matches!(
+            a.next_frame().await,
+            Err(WatchEnd::SubscriberLagged(3))
+        ));
+        let frame = b.next_frame().await.unwrap();
+        assert!(frame.enqueued.is_some());
+        assert_eq!(frame.payload.as_ref(), b"B");
+        let first = a.ingress.as_ref().unwrap().lock().unwrap();
+        assert_eq!(first.count, (CAPACITY + 3) as u64);
+        assert!(first.min_gap.is_some());
+        assert_eq!(b.ingress.as_ref().unwrap().lock().unwrap().count, 1);
+        drop(first);
+        registry.start(1, 10, "replacement");
+        let replacement = registry.select(1, "4").unwrap();
+        assert_eq!(
+            replacement.ingress.as_ref().unwrap().lock().unwrap().count,
+            0
+        );
+        assert!(matches!(a.next_frame().await, Err(WatchEnd::SourceRetired)));
+    }
+
+    #[test]
+    fn ingress_gap_summary_distinguishes_burst_from_producer_pause() {
+        let start = Instant::now();
+        let mut source = IngressTiming::default();
+        source.record(start);
+        source.record(start + Duration::from_millis(70));
+        source.record(start + Duration::from_millis(71));
+        assert_eq!(
+            source.summary(start + Duration::from_millis(80)),
+            "source_enqueued=3 source_min_gap_us=Some(1000) source_max_gap_us=70000 source_last_age_us=Some(9000)"
         );
     }
 

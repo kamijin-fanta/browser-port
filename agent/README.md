@@ -175,7 +175,16 @@ troubleshooting run. A selected Watch emits one bounded stderr line at
 termination with its player number and static cause: source retirement,
 closed source channel, subscriber lag/close/message/read failure, send
 timeout or send failure. No title, endpoint, token or media bytes are
-logged in these diagnostics. This does not enlarge the queue, bypass
+logged in these diagnostics. Additional bounded timing lines report
+Watch dequeue gaps and socket send time, plus the source-generation
+enqueue count, minimum/maximum enqueue gap and age of the most recent
+enqueue (including packets a lagged Watch did not receive). Queue age
+is measured from the local Agent enqueue to that Watch's dequeue.
+These are local monotonic durations only; source enqueue gaps include
+any upstream starvation or scheduling before the Agent's queue and are
+not browser presentation timing. No per-frame logging, timestamp
+collection or source timing lock when diagnostics are off.
+This does not enlarge the queue, bypass
 source invalidation, skip compressed frames, or reconnect a Watch.
 The real Chrome HD fixture enables this for each isolated Agent and
 reports the bounded reason lines before Agent shutdown.
