@@ -14,6 +14,7 @@ import puppeteer from 'puppeteer';
 import {analyzeFixturePair,locateFixtureFrame} from './pcm-fingerprint.mjs';
 import {stageClockVariant} from './pcm-clock-variant.mjs';
 import {assessLoopPair,loopPairReceipt} from './loop-pair-receipt.mjs';
+import {stageWorkletProbe,workletRoute,workletSource,fixedWaveformMeter} from './worklet-pcm-probe.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const extensionDir = join(root, 'extention');
@@ -54,8 +55,10 @@ const cadenceTarget=hdCadenceProbe?60:callbackCadenceProbe?15:30;
 const fixtureSize=hdCadenceProbe?(hdCadenceProfile==='720'?[1280,720]:[1920,1080]):[320,180];
 assert.ok([clockProbe,readerProbe,pauseProbe,loopProbe,Boolean(terminalProbe),assignmentGrantProbe,audioTrackProbe,videoCadenceProbe,pageIdentityProbe,crossTabProbe].filter(Boolean).length <= 1,'test arms use independent profiles');
 const audioProbePath = process.env.BROWSER_PORT_CHROME_PROBE_AUDIO_PATH || 'default';
-assert.ok(['default','webaudio','track-buffer32'].includes(audioProbePath));
+assert.ok(['default','webaudio','track-buffer32','worklet','track-waveform'].includes(audioProbePath));
 assert.ok(clockProbe || audioProbePath==='default','alternate capture path is fixture-only');
+const waveformClockProbe=audioProbePath==='worklet'||audioProbePath==='track-waveform';
+assert.ok(!waveformClockProbe||clockProbe,'fixed waveform comparisons are fixture-only');
 const audioProbeSeconds=Number(process.env.BROWSER_PORT_CHROME_PROBE_SECONDS || '17');
 assert.ok([17,35,67].includes(audioProbeSeconds),'bounded continuity probe length');
 assert.ok(clockProbe || audioProbeSeconds===17,'long capture is fixture-only');
@@ -136,6 +139,7 @@ async function stageProbeExtension(dir) {
         onAudioProcess(event);
       };`);
   }
+  if(audioProbePath==='worklet')code=stageWorkletProbe(code);
   if(fingerprintProbe||handoffClockProbe){
     // Keep two already-extracted PCM frames only in the disposable
     // extension. Quantize/log only a bounded calibration or clock fault.
@@ -428,6 +432,7 @@ test('fixture-only capture variant preserves product source and clock guard', {
   assert.equal(code.includes('maxBufferSize: 32'), audioProbePath==='track-buffer32');
   assert.equal(code.includes('fixtureObservePcm'),fingerprintProbe||handoffClockProbe);
   assert.ok(!source.includes('fixtureObservePcm'));
+  assert.equal(code.includes("new AudioWorkletNode(ctx,'fixture-pcm'"),audioProbePath==='worklet');
   assert.ok(code.includes('Math.abs(residualUs) > 2000'));
   assert.ok(code.includes('Math.abs(observedUs - predicted) > 200000'));
   assert.ok(!source.includes('fixtureLogPcmPair'));
@@ -513,6 +518,10 @@ async function until(read, label, ms = 12_000) {
 // generated files and their fixed HTML pages, with single-byte ranges for seek.
 function responseFor(request, response, media) {
   const path = new URL(request.url, 'http://127.0.0.1').pathname;
+  if(audioProbePath==='worklet'&&path===workletRoute&&request.method==='GET'){
+    response.writeHead(200,{'Content-Type':'application/javascript','Cache-Control':'no-store','Access-Control-Allow-Origin':'*'});
+    response.end(workletSource);return;
+  }
   const match = /^\/([AB])(\.mp4)?$/.exec(path);
   if (!match || !['GET', 'HEAD'].includes(request.method)) {
     response.writeHead(404).end(); return;
@@ -803,7 +812,7 @@ function pcmContinuity(player) {
   };
 }
 
-async function measureFixedAudio(t,address,label,changeFocus){
+async function measureFixedAudio(t,address,label,changeFocus,references){
   const taps=[];
   try {
     for(const player of [1,2]){
@@ -816,12 +825,18 @@ async function measureFixedAudio(t,address,label,changeFocus){
     throw err;
   }
   const meters=[pcmContinuity(1),pcmContinuity(2)];
+  const waveformMeters=waveformClockProbe?references.map(fixedWaveformMeter):null;
   const toneSeen=[false,false];
   const drain=()=>taps.forEach((tap,i)=>tap.drain().forEach(raw=>{
     meters[i].accept(raw);
+    if(waveformMeters&&raw instanceof ArrayBuffer){
+      const b=Buffer.from(raw),rate=b.readUInt32LE(20),channels=b.readUInt16LE(24),n=b.readUInt16LE(26);
+      const samples=channels===1?Float32Array.from({length:n},(_,k)=>b.readFloatLE(28+4*k)):null;
+      waveformMeters[i].accept({samples,rate,position:Number(b.readBigUInt64LE(8))/1e6});
+    }
     if(!toneSeen[i]){
       const pcm=pcmEvidence(raw,i+1);
-      toneSeen[i]=!!pcm && (fingerprintProbe || (i===0 ? pcm.hz>200&&pcm.hz<650 : pcm.hz>650&&pcm.hz<1150));
+      toneSeen[i]=!!pcm && (fingerprintProbe || waveformClockProbe || (i===0 ? pcm.hz>200&&pcm.hz<650 : pcm.hz>650&&pcm.hz<1150));
     }
   }));
   const started=performance.now();
@@ -840,7 +855,15 @@ async function measureFixedAudio(t,address,label,changeFocus){
       player:i+1,...meters[i].stats(),closed:tap.closed(),
       sameGeneration:list.sources.find(x=>x.playerId===i+1)?.generation===tap.source.generation,
     }));
-    assert.ok(toneSeen.every(Boolean),label+' must contain the expected non-silent PCM on both decks');
+    if(waveformMeters){
+      const waveform=waveformMeters.map(m=>m.stats());
+      t.diagnostic(label+' fixed-reference waveform '+JSON.stringify(waveform));
+      t.diagnostic(label+' clock + waveform readiness: '+result.every((row,i)=>
+        row.sameGeneration&&!row.closed&&row.gaps===0&&row.longestSec>=audioProbeSeconds-0.5
+        &&waveform[i].verified&&waveform[i].checkedSeconds>=audioProbeSeconds-0.5));
+    }else{
+      assert.ok(toneSeen.every(Boolean),label+' must contain the expected non-silent PCM on both decks');
+    }
     t.diagnostic(label+' '+audioProbeSeconds+'s, fixed generations: '+JSON.stringify(result));
     if(audioProbeSeconds===35 || audioProbeSeconds===67){
       const requested=audioProbeSeconds===67?63:31;
@@ -1053,7 +1076,7 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
   const mediaSeconds=hdCadenceProbe?(hdStress?75:40):(terminalProbe||loopPairProbe||clockProbe&&audioProbeSeconds>17)?120:90;
   for(const [deck,hz] of [['A',440],['B',880],...(crossTabProbe?[['C',660]]:[])]){
     const path=join(dir,deck+'.mp4');
-    const useFingerprint=fingerprintProbe||(loopPairProbe&&deck==='B')||(handoffClockProbe&&deck!=='C');
+    const useFingerprint=waveformClockProbe||fingerprintProbe||(loopPairProbe&&deck==='B')||(handoffClockProbe&&deck!=='C');
     const audio=useFingerprint
       ? `anoisesrc=color=white:amplitude=0.25:sample_rate=48000:duration=${mediaSeconds}:seed=${hz},lowpass=f=3500`
       : `sine=f=${hz}:r=48000:d=${mediaSeconds}`;
@@ -2524,20 +2547,27 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
           await wait(50);
         } while(Date.now()<deadline);
         if(!(players.includes(1)&&players.includes(2))){
-          const expected=audioProbePath==='webaudio'?'webaudio':'track';
+          const expected=['webaudio','worklet'].includes(audioProbePath)?'webaudio':'track';
           assert.ok(audioPaths.every(p=>p[0]===expected),'both trial paths must have started');
           t.diagnostic('Audio probe startup unavailable: '+JSON.stringify({profile:audioProbePath,players,paths:audioPaths,graph:audioGraph,clockFaults}));
           reportFingerprints(false);
           return;
         }
       }
-      await until(async()=> (await sourceList(address,'audio')).sources.length===2,label+' A/B audio sources');
+      if(waveformClockProbe){
+        try{
+          await until(async()=> (await sourceList(address,'audio')).sources.length===2,label+' A/B audio sources');
+        }catch(error){
+          t.diagnostic(label+' experimental source unavailable: '+JSON.stringify({paths:audioPaths,graph:audioGraph,clockFaults}));
+          return;
+        }
+      }else await until(async()=> (await sourceList(address,'audio')).sources.length===2,label+' A/B audio sources');
       [...retirements,...clockFaults].forEach(x=>x.length=0);
-      await measureFixedAudio(t,address,label,focus);
+      await measureFixedAudio(t,address,label,focus,fingerprintReference);
       t.diagnostic(label+' retirements (A/B): '+JSON.stringify(retirements));
       t.diagnostic(label+' clock fault path/category/discard evidence (A/B): '+JSON.stringify(clockFaults));
     }
-    const expectedPath=audioProbePath==='webaudio' ? 'webaudio' : 'track';
+    const expectedPath=['webaudio','worklet'].includes(audioProbePath) ? 'webaudio' : 'track';
     assert.ok(audioPaths.every(p=>p[0]===expectedPath),'both decks used the expected initial path: '+JSON.stringify(audioPaths));
     if(expectedPath==='webaudio') assert.ok(audioPaths.every(p=>p.every(mode=>mode==='webaudio')));
     t.diagnostic('Observed capture paths: '+JSON.stringify({profile:audioProbePath,decks:audioPaths}));
