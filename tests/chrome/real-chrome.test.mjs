@@ -13,6 +13,7 @@ import { fileURLToPath } from 'node:url';
 import puppeteer from 'puppeteer';
 import {analyzeFixturePair,locateFixtureFrame} from './pcm-fingerprint.mjs';
 import {stageClockVariant} from './pcm-clock-variant.mjs';
+import {stageClockFaultTrace} from './clock-fault-trace.mjs';
 import {assessLoopPair,loopPairReceipt} from './loop-pair-receipt.mjs';
 import {stageWorkletProbe,workletRoute,workletSource,fixedWaveformMeter,waveformFocusSchedule,waveformReceiptReady,waveformWatchOptions} from './worklet-pcm-probe.mjs';
 
@@ -61,7 +62,10 @@ const rateIndependenceTrace=process.env.BROWSER_PORT_CHROME_RATE_INDEPENDENCE_TR
 const canonicalIndependenceTrace=process.env.BROWSER_PORT_CHROME_CANONICAL_INDEPENDENCE_TRACE==='1';
 assert.ok(!canonicalIndependenceTrace||pageIdentityProbe,'canonical trace requires the canonical page fixture');
 assert.ok(!canonicalIndependenceTrace||!rateIndependenceTrace,'one independence trace at a time');
-const independenceTrace=rateIndependenceTrace||canonicalIndependenceTrace||canonicalWaveformProbe;
+const clockMetadataProbe=process.env.BROWSER_PORT_CHROME_CLOCK_METADATA_PROBE==='1';
+assert.ok(!clockMetadataProbe||((pageIdentityProbe||crossTabProbe||pauseProbe)&&!independentWaveformProbe),
+  'metadata diagnostics use only the ordinary generated audio fixtures');
+const independenceTrace=rateIndependenceTrace||canonicalIndependenceTrace||canonicalWaveformProbe||clockMetadataProbe;
 assert.ok(!rateIndependenceTrace||![clockProbe,readerProbe,pauseProbe,loopProbe,terminalProbe,assignmentGrantProbe,audioTrackProbe,videoCadenceProbe,pageIdentityProbe,crossTabProbe].some(Boolean),
   'rate independence diagnostics observe the regular unmodified dual-deck acceptance');
 
@@ -432,13 +436,14 @@ async function stageProbeExtension(dir) {
       `);
     }
   }
+  if(clockMetadataProbe)code=stageClockFaultTrace(code);
   await writeFile(path,code);
   return staged;
 }
 
 // Exercise the actual staging hook even without a locally available Chrome.
 test('fixture-only capture variant preserves product source and clock guard', {
-  skip: !clockProbe && !audioTrackProbe && !callbackCadenceProbe && !independentWaveformProbe,
+  skip: !clockProbe && !audioTrackProbe && !callbackCadenceProbe && !independentWaveformProbe && !clockMetadataProbe,
 }, async t => {
   const dir=await mkdtemp(join(tmpdir(),'browserport-probe-stage-'));
   t.after(()=>rm(dir,{recursive:true,force:true}));
@@ -465,6 +470,8 @@ test('fixture-only capture variant preserves product source and clock guard', {
   assert.ok(source.includes('audioScope.initialTrackDiscards'));
   assert.equal(code.includes('fixtureObserveRead'),independentWaveformProbe);
   assert.ok(!source.includes('fixtureObserveRead'));
+  assert.equal(code.includes('fixtureClockFaultTrace.observe'),clockMetadataProbe);
+  assert.ok(!source.includes('fixtureClockFaultTrace'));
   execFileSync(process.execPath,['--check',join(staged,'content.js')]);
 });
 
@@ -1143,7 +1150,7 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
   });
 
   t.diagnostic(await browser.version());
-  const extension=await browser.installExtension(clockProbe||readerProbe||audioTrackProbe||callbackCadenceProbe||independentWaveformProbe ? await stageProbeExtension(dir) : extensionDir);
+  const extension=await browser.installExtension(clockProbe||readerProbe||audioTrackProbe||callbackCadenceProbe||independentWaveformProbe||clockMetadataProbe ? await stageProbeExtension(dir) : extensionDir);
   assert.ok(extension.id);
   // Observe Chrome's actual loading boundary, without altering assignment
   // state or permissions. A loading notification is conservatively treated
@@ -1167,6 +1174,7 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
   // Test-only trace of the ordinary product path. Never rebind a failed
   // independent Watch or weaken its assertions to make a diagnostic pass.
   const independenceEvents=[];
+  const clockMetadataFaults={A:[],B:[],C:[]};
   const independenceStart=performance.now();
   function independenceMark(deck,event,details={}){
     if(!independenceTrace)return;
@@ -1177,6 +1185,11 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
     if(!independenceTrace)return;
     page.on('console',message=>{
       const value=message.text();
+      const prefix='[BrowserPort fixture] Clock metadata fault ';
+      if(clockMetadataProbe&&value.startsWith(prefix)&&clockMetadataFaults[deck]?.length<8){
+        try{clockMetadataFaults[deck].push(JSON.parse(value.slice(prefix.length)));}
+        catch{clockMetadataFaults[deck].push({unreadable:true});}
+      }
       if(value.startsWith('[BrowserPort] Audio watch retired:')||
         value.startsWith('[BrowserPort] Audio clock fault:')||
         value.startsWith('[BrowserPort] Audio track reader')||
@@ -1199,7 +1212,8 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
     });
   }
   if(independenceTrace)t.after(()=>t.diagnostic(
-    ((canonicalIndependenceTrace||canonicalWaveformProbe)?'Canonical independence bounded trace: ':'Rate independence bounded trace: ')+JSON.stringify(independenceEvents)));
+    (clockMetadataProbe?'Ordinary fixture independence trace: ':(canonicalIndependenceTrace||canonicalWaveformProbe)?'Canonical independence bounded trace: ':'Rate independence bounded trace: ')+JSON.stringify(independenceEvents)));
+  if(clockMetadataProbe)t.after(()=>t.diagnostic('Ordinary fixture clock metadata faults: '+JSON.stringify(clockMetadataFaults)));
   await observeIndependence(a,'A');
 
   const audioPaths=[[],[]], audioGraph=[[],[]], fingerprintPairs=[[],[]], postRetirementPairs=[[],[]], droppedPcm=[[],[]];
