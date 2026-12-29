@@ -10,7 +10,7 @@ import { once } from 'node:events';
 const source = readFileSync(new URL('../extention/background.js', import.meta.url), 'utf8');
 const popup = 'chrome-extension://fixture/popup.html';
 const page = id => 'https://video.example/watch/' + id;
-const activeTab = id => ({ id, url: page(id), status: 'complete' });
+const activeTab = id => ({ id, url: page(id), status: 'complete', windowId: id + 100 });
 const tick = () => new Promise(setImmediate);
 
 function fixture({ nativeAddress = null, grantTimers = false } = {}) {
@@ -49,12 +49,29 @@ function fixture({ nativeAddress = null, grantTimers = false } = {}) {
       },
       tabs: {
         query: async () => [selected],
+        async get(tabId) {
+          calls.push(['get-tab', tabId]);
+          return hook.getTab?.(tabId) ?? activeTab(tabId);
+        },
+        async update(tabId, changes) {
+          assert.deepEqual(JSON.parse(JSON.stringify(changes)), { active: true });
+          calls.push(['activate-tab', tabId]);
+          selected = activeTab(tabId);
+          return hook.updateTab?.(tabId) ?? { ...selected, active: true };
+        },
         onRemoved: { addListener(fn) { remove = fn; } },
         onReplaced: { addListener() {} },
         onUpdated: { addListener(fn) { update = fn; } },
         async sendMessage(tabId, message, target) {
           calls.push([message.type, tabId, target?.documentId, message.captureId]);
           return hook.message?.(tabId, message, target) ?? { ok: true, mediaId: 'media-' + tabId };
+        },
+      },
+      windows: {
+        async update(windowId, changes) {
+          assert.deepEqual(JSON.parse(JSON.stringify(changes)), { focused: true });
+          calls.push(['focus-window', windowId]);
+          return { id: windowId, focused: true };
         },
       },
       scripting: {
@@ -101,6 +118,76 @@ async function seeded() {
   f.calls.length = 0;
   return f;
 }
+
+const focusMessage = (playerId, row) => ({
+  type: 'FOCUS_ASSIGNED_PLAYER', playerId, tabId: row.tabId,
+  captureId: row.captureId, documentId: row.documentId,
+});
+
+test('toolbar returns to exact assigned capture without capture or playback actions', async () => {
+  const f = await seeded();
+  const rows = await f.assignments();
+  const snapshot = JSON.stringify(rows);
+  assert.equal((await f.request(focusMessage(1, rows[1]))).success, true);
+  assert.deepEqual(f.calls, [['get-tab', 11], ['activate-tab', 11], ['focus-window', 111]]);
+  assert.equal(JSON.stringify(await f.assignments()), snapshot);
+  f.calls.length = 0;
+  // An already selected capture can move to another browser window.
+  f.hook.updateTab = id => ({ ...activeTab(id), active: true, windowId: 200 });
+  assert.equal((await f.request(focusMessage(2, rows[2]))).success, true);
+  assert.deepEqual(f.calls, [['get-tab', 12], ['activate-tab', 12], ['focus-window', 200]]);
+  assert.equal(JSON.stringify(await f.assignments()), snapshot);
+});
+
+test('return to assigned tab rejects wrong sender, player, tab or capture identity', async () => {
+  const f = await seeded();
+  const rows = await f.assignments();
+  const message = focusMessage(1, rows[1]);
+  assert.equal(await f.request(message, { url: page(13) }), undefined);
+  for (const wrong of [
+    { playerId: 99 }, { playerId: '1' }, { tabId: 12 }, { captureId: rows[2].captureId },
+    { documentId: rows[2].documentId }, { captureId: undefined }, { documentId: '' },
+  ]) {
+    assert.equal((await f.request({ ...message, ...wrong })).success, false);
+  }
+  assert.equal((await f.request(focusMessage(3, rows[3]))).success, false);
+  assert.deepEqual(f.calls, []);
+});
+
+test('return to assigned tab fails closed on navigation, pending handoff, or missing tab', async () => {
+  for (const mode of ['navigate', 'pending', 'missing', 'loading', 'update-fails', 'replaced-during-update']) {
+    const f = await seeded();
+    const rows = await f.assignments();
+    const message = focusMessage(1, rows[1]);
+    let release;
+    if (mode === 'navigate') {
+      f.hook.getTab = async id => { f.update(id, { status: 'loading' }); return activeTab(id); };
+    } else if (mode === 'pending') {
+      f.hook.inject = () => new Promise(resolve => { release = resolve; });
+      const assign = f.assign(13, 1);
+      await tick();
+      assert.equal((await f.request(message)).success, false);
+      release([{ frameId: 0, documentId: 'doc-13' }]);
+      await assign;
+      assert.ok(!f.calls.some(([type]) => ['get-tab', 'activate-tab', 'focus-window'].includes(type)));
+      continue;
+    } else if (mode === 'missing') {
+      f.hook.getTab = () => { throw new Error('No tab'); };
+    } else if (mode === 'loading') {
+      f.hook.getTab = id => ({ ...activeTab(id), status: 'loading' });
+    } else if (mode === 'update-fails') {
+      f.hook.updateTab = () => { throw new Error('Tab closed'); };
+    } else {
+      f.hook.updateTab = async id => { f.remove(id); return { ...activeTab(id), active: true }; };
+    }
+    assert.equal((await f.request(message)).success, false, mode);
+    assert.ok(!f.calls.some(([type]) => type === 'focus-window'), mode);
+    if (!['update-fails', 'replaced-during-update'].includes(mode)) {
+      assert.ok(!f.calls.some(([type]) => type === 'activate-tab'), mode);
+    }
+    assert.equal((await f.assignments())[2].captureId, rows[2].captureId);
+  }
+});
 
 test('explicit combined assign grants only the initial ordinary local controls once after readiness',async()=>{
   const f=fixture({grantTimers:true});

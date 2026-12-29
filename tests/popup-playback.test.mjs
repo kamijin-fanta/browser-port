@@ -464,3 +464,46 @@ test('deck stats distinguish configured rate from measured zero and measured out
   assert.equal(ctx.formatBitrate(0,8000000),'0 bps');
   assert.equal(ctx.formatBitrate(480000,8000000),'480.0 kbps');
 });
+
+test('toolbar focus button sends only the current other-tab assignment identity', async () => {
+  const messages = [];
+  const input = () => ({ classList: { toggle() {} }, appendChild() {}, addEventListener() {} });
+  const ctx = {
+    document: { getElementById: input, querySelectorAll: () => [], createElement: input },
+    chrome: { tabs: { query: () => new Promise(() => {}) },
+      runtime: { async sendMessage(message) { messages.push(JSON.parse(JSON.stringify(message))); return { success: true }; } } },
+  };
+  runInNewContext(read('../extention/popup.js') + `
+    globalThis.seed = () => {
+      currentTab = {id: 11, url:'https://video.example/a'};
+      assignments = {
+        1: {tabId: 11, captureId:'a', documentId:'da', status:'capturing'},
+        2: {tabId: 12, captureId:'b', documentId:'db', status:'capturing'},
+        3: {tabId: 13, captureId:'c', documentId:'dc', status:'error'},
+        4: {tabId: 14, captureId:'d', documentId:'dd', status:'waiting-ad'},
+      };
+      renderPlayers();
+    };
+    globalThis.card = n => deckCards.get(n);
+    globalThis.setBusy = v => { playbackBusy = v; renderPlayers(); };
+    globalThis.retire = n => { assignments[n] = {}; renderPlayers(); };
+  `, ctx);
+  ctx.seed();
+  assert.equal(ctx.card(1).focusTab.hidden, true);
+  assert.equal(ctx.card(2).focusTab.hidden, false);
+  assert.equal(ctx.card(3).focusTab.hidden, true);
+  assert.equal(ctx.card(4).focusTab.hidden, false);
+  ctx.setBusy(true);
+  assert.equal(ctx.card(2).focusTab.disabled, true);
+  await ctx.focusAssignedTab(2);
+  ctx.setBusy(false);
+  assert.equal(ctx.card(2).focusTab.disabled, false);
+  await ctx.focusAssignedTab(1);
+  await ctx.focusAssignedTab(3);
+  assert.deepEqual(messages, []);
+  await ctx.focusAssignedTab(2);
+  assert.deepEqual(messages, [{ type:'FOCUS_ASSIGNED_PLAYER', playerId:2, tabId:12, captureId:'b', documentId:'db' }]);
+  ctx.retire(2);
+  await ctx.focusAssignedTab(2);
+  assert.equal(messages.length, 1);
+});

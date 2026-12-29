@@ -1810,6 +1810,38 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
     assert.equal(row.rateAllowed,undefined);assert.equal(row.loopAllowed,undefined);
     assert.equal(await a.$eval('video',v=>v.paused),false);
     assert.equal(await b.$eval('video',v=>v.paused),false);
+    // Browsing from A must offer a direct way to return to B's existing
+    // assignment. Use the real toolbar action, not a background test call.
+    const toolbar = await popupFor(browser, extension, a);
+    const focus = await toolbar.evaluate(async () => {
+      const rows = (await chrome.runtime.sendMessage({type:'GET_STATUS'})).assignments;
+      const buttons = [...document.querySelectorAll('.bp-deck-card__focus-tab')];
+      return { visible: buttons.map(button => !button.hidden),
+        captures: [rows[1].captureId, rows[2].captureId], bId: rows[2].tabId };
+    });
+    assert.deepEqual(focus.visible, [false,true,false,false]);
+    const workerTarget = await browser.waitForTarget(t=>t.type()==='service_worker'
+      && t.url()===`chrome-extension://${extension.id}/background.js`,{timeout:10000});
+    const worker = await workerTarget.worker();
+    const buttons = await toolbar.$$('.bp-deck-card__focus-tab');
+    try { await buttons[1].click(); }
+    catch(error) { if (!toolbar.isClosed()) throw error; }
+    await until(async () => await worker.evaluate(async id => {
+      const [tab] = await chrome.tabs.query({active:true,currentWindow:true});
+      return tab?.id === id;
+    }, focus.bId), 'assigned B tab became active',10000);
+    if (!toolbar.isClosed()) await closePopup(toolbar);
+    const after = await worker.evaluate(() => [state.assignments[1].captureId, state.assignments[2].captureId]);
+    assert.deepEqual(after, focus.captures);
+    const unchanged = await controls(address);
+    try {
+      assert.equal(unchanged.list.sources.length, 1);
+      assert.equal(unchanged.list.sources[0].token, row.token);
+      assert.equal(unchanged.list.sources[0].generation, row.generation);
+    } finally { unchanged.ws.close(); }
+    assert.equal(av.closed(), false);assert.equal(bv.closed(), false);
+    assert.equal(await a.$eval('video',v=>v.paused),false);
+    assert.equal(await b.$eval('video',v=>v.paused),false);
     const command=async action=>{
       const socket=await controls(address);
       try{
@@ -1825,7 +1857,7 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
     assert.equal(await a.$eval('video',v=>v.paused),false);
     assert.equal(av.closed(),false);assert.equal(bv.closed(),false);
     assert.equal(netA.created.size,0);assert.equal(netB.created.size,0);
-    t.diagnostic('Combined B assignment granted only ordinary controls; A ungranted, both played before explicit B pause/resume.');
+    t.diagnostic('Combined B assignment granted only ordinary controls; toolbar return to B preserved both capture identities and the grant; A ungranted, both played before explicit B pause/resume.');
     return;
   }
   if(loopProbe){

@@ -436,9 +436,11 @@
     }
     .bp-playback-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
     .bp-playback-actions input { width: 90px; }
-    .bp-deck-card__assign-controls { margin-top: 3px; align-self: flex-start; font-size: 11px; }
-    .bp-deck-card__assign-controls[hidden] { display: none; }
-    .bp-deck-card__header:disabled, .bp-deck-card__assign-controls:disabled { opacity: .55; cursor: default; }
+    .bp-deck-card__actions { display: flex; flex-wrap: wrap; gap: 4px; }
+    .bp-deck-card__actions:not(:has(button:not([hidden]))) { display: none; }
+    .bp-deck-card__assign-controls, .bp-deck-card__focus-tab { margin-top: 3px; align-self: flex-start; font-size: 11px; }
+    .bp-deck-card__assign-controls[hidden], .bp-deck-card__focus-tab[hidden] { display: none; }
+    .bp-deck-card__header:disabled, .bp-deck-card__assign-controls:disabled, .bp-deck-card__focus-tab:disabled { opacity: .55; cursor: default; }
     #assignment-result:empty { display: none; }
   </style>
 </head>

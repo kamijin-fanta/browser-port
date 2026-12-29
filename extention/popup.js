@@ -216,9 +216,21 @@ function createDeckCard(playerId) {
     if (assignment.tabId === currentTab?.id) return;
     void onPlayerClick(playerId, assignment.tabId !== null, false, true);
   });
+  const focusTab = document.createElement('button');
+  focusTab.type = 'button';
+  focusTab.className = 'bp-chip bp-deck-card__focus-tab';
+  focusTab.textContent = '配信タブへ移動';
+  focusTab.title = '割り当てや再生操作の許可を変更せず、配信中のタブを表示します。';
+  focusTab.hidden = true;
+  focusTab.addEventListener('click', () => void focusAssignedTab(playerId));
+
+  const actions = document.createElement('div');
+  actions.className = 'bp-deck-card__actions';
+  actions.appendChild(focusTab);
+  actions.appendChild(assignControls);
   details.appendChild(summary);
   details.appendChild(title);
-  details.appendChild(assignControls);
+  details.appendChild(actions);
 
   header.appendChild(label);
   header.appendChild(status);
@@ -236,6 +248,7 @@ function createDeckCard(playerId) {
     card,
     header,
     assignControls,
+    focusTab,
     status,
     dot,
     statusText,
@@ -258,6 +271,8 @@ function updateDeckCard(playerId, assignment) {
 
   deck.card.classList.toggle('is-active', isActive);
   deck.header.disabled = assignmentBusy;
+  deck.focusTab.hidden = !assignedTabTarget(playerId, assignment);
+  deck.focusTab.disabled = assignmentBusy || playbackBusy;
   deck.assignControls.hidden = isCurrentTab;
   deck.assignControls.disabled = assignmentBusy || !currentTab?.url;
   deck.status.className = `bp-deck-card__status ${statusInfo.statusClass}`.trim();
@@ -271,6 +286,33 @@ function updateDeckCard(playerId, assignment) {
     formatBitrate(stats.bitrate, stats.targetBitrate ?? currentSettings.bitrate),
   ].join(' ・ ');
   deck.title.textContent = stats.tabTitle || 'N/A';
+}
+
+function assignedTabTarget(playerId, assignment = assignments[playerId]) {
+  if (!assignment || !Number.isInteger(assignment.tabId) || assignment.tabId < 0
+    || assignment.tabId === currentTab?.id
+    || !assignment.captureId || !assignment.documentId
+    || !['capturing', 'waiting-ad'].includes(assignment.status)) return null;
+  return { playerId, tabId: assignment.tabId, captureId: assignment.captureId,
+    documentId: assignment.documentId };
+}
+
+async function focusAssignedTab(playerId) {
+  if (assignmentBusy || playbackBusy) return;
+  const target = assignedTabTarget(playerId);
+  if (!target) return;
+  assignmentBusy = true;
+  renderPlayers();
+  try {
+    const result = await chrome.runtime.sendMessage({ type: 'FOCUS_ASSIGNED_PLAYER', ...target });
+    if (assignmentResult) assignmentResult.textContent = result?.success
+      ? '配信タブへ移動しました。' : result?.error || '配信中のタブを表示できませんでした。';
+  } catch {
+    if (assignmentResult) assignmentResult.textContent = '配信中のタブを表示できませんでした。';
+  } finally {
+    assignmentBusy = false;
+    renderPlayers();
+  }
 }
 
 function currentPlaybackTarget() {
@@ -312,7 +354,7 @@ async function controlCurrentTab(action) {
   }
   const key = playbackKey;
   playbackBusy = true;
-  renderPlaybackControls();
+  renderPlayers();
   try {
     const grant = ['allow-native','allow-native-rate','allow-native-loop','revoke-native'].includes(action);
     const r = await chrome.runtime.sendMessage({
@@ -332,7 +374,7 @@ async function controlCurrentTab(action) {
     if (key === playbackKey) playbackResult.textContent = '選択したタブを操作できませんでした。';
   } finally {
     playbackBusy = false;
-    renderPlaybackControls();
+    renderPlayers();
   }
 }
 

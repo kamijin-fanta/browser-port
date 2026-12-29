@@ -290,6 +290,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         .catch(err => sendResponse({ success: false, error: err.message }));
       return true;
 
+    case 'FOCUS_ASSIGNED_PLAYER':
+      if (sender.url !== chrome.runtime.getURL('popup.html')) return false;
+      focusAssignedPlayer(message).then(sendResponse, () => sendResponse({
+        success: false, error: '配信中のタブを表示できませんでした。',
+      }));
+      return true;
+
     case 'GRANT_NATIVE_PLAYER':
       if (sender.url !== chrome.runtime.getURL('popup.html')) return false;
       controlPlayer(message).then(sendResponse, () => sendResponse({ success: false }));
@@ -324,6 +331,34 @@ const TAB_UNAVAILABLE = 'Cannot prepare this tab. Wait for playback, then reopen
 
 function knownPlayer(playerId) {
   return Number.isInteger(playerId) && Object.hasOwn(state.assignments, playerId);
+}
+
+// Returning to a selected capture must not reassign it, activate new
+// capture/host permission, or grant any video controls. Only the toolbar
+// can request the exact assignment it displayed, not an arbitrary tab ID.
+async function focusAssignedPlayer({ playerId, tabId, captureId, documentId }) {
+  const fail = { success: false, error: '割り当てが変わったか、タブを表示できませんでした。' };
+  if (!knownPlayer(playerId) || !Number.isInteger(tabId) || tabId < 0
+    || typeof captureId !== 'string' || !captureId
+    || typeof documentId !== 'string' || !documentId) return fail;
+  const assignment = state.assignments[playerId];
+  const current = () => !pendingAssignment && state.assignments[playerId] === assignment
+    && assignment.tabId === tabId && assignment.captureId === captureId
+    && assignment.documentId === documentId
+    && ['capturing', 'waiting-ad'].includes(assignment.status);
+  if (!current()) return fail;
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    if (!current() || tab?.id !== tabId || tab.status === 'loading'
+      || !Number.isInteger(tab.windowId) || tab.windowId < 0) return fail;
+    const activated = await chrome.tabs.update(tabId, { active: true });
+    if (!current() || activated?.id !== tabId || activated.active !== true
+      || !Number.isInteger(activated.windowId) || activated.windowId < 0) return fail;
+    // The tab may have moved to a different window; use the actual result.
+    const window = await chrome.windows.update(activated.windowId, { focused: true });
+    return current() && window?.id === activated.windowId && window.focused === true
+      ? { success: true } : fail;
+  } catch { return fail; }
 }
 
 // A combined assignment is a single explicit ordinary-playback consent.

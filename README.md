@@ -58,7 +58,7 @@ Use matching versions for the Chrome Extension and Agent. Do not mix different v
 - On macOS, use Syphon instead of Spout.
 - On hosts without NDI Runtime, NDI output remains unavailable while BrowserPort itself still runs.
 
-Leaving the page stops that tab’s capture. Returning with the browser’s Back button does not restart it: assign the tab again to continue. Merely switching tabs does not stop playback or capture.
+Leaving the page stops that tab’s capture. Returning with the browser’s Back button does not restart it: assign the tab again to continue. Merely switching tabs does not stop playback or capture. When browsing another tab, click **配信タブへ移動** (return to streaming tab) on the assigned player to bring its tab and window to the foreground without changing capture, playback or grants. Reassignment remains a separate action.
 
 ### Local, capture-scoped playback control (v1)
 
