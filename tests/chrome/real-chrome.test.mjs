@@ -54,6 +54,10 @@ const videoCadenceProbe=process.env.BROWSER_PORT_CHROME_VIDEO_CADENCE_PROBE==='1
 const cadenceTarget=hdCadenceProbe?60:callbackCadenceProbe?15:30;
 const fixtureSize=hdCadenceProbe?(hdCadenceProfile==='720'?[1280,720]:[1920,1080]):[320,180];
 assert.ok([clockProbe,readerProbe,pauseProbe,loopProbe,Boolean(terminalProbe),assignmentGrantProbe,audioTrackProbe,videoCadenceProbe,pageIdentityProbe,crossTabProbe].filter(Boolean).length <= 1,'test arms use independent profiles');
+const rateIndependenceTrace=process.env.BROWSER_PORT_CHROME_RATE_INDEPENDENCE_TRACE==='1';
+assert.ok(!rateIndependenceTrace||![clockProbe,readerProbe,pauseProbe,loopProbe,terminalProbe,assignmentGrantProbe,audioTrackProbe,videoCadenceProbe,pageIdentityProbe,crossTabProbe].some(Boolean),
+  'rate independence diagnostics observe the regular unmodified dual-deck acceptance');
+
 const audioProbePath = process.env.BROWSER_PORT_CHROME_PROBE_AUDIO_PATH || 'default';
 assert.ok(['default','webaudio','track-buffer32','worklet','track-waveform'].includes(audioProbePath));
 assert.ok(clockProbe || audioProbePath==='default','alternate capture path is fixture-only');
@@ -1141,6 +1145,43 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
   }
   const [initial]=await browser.pages();
   const a=initial || await browser.newPage();
+  // Test-only trace of the ordinary product path. Never rebind a failed
+  // independent Watch or weaken its assertions to make a diagnostic pass.
+  const independenceEvents=[];
+  const independenceStart=performance.now();
+  function independenceMark(deck,event,details={}){
+    if(!rateIndependenceTrace)return;
+    independenceEvents.push({ms:Math.round(performance.now()-independenceStart),deck,event,...details});
+    if(independenceEvents.length>160)independenceEvents.shift();
+  }
+  async function observeIndependence(page,deck){
+    if(!rateIndependenceTrace)return;
+    page.on('console',message=>{
+      const value=message.text();
+      if(value.startsWith('[BrowserPort] Audio watch retired:')||
+        value.startsWith('[BrowserPort] Audio clock fault:')||
+        value.startsWith('[BrowserPort] Audio track reader')||
+        value.startsWith('[Rate independence fixture] '))
+        independenceMark(deck,'browser',{message:value.slice(0,350)});
+    });
+    await page.evaluateOnNewDocument(()=>{
+      function log(event){
+        const video=document.querySelector('video');
+        console.debug('[Rate independence fixture] '+JSON.stringify({
+          event,visibility:document.visibilityState,
+          paused:video?.paused,seeking:video?.seeking,
+          rate:video?.playbackRate,readyState:video?.readyState,
+          timeMs:video?Math.round(video.currentTime*1000):null,
+        }));
+      }
+      document.addEventListener('visibilitychange',()=>log('visibilitychange'));
+      for(const event of ['play','playing','pause','seeking','seeked','ratechange','ended','waiting','emptied'])
+        document.addEventListener(event,()=>log(event),true);
+    });
+  }
+  if(rateIndependenceTrace)t.after(()=>t.diagnostic('Rate independence bounded trace: '+JSON.stringify(independenceEvents)));
+  await observeIndependence(a,'A');
+
   const audioPaths=[[],[]], audioGraph=[[],[]], fingerprintPairs=[[],[]], postRetirementPairs=[[],[]], droppedPcm=[[],[]];
   function observeAudioPath(page,i){
     if(!clockProbe&&!handoffClockProbe) return;
@@ -1239,6 +1280,7 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
   await closePopup(popup);
   await until(async()=> (await sourceList(address,'video')).sources.some(x=>x.playerId===1), 'A video source',20000);
   const b=await browser.newPage();
+  await observeIndependence(b,'B');
   await observeHandoff(b,'B');
   observeCadence(b,2);
   observeAudioPath(b,1);
@@ -2796,7 +2838,9 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
   t.diagnostic('Real A navigation: stale permissions rejected before/after explicit reassignment; B video unchanged, B audio '+(navigationAudioRebound?'retired and rebound':'unchanged')+'; A/B PCM and keyframes delivered.');
 
   const [av,aw]=newA;
+  independenceMark('A','baseline before B grant',{generation:aw.source.generation,closed:aw.closed()});
   c=await grantPlayer(browser,extension,b,address,2);
+  independenceMark('A','after B ordinary grant',{closed:aw.closed()});
   grant=c.list.sources[0];
   const aBefore=await a.$eval('video',v=>v.currentTime);
   c.ws.send(JSON.stringify({type:'video-control-v1',playerId:2,generation:grant.generation,token:grant.token,action:'seek',time:60}));
@@ -2833,6 +2877,7 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
     return position>=59_500_000n && position<72_000_000n && pcm.hz>650 && pcm.hz<1150;
   }),'B audio from the new playhead before A retirement');
   t.diagnostic('B seek retired its previous PCM watch and delivered the same clip near the new playhead before stopping A.');
+  independenceMark('A','after B seek and PCM recovery',{closed:aw.closed()});
 
   // Exercise rate consent while the same two actual assigned tabs and
   // their independently observed PCM/video generations are still live.
@@ -2849,6 +2894,7 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
   };
   assert.equal(grant.rateAllowed,undefined);
   assert.notEqual(await sendRate(grant,1.04),'accepted');
+  independenceMark('A','after unauthorized B rate rejected',{closed:aw.closed()});
   popup=await popupFor(browser,extension,b);
   await popup.waitForSelector('#allow-native-rate',{visible:true});
   await popup.click('#allow-native-rate');
@@ -2865,6 +2911,11 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
   assert.notEqual(await sendRate(grant,1.04),'accepted','retired ordinary token');
   const videoBefore=(await sourceList(address,'video')).sources;
   const aAudioBefore=(await sourceList(address,'audio')).sources.find(x=>x.playerId===1);
+  independenceMark('A','before authorized B rate command',{
+    listedGeneration:aAudioBefore?.generation??null,closed:aw.closed(),
+    sameMedia:aAudioBefore?.mediaIdentity===aw.source.mediaIdentity,
+    bSeekWatchClosed:seekAudio.closed(),
+  });
   assert.ok(aAudioBefore,'A independent 1x PCM remains available');
   assert.equal(seekAudio.closed(),false,'B old 1x PCM watch is still live before speed command');
   const bTimeBefore=await b.$eval('video',v=>v.currentTime);
@@ -2884,6 +2935,10 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
   await until(()=>seekAudio.closed(),'B fixed-rate PCM retired');
   const whileRate=(await sourceList(address,'audio')).sources;
   assert.equal(whileRate.some(x=>x.playerId===2),false);
+  independenceMark('A','while B rate changed',{
+    listedGeneration:whileRate.find(x=>x.playerId===1)?.generation??null,
+    closed:aw.closed(),
+  });
   assert.equal(whileRate.find(x=>x.playerId===1)?.generation,aAudioBefore.generation);
   const videoAfter=(await sourceList(address,'video')).sources;
   assert.deepEqual(videoAfter.map(x=>x.generation),videoBefore.map(x=>x.generation));
