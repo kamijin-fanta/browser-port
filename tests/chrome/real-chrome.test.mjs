@@ -45,6 +45,9 @@ const callbackCadenceProbe=process.env.BROWSER_PORT_CHROME_CALLBACK_CADENCE_PROB
 const hdCadenceProfile=process.env.BROWSER_PORT_CHROME_HD_CADENCE_PROBE||'';
 assert.ok(['','720','1080'].includes(hdCadenceProfile),'bounded HD fixture resolution');
 const hdCadenceProbe=hdCadenceProfile!=='';
+const hdFocusRounds=Number(process.env.BROWSER_PORT_CHROME_HD_FOCUS_ROUNDS||'1');
+assert.ok([1,2,3].includes(hdFocusRounds)&&(hdCadenceProbe||hdFocusRounds===1),'bounded HD focus rounds');
+const hdStress=hdFocusRounds>1;
 assert.ok(!hdCadenceProbe||!callbackCadenceProbe,'HD fixture uses the unmodified product path');
 const videoCadenceProbe=process.env.BROWSER_PORT_CHROME_VIDEO_CADENCE_PROBE==='1'||callbackCadenceProbe||hdCadenceProbe;
 const cadenceTarget=hdCadenceProbe?60:callbackCadenceProbe?15:30;
@@ -606,12 +609,12 @@ async function startAgent(t) {
 function nativeSocket(address) {
   const ws = new WebSocket(address);
   ws.binaryType = 'arraybuffer';
-  let closed = false;
+  let closed = false, queueDrops=0;
   const queue = [];
-  ws.onmessage = e => { queue.push(e.data); if (queue.length>512) queue.shift(); };
+  ws.onmessage = e => { queue.push(e.data); if (queue.length>512){queue.shift();queueDrops++;} };
   ws.onclose = () => { closed=true; };
   ws.onerror = () => { closed=true; };
-  return { ws, closed:()=>closed,
+  return { ws, closed:()=>closed, dropped:()=>queueDrops,
     next: () => until(() => queue.length ? { data:queue.shift() } : closed ? {closed:true}:null, 'watch message'),
     drain() { return queue.splice(0); },
   };
@@ -856,6 +859,36 @@ function videoEvidence(raw, player) {
   return b.length>20 && (b[2]&1)!==0;
 }
 
+function makeHdContinuity(){
+  return {packets:0,lastPts:null,lastTransition:false,maxPtsGapMs:0,transitionMaxPtsGapMs:0,transitionPackets:0};
+}
+function recordHdPts(state,pts,transition){
+  assert.ok(Number.isSafeInteger(pts)&&pts>=0,'valid encoded PTS');
+  if(state.lastPts!==null){
+    const gap=(pts-state.lastPts)/1000;
+    assert.ok(gap>0,'monotonic encoded PTS across focus changes');
+    state.maxPtsGapMs=Math.max(state.maxPtsGapMs,gap);
+    if(transition||state.lastTransition)state.transitionMaxPtsGapMs=Math.max(state.transitionMaxPtsGapMs,gap);
+  }
+  state.packets++;
+  if(transition)state.transitionPackets++;
+  state.lastPts=pts;
+  state.lastTransition=transition;
+}
+test('HD continuity includes focus transitions and rejects repeated or reversed PTS',()=>{
+  const state=makeHdContinuity();
+  for(const [pts,transition] of [[0,false],[16000,false],[50000,true],[66000,true],[116000,false],[132000,false]])
+    recordHdPts(state,pts,transition);
+  assert.equal(state.packets,6);
+  assert.equal(state.transitionPackets,2);
+  assert.equal(state.maxPtsGapMs,50);
+  assert.equal(state.transitionMaxPtsGapMs,50);
+  assert.throws(()=>recordHdPts(state,132000,true),/monotonic/);
+  assert.throws(()=>recordHdPts(state,131000,false),/monotonic/);
+  assert.throws(()=>recordHdPts(state,NaN,false),/valid encoded PTS/);
+  assert.equal(state.packets,6);
+});
+
 async function popupFor(browser, extension, page) {
   await page.bringToFront();
   // The official browser extension action, not a popup HTML tab or a
@@ -998,7 +1031,7 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
   : readerProbe ? 'real Chrome audio reader replacement keeps the other deck live'
   : clockProbe ? 'real Chrome fixed A/B audio continuity and tab focus'
   : 'real Chrome toolbar assignment, live settings, A/B WebCodecs PCM, native controls and resource/document replacement', {
-  skip: !binary, timeout: terminalProbe?170000:150000,
+  skip: !binary, timeout: hdStress?330000:terminalProbe?170000:150000,
 }, async t => {
   const dir=await mkdtemp(join(tmpdir(),'browserport-chrome-fixture-'));
   let browser, server;
@@ -1017,14 +1050,14 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
   assert.equal(manifest.host_permissions,undefined);
   assert.equal(manifest.content_scripts,undefined);
   const media={}, fingerprintReference=[];
-  const mediaSeconds=hdCadenceProbe?40:(terminalProbe||loopPairProbe||clockProbe&&audioProbeSeconds>17)?120:90;
+  const mediaSeconds=hdCadenceProbe?(hdStress?75:40):(terminalProbe||loopPairProbe||clockProbe&&audioProbeSeconds>17)?120:90;
   for(const [deck,hz] of [['A',440],['B',880],...(crossTabProbe?[['C',660]]:[])]){
     const path=join(dir,deck+'.mp4');
     const useFingerprint=fingerprintProbe||(loopPairProbe&&deck==='B')||(handoffClockProbe&&deck!=='C');
     const audio=useFingerprint
       ? `anoisesrc=color=white:amplitude=0.25:sample_rate=48000:duration=${mediaSeconds}:seed=${hz},lowpass=f=3500`
       : `sine=f=${hz}:r=48000:d=${mediaSeconds}`;
-    execFileSync('ffmpeg',['-nostdin','-v','error','-f','lavfi','-i',`testsrc2=s=${fixtureSize.join("x")}:r=${hdCadenceProbe?60:30}:d=${mediaSeconds}`,'-f','lavfi','-i',audio,'-c:v','libx264','-preset','ultrafast','-g',hdCadenceProbe?'60':'15','-threads:v',hdCadenceProbe?'2':'1','-pix_fmt','yuv420p','-c:a','aac','-movflags','+faststart',path],{stdio:'pipe',timeout:hdCadenceProbe?60000:30000});
+    execFileSync('ffmpeg',['-nostdin','-v','error','-f','lavfi','-i',`testsrc2=s=${fixtureSize.join("x")}:r=${hdCadenceProbe?60:30}:d=${mediaSeconds}`,'-f','lavfi','-i',audio,'-c:v','libx264','-preset','ultrafast','-g',hdCadenceProbe?'60':'15','-threads:v',hdCadenceProbe?'2':'1','-pix_fmt','yuv420p','-c:a','aac','-movflags','+faststart',path],{stdio:'pipe',timeout:hdStress?120000:hdCadenceProbe?60000:30000});
     media[deck]=await readFile(path);
     if(useFingerprint){
       // Decode the exact AAC fixture, including its container priming.
@@ -1328,37 +1361,48 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
       return {shown:q.totalVideoFrames-q.droppedVideoFrames,dropped:q.droppedVideoFrames,
         time:v.currentTime,width:v.videoWidth,height:v.videoHeight,paused:v.paused};
     });
-    for(const focus of [0,1]){
+    const continuity=pages.map(makeHdContinuity);
+    const measurements=[];
+    // Anchor once after binding. After this point even packets received
+    // between measurement windows are checked; no hidden warm-up gaps.
+    watches.forEach(w=>w.drain());
+    const initialDrops=watches.map(w=>w.dropped());
+    const drain=(tracks=null)=>{
+      for(const [i,w] of watches.entries()){
+        const r=tracks?.[i];
+        for(const raw of w.drain()){
+          if(!(raw instanceof ArrayBuffer))continue;
+          const key=videoEvidence(raw,i+1);
+          const b=Buffer.from(raw);
+          const pts=Number(b.readBigUInt64LE(8));
+          recordHdPts(continuity[i],pts,!r);
+          if(!r)continue;
+          if(r.pts.length)r.gaps.push((pts-r.pts.at(-1))/1000);
+          r.pts.push(pts);
+          if(key){r.keyframe=true;r.keyframes++;}
+          if(r.keyframe){r.size+=b.length-20;assert.ok(r.size<=32*1024*1024,'bounded encoded fixture');
+            r.bytes.push(b.subarray(20));}
+        }
+      }
+    };
+    for(let round=1;round<=hdFocusRounds;round++)for(const focus of [0,1]){
       await pages[focus].bringToFront();
-      // Warm up after focus changes, keeping both receive queues bounded.
-      for(let i=0;i<20;i++){await wait(50);watches.forEach(w=>w.drain());}
+      for(let i=0;i<20;i++){await wait(50);drain();}
       const before=await Promise.all(pages.map(snapshot));
       before.forEach(q=>{
         assert.deepEqual([q.width,q.height],fixtureSize);
         assert.equal(q.paused,false);
       });
       const tracks=pages.map(()=>({pts:[],gaps:[],bytes:[],size:0,keyframe:false,keyframes:0}));
-      watches.forEach(w=>w.drain());
+      drain();
       const start=performance.now();
       while(performance.now()-start<5000){
         await wait(20);
-        for(const [i,w] of watches.entries()){
-          const r=tracks[i];
-          for(const raw of w.drain()){
-            if(!(raw instanceof ArrayBuffer))continue;
-            const key=videoEvidence(raw,i+1);
-            const b=Buffer.from(raw);
-            const pts=Number(b.readBigUInt64LE(8));
-            if(r.pts.length)r.gaps.push((pts-r.pts.at(-1))/1000);
-            r.pts.push(pts);
-            if(key){r.keyframe=true;r.keyframes++;}
-            if(r.keyframe){r.size+=b.length-20;assert.ok(r.size<=32*1024*1024,'bounded encoded fixture');
-              r.bytes.push(b.subarray(20));}
-          }
-        }
+        drain(tracks);
       }
       const elapsed=(performance.now()-start)/1000;
       const after=await Promise.all(pages.map(snapshot));
+      drain();
       for(const [i,r] of tracks.entries()){
         assert.ok(r.pts.length>1,'both video Watches received real packets');
         assert.ok(r.gaps.every(x=>x>0),'monotonic encoded PTS');
@@ -1369,27 +1413,17 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
         const encodedFps=(r.pts.length-1)/span;
         assert.ok(Number.isFinite(encodedFps)&&encodedFps<=60.5,'bounded sender cadence');
         assert.ok(r.keyframe&&r.bytes.length>1,'independently decodable keyframe received');
-        const path=join(dir,'relay-'+focus+'-'+i+'.h264');
+        const path=join(dir,'relay-'+round+'-'+focus+'-'+i+'.h264');
         await writeFile(path,Buffer.concat(r.bytes));
-        const probe=spawnSync('ffprobe',['-v','error','-f','h264','-count_frames','-show_entries',
-          'stream=codec_name,width,height,nb_read_frames','-of','json',path],{timeout:30000,encoding:'utf8'});
-        assert.equal(probe.error,undefined);
-        assert.equal(probe.status,0,probe.stderr);
-        assert.equal(probe.stderr,'','no H.264 decoder errors');
-        const parsed=JSON.parse(probe.stdout);
-        assert.equal(parsed.streams.length,1);
-        const stream=parsed.streams[0];
-        assert.equal(stream.codec_name,'h264');
-        assert.deepEqual([stream.width,stream.height],fixtureSize);
-        assert.equal(Number(stream.nb_read_frames),r.bytes.length,'all captured access units decode');
-        t.diagnostic('Real Chrome HD cadence: '+JSON.stringify({height:fixtureSize[1],foreground:focus+1,
-          player:i+1,configuredFps:60,packets:r.pts.length,elapsedSec:elapsed,sourceShown:shown,sourceDropped:dropped,
+        measurements.push({path,expectedFrames:r.bytes.length,metrics:{
+          height:fixtureSize[1],round,foreground:focus+1,player:i+1,configuredFps:60,
+          packets:r.pts.length,elapsedSec:elapsed,sourceShown:shown,sourceDropped:dropped,
           sourceMediaSec:after[i].time-before[i].time,encodedFps,wallRelayFps:r.pts.length/elapsed,
           ptsGapP95Ms:gapOrder[Math.floor((gapOrder.length-1)*.95)],maxPtsGapMs:gapOrder.at(-1),
-          keyframes:r.keyframes,decodedFrames:Number(stream.nb_read_frames),receivedBytes:r.size}));
-        // The CPU-only hosted runner's throughput is diagnostic, not a
-        // physical 60fps guarantee. Guard against empty/starved front
-        // streams without demanding a particular runner's performance.
+          keyframes:r.keyframes,receivedBytes:r.size}});
+        // No physical 60fps guarantee on a CPU-only hosted runner. Both
+        // streams must cover real media time across repeated focus switches.
+        assert.ok(!hdStress||span>=2,'HD stress encoded coverage on both decks');
         if(i===focus){
           assert.ok(shown>=30,'enough presented source frames for an HD measurement');
           assert.ok(span>=2,'foreground encoded coverage');
@@ -1398,6 +1432,33 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
       assert.ok(watches.every(w=>!w.closed()),'original A/B video Watches stayed live');
       const list=await sourceList(address,'video');
       for(const [j,w] of watches.entries())assert.equal(list.sources.find(x=>x.playerId===j+1)?.generation,w.source.generation);
+      drain();
+    }
+    drain();
+    for(const [i,w] of watches.entries()){
+      assert.ok(!w.closed(),'original Watch remains live through final transition');
+      assert.equal(w.dropped(),initialDrops[i],'fixture did not silently discard observed packets');
+      const {packets,maxPtsGapMs,transitionMaxPtsGapMs,transitionPackets}=continuity[i];
+      assert.ok(transitionPackets>0,'transition packets actually observed');
+      t.diagnostic('Real Chrome HD continuity: '+JSON.stringify({height:fixtureSize[1],rounds:hdFocusRounds,
+        player:i+1,packets,maxPtsGapMs,transitionMaxPtsGapMs,transitionPackets,queueDrops:w.dropped()-initialDrops[i]}));
+    }
+    // Decode only after the continuous capture. Blocking the event loop
+    // with FFprobe during the trial would distort socket reception.
+    watches.forEach(w=>w.ws.close());
+    for(const {path,expectedFrames,metrics} of measurements){
+      const probe=spawnSync('ffprobe',['-v','error','-f','h264','-count_frames','-show_entries',
+        'stream=codec_name,width,height,nb_read_frames','-of','json',path],{timeout:30000,encoding:'utf8'});
+      assert.equal(probe.error,undefined);
+      assert.equal(probe.status,0,probe.stderr);
+      assert.equal(probe.stderr,'','no H.264 decoder errors');
+      const parsed=JSON.parse(probe.stdout);
+      assert.equal(parsed.streams.length,1);
+      const stream=parsed.streams[0];
+      assert.equal(stream.codec_name,'h264');
+      assert.deepEqual([stream.width,stream.height],fixtureSize);
+      assert.equal(Number(stream.nb_read_frames),expectedFrames,'all captured access units decode');
+      t.diagnostic('Real Chrome HD cadence: '+JSON.stringify({...metrics,decodedFrames:Number(stream.nb_read_frames)}));
     }
     assert.equal(netA.created.size,0);assert.equal(netB.created.size,0);
     return;
