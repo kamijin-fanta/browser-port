@@ -227,9 +227,16 @@ export function fixedWaveformMeter(reference){
 // Keep long trials focused throughout the receipt, rather than placing all
 // switches in the first twelve seconds. Short baseline timing stays unchanged.
 export function waveformFocusSchedule(seconds,longFocus){
-  assert.ok([17,35,67].includes(seconds));
-  assert.ok(!longFocus||seconds===67,'long focus trial requires the 67-second Watch');
+  assert.ok([17,35,67,184].includes(seconds));
+  assert.ok(!longFocus||seconds===67||seconds===184,'long focus trial requires an extended Watch');
+  assert.ok(seconds!==184||longFocus,'184-second diagnostic must exercise tab focus');
   return Array.from({length:4},(_,i)=>(i+1)*(longFocus?seconds*1000/5:3000));
+}
+
+// Keep the 180s continuous protocol separate from the legacy 63s mode.
+export function waveformWatchOptions(seconds){
+  assert.ok([17,35,67,184].includes(seconds),'bounded diagnostic duration');
+  return {allowRebind:true,pair:seconds===35,long:seconds===67,continuous:seconds===184?180:0};
 }
 
 // The fixed source-to-clock offset may be corrected by audio matching.
@@ -238,7 +245,7 @@ export function waveformFocusSchedule(seconds,longFocus){
 export function waveformReceiptReady(rows,waveforms,seconds,focusEvidence=[]){
   return rows.length===2&&waveforms.length===2
     &&focusEvidence.every(row=>row.targetVisible && row.otherHidden)
-    &&rows.every((row,i)=>row.sameGeneration&&!row.closed&&row.gaps===0
+    &&rows.every((row,i)=>row.sameGeneration&&!row.closed&&row.gaps===0&&row.queueDrops===0
       &&row.longestSec>=seconds-0.5&&waveforms[i].verified
       &&waveforms[i].checkedSeconds>=seconds-0.5&&waveforms[i].offsets?.stable===true);
 }

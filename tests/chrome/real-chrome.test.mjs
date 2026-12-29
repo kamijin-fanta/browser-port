@@ -14,7 +14,7 @@ import puppeteer from 'puppeteer';
 import {analyzeFixturePair,locateFixtureFrame} from './pcm-fingerprint.mjs';
 import {stageClockVariant} from './pcm-clock-variant.mjs';
 import {assessLoopPair,loopPairReceipt} from './loop-pair-receipt.mjs';
-import {stageWorkletProbe,workletRoute,workletSource,fixedWaveformMeter,waveformFocusSchedule,waveformReceiptReady} from './worklet-pcm-probe.mjs';
+import {stageWorkletProbe,workletRoute,workletSource,fixedWaveformMeter,waveformFocusSchedule,waveformReceiptReady,waveformWatchOptions} from './worklet-pcm-probe.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const extensionDir = join(root, 'extention');
@@ -60,11 +60,14 @@ assert.ok(clockProbe || audioProbePath==='default','alternate capture path is fi
 const waveformClockProbe=audioProbePath==='worklet'||audioProbePath==='track-waveform';
 assert.ok(!waveformClockProbe||clockProbe,'fixed waveform comparisons are fixture-only');
 const audioProbeSeconds=Number(process.env.BROWSER_PORT_CHROME_PROBE_SECONDS || '17');
-assert.ok([17,35,67].includes(audioProbeSeconds),'bounded continuity probe length');
+assert.ok([17,35,67,184].includes(audioProbeSeconds),'bounded continuity probe length');
 assert.ok(clockProbe || audioProbeSeconds===17,'long capture is fixture-only');
 const longWaveformFocus=process.env.BROWSER_PORT_CHROME_LONG_WAVEFORM_FOCUS==='1';
-assert.ok(!longWaveformFocus||(waveformClockProbe&&audioProbeSeconds===67),
-  'long focus is isolated to fixed-reference 67-second comparisons');
+assert.ok(!longWaveformFocus||(waveformClockProbe&&[67,184].includes(audioProbeSeconds)),
+  'long focus is isolated to fixed-reference extended comparisons');
+const threeMinuteWaveformProbe=audioProbeSeconds===184;
+assert.ok(!threeMinuteWaveformProbe||(clockProbe&&audioProbePath==='track-waveform'&&longWaveformFocus),
+  '180-second negotiated Watch uses only the production track path with focus evidence');
 const fingerprintProbe=process.env.BROWSER_PORT_CHROME_FINGERPRINT_PROBE==='1';
 assert.ok(!fingerprintProbe||(clockProbe&&audioProbePath==='default'),'waveform diagnostics use the isolated normal track path');
 const clockVariant=process.env.BROWSER_PORT_CHROME_CLOCK_VARIANT || 'default';
@@ -819,7 +822,7 @@ async function measureFixedAudio(t,address,label,changeFocus,references){
   const taps=[];
   try {
     for(const player of [1,2]){
-      const tap=await until(()=>watch(address,'audio',player,{allowRebind:true,pair:audioProbeSeconds===35,long:audioProbeSeconds===67}),
+      const tap=await until(()=>watch(address,'audio',player,waveformWatchOptions(audioProbeSeconds)),
         label+' initial PCM bind for deck '+player);
       taps.push(tap);
     }
@@ -858,8 +861,9 @@ async function measureFixedAudio(t,address,label,changeFocus,references){
     drain();
     const list=await sourceList(address,'audio');
     const result=taps.map((tap,i)=>({
-      player:i+1,...meters[i].stats(),closed:tap.closed(),
-      sameGeneration:list.sources.find(x=>x.playerId===i+1)?.generation===tap.source.generation,
+      player:i+1,...meters[i].stats(),closed:tap.closed(),queueDrops:tap.dropped(),
+      sameGeneration:list.instance===tap.instance&&list.sources.some(x=>x.playerId===i+1
+        &&x.generation===tap.source.generation&&x.mediaIdentity===tap.source.mediaIdentity),
     }));
     if(waveformMeters){
       const waveform=waveformMeters.map(m=>m.stats());
@@ -872,9 +876,9 @@ async function measureFixedAudio(t,address,label,changeFocus,references){
       assert.ok(toneSeen.every(Boolean),label+' must contain the expected non-silent PCM on both decks');
     }
     t.diagnostic(label+' '+audioProbeSeconds+'s, fixed generations: '+JSON.stringify(result));
-    if(audioProbeSeconds===35 || audioProbeSeconds===67){
-      const requested=audioProbeSeconds===67?63:31;
-      const ready=result.every(row=>row.sameGeneration&&!row.closed&&row.longestSec>=requested&&row.gaps===0);
+    if([35,67,184].includes(audioProbeSeconds)){
+      const requested=audioProbeSeconds===184?180:audioProbeSeconds===67?63:31;
+      const ready=result.every(row=>row.sameGeneration&&!row.closed&&row.longestSec>=requested&&row.gaps===0&&row.queueDrops===0);
       t.diagnostic(label+' '+requested+'s '+(requested===31?'pair-ready':'continuous-ready')+' A/B'+(waveformClockProbe?' (clock only)':'')+': '+ready);
     }
     if(changeFocus) assert.equal(nextFocus,4);
@@ -1061,7 +1065,7 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
   : readerProbe ? 'real Chrome audio reader replacement keeps the other deck live'
   : clockProbe ? 'real Chrome fixed A/B audio continuity and tab focus'
   : 'real Chrome toolbar assignment, live settings, A/B WebCodecs PCM, native controls and resource/document replacement', {
-  skip: !binary, timeout: hdStress?330000:terminalProbe?170000:150000,
+  skip: !binary, timeout: hdStress?330000:threeMinuteWaveformProbe?300000:terminalProbe?170000:150000,
 }, async t => {
   const dir=await mkdtemp(join(tmpdir(),'browserport-chrome-fixture-'));
   let browser, server;
@@ -1080,19 +1084,19 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
   assert.equal(manifest.host_permissions,undefined);
   assert.equal(manifest.content_scripts,undefined);
   const media={}, fingerprintReference=[];
-  const mediaSeconds=hdCadenceProbe?(hdStress?75:40):(terminalProbe||loopPairProbe||clockProbe&&audioProbeSeconds>17)?120:90;
+  const mediaSeconds=threeMinuteWaveformProbe?220:hdCadenceProbe?(hdStress?75:40):(terminalProbe||loopPairProbe||clockProbe&&audioProbeSeconds>17)?120:90;
   for(const [deck,hz] of [['A',440],['B',880],...(crossTabProbe?[['C',660]]:[])]){
     const path=join(dir,deck+'.mp4');
     const useFingerprint=waveformClockProbe||fingerprintProbe||(loopPairProbe&&deck==='B')||(handoffClockProbe&&deck!=='C');
     const audio=useFingerprint
       ? `anoisesrc=color=white:amplitude=0.25:sample_rate=48000:duration=${mediaSeconds}:seed=${hz},lowpass=f=3500`
       : `sine=f=${hz}:r=48000:d=${mediaSeconds}`;
-    execFileSync('ffmpeg',['-nostdin','-v','error','-f','lavfi','-i',`testsrc2=s=${fixtureSize.join("x")}:r=${hdCadenceProbe?60:30}:d=${mediaSeconds}`,'-f','lavfi','-i',audio,'-c:v','libx264','-preset','ultrafast','-g',hdCadenceProbe?'60':'15','-threads:v',hdCadenceProbe?'2':'1','-pix_fmt','yuv420p','-c:a','aac','-movflags','+faststart',path],{stdio:'pipe',timeout:hdStress?120000:hdCadenceProbe?60000:30000});
+    execFileSync('ffmpeg',['-nostdin','-v','error','-f','lavfi','-i',`testsrc2=s=${fixtureSize.join("x")}:r=${hdCadenceProbe?60:30}:d=${mediaSeconds}`,'-f','lavfi','-i',audio,'-c:v','libx264','-preset','ultrafast','-g',hdCadenceProbe?'60':'15','-threads:v',hdCadenceProbe?'2':'1','-pix_fmt','yuv420p','-c:a','aac','-movflags','+faststart',path],{stdio:'pipe',timeout:hdStress?120000:hdCadenceProbe||threeMinuteWaveformProbe?60000:30000});
     media[deck]=await readFile(path);
     if(useFingerprint){
       // Decode the exact AAC fixture, including its container priming.
       // Chrome capture is independently compared to this waveform.
-      const raw=execFileSync('ffmpeg',['-nostdin','-v','error','-i',path,'-map','0:a:0','-ac','1','-ar','48000','-f','f32le','pipe:1'],{maxBuffer:32*1024*1024,timeout:30000});
+      const raw=execFileSync('ffmpeg',['-nostdin','-v','error','-i',path,'-map','0:a:0','-ac','1','-ar','48000','-f','f32le','pipe:1'],{maxBuffer:(threeMinuteWaveformProbe?64:32)*1024*1024,timeout:30000});
       assert.equal(raw.length%4,0);
       const pcm=new Float32Array(raw.length/4);
       for(let i=0;i<pcm.length;i++)pcm[i]=raw.readFloatLE(i*4);
@@ -2544,10 +2548,10 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
           otherHidden:otherState==='hidden'};
       }
     };
-    // A 67-second run uses one fixed Watch per deck, never rebinds on loss.
+    // Extended runs use one fixed Watch per deck, never rebind on loss.
     // The comparative focus arm alternates active tabs throughout that Watch.
     const trials=longWaveformFocus
-      ? [['Four A/B tab focus changes across 67s',boundedFocus]]
+      ? [['Four A/B tab focus changes across '+audioProbeSeconds+'s',boundedFocus]]
       : audioProbeSeconds===67
       ? [['Stationary foreground B',null]]
       : [['Stationary foreground B',null],['Four A/B tab focus changes',boundedFocus]];

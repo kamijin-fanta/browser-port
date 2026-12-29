@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
-import {fixedWaveformMeter,workletSource,waveformFocusSchedule,waveformReceiptReady} from './chrome/worklet-pcm-probe.mjs';
+import {fixedWaveformMeter,workletSource,waveformFocusSchedule,waveformReceiptReady,waveformWatchOptions} from './chrome/worklet-pcm-probe.mjs';
 
 test('worklet preserves actual render positions, channels and empty-input gaps',()=>{
   const emitted=[];
@@ -58,9 +58,18 @@ test('long focus comparison spreads four switches past the midpoint',()=>{
   assert.deepEqual(waveformFocusSchedule(17,false),[3000,6000,9000,12000]);
   assert.deepEqual(waveformFocusSchedule(67,true),[13400,26800,40200,53600]);
   assert.throws(()=>waveformFocusSchedule(35,true));
+  assert.deepEqual(waveformFocusSchedule(184,true),[36800,73600,110400,147200]);
+  assert.throws(()=>waveformFocusSchedule(184,false));
+});
+test('three minute focus uses a separately negotiated continuous Watch',()=>{
+  assert.deepEqual(waveformWatchOptions(17),{allowRebind:true,pair:false,long:false,continuous:0});
+  assert.deepEqual(waveformWatchOptions(35),{allowRebind:true,pair:true,long:false,continuous:0});
+  assert.deepEqual(waveformWatchOptions(67),{allowRebind:true,pair:false,long:true,continuous:0});
+  assert.deepEqual(waveformWatchOptions(184),{allowRebind:true,pair:false,long:false,continuous:180});
+  assert.throws(()=>waveformWatchOptions(185));
 });
 test('long waveform readiness requires both fixed generations, full waveform and observed focus',()=>{
-  const deck={sameGeneration:true,closed:false,gaps:0,longestSec:67};
+  const deck={sameGeneration:true,closed:false,gaps:0,queueDrops:0,longestSec:67};
   const waveform={verified:true,checkedSeconds:67,offsets:{stable:true}};
   const focus=Array.from({length:4},()=>({targetVisible:true,otherHidden:true}));
   const ready=(rows=[deck,deck],waves=[waveform,waveform],vis=focus)=>
@@ -68,6 +77,8 @@ test('long waveform readiness requires both fixed generations, full waveform and
   assert.equal(ready(),true);
   assert.equal(ready([deck,{...deck,sameGeneration:false}]),false);
   assert.equal(ready([deck,{...deck,gaps:1}]),false);
+  assert.equal(ready([deck,{...deck,queueDrops:1}]),false);
+  assert.equal(ready([deck,{...deck,queueDrops:undefined}]),false);
   assert.equal(ready([deck,{...deck,closed:true}]),false);
   assert.equal(ready([deck,{...deck,longestSec:65}]),false);
   assert.equal(ready(undefined,[waveform,{...waveform,verified:false}]),false);
@@ -75,6 +86,10 @@ test('long waveform readiness requires both fixed generations, full waveform and
   assert.equal(ready(undefined,[waveform,{...waveform,offsets:{stable:false}}]),false);
   assert.equal(ready(undefined,[waveform,{...waveform,offsets:null}]),false);
   assert.equal(ready(undefined,undefined,[...focus.slice(0,3),{targetVisible:true,otherHidden:false}]),false);
+  const longDeck={...deck,longestSec:184},longWave={...waveform,checkedSeconds:184};
+  assert.equal(waveformReceiptReady([longDeck,longDeck],[longWave,longWave],184,focus),true);
+  assert.equal(waveformReceiptReady([longDeck,deck],[longWave,longWave],184,focus),false);
+  assert.equal(waveformReceiptReady([longDeck,longDeck],[longWave,waveform],184,focus),false);
 });
 
 test('fixed waveform diagnostics distinguish sample slips from clock offsets without reanchoring',()=>{
