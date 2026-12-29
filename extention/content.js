@@ -2297,7 +2297,12 @@ if (!window.__BrowserPort_listener) {
     if (!c || !scope || c.mode !== 'track') return false;
     const first = trackClockPairSample(c, samples, rate, mediaSec, timestamp,
       c.inputFrames, c.previousUs, c.previousFrames, c.minStepUs);
-    if (!first || first.intervalError <= first.bound || first.intervalError > first.pairBound
+    // The cumulative excursion can exceed the single-buffer bound even
+    // when the positive interval itself is still within it (e.g. +1.9ms
+    // prior residual, followed by a +3.7ms interval). Hold that packet too:
+    // the same pair limits, fixed anchor and actual compensating next
+    // buffer are required. Do not treat incremental drift as an excursion.
+    if (!first || first.intervalError <= first.strict || first.intervalError > first.pairBound
       || first.residualUs <= first.bound || first.residualUs > first.pairBound
       || Math.abs(first.residualUs - first.intervalError) > first.strict
       || !trackClockPairCurrent(scope, c, audioTrackReader, audioTrackProcessor)) return false;

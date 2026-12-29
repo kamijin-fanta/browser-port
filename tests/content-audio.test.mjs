@@ -676,6 +676,55 @@ test('one buffered TrackProcessor excursion must return to the original anchor b
   assert.deepEqual(watch(discarded),['start','stop']);
 });
 
+test('a cumulative excursion with a smaller positive interval must also prove the same anchor return', () => {
+  // Real Chrome hidden B while opening unassigned candidate 3:
+  // prior residual +1.934ms, interval +3.667ms, residual +5.601ms,
+  // next interval -5.434ms and residual +0.167ms. Synthetic waveform
+  // diagnostics independently found contiguous PCM in both packets.
+  const rate=48000,frames=1024,step=frames*1e6/rate;
+  const start=()=> {
+    const f=scopedFixture();f.enable();f.trackClockFixture();f.trackDiscards(7);
+    f.packet(rate,frames,1_000_000);f.tab.currentTime=8+frames/rate;
+    f.packet(rate,frames,1_023_267);return f;
+  };
+  const late=1_048_268,returned=1_064_167;
+  const emit=(f,i,t)=>{f.tab.currentTime=8+i*frames/rate;f.packet(rate,frames,t,i);};
+  const pcm=f=>f.count.filter(m=>m.type==='pcm');
+  const watch=f=>f.count.filter(m=>m.state==='start'||m.state==='stop').map(m=>m.state);
+  const good=start();emit(good,2,late);
+  assert.deepEqual(watch(good),['start']);
+  assert.equal(pcm(good).length,2,'suspect buffer must not be published yet');
+  good.tick(14.5);emit(good,3,returned);
+  assert.deepEqual(watch(good),['start']);
+  assert.deepEqual(pcm(good).map(m=>m.positionUs),Array.from({length:4},(_,i)=>Math.round(8e6+i*step)));
+  assert.deepEqual(pcm(good).map(m=>m.firstSample),[0,0,2,3]);
+
+  for(const [name,modify,next] of [
+    ['missing full buffer',()=>{},1_091_500],
+    ['no return',()=>{},1_069_601],
+    ['discard increased',f=>f.trackDiscards(8),returned],
+    ['discard unknown',f=>f.trackDiscards(undefined),returned],
+    ['deadline expired',f=>f.tick(100),returned],
+    ['duplicate',()=>{},late],
+    ['backward',()=>{},late-1],
+  ]){
+    const f=start();emit(f,2,late);assert.equal(pcm(f).length,2,name);
+    modify(f);emit(f,3,next);
+    assert.deepEqual(watch(f),['start','stop'],name);
+    assert.deepEqual(states(f.count).slice(-2),['stop','pcm'],name);
+    assert.equal(pcm(f).length,3,name);
+  }
+  const timed=start();emit(timed,2,late);timed.tick(100);timed.runTimers();
+  assert.deepEqual(watch(timed),['start','stop']);
+  assert.equal(pcm(timed).length,2);
+  const revised=start();emit(revised,2,late);revised.replaceRevision();
+  revised.tick(201);revised.runTimers();emit(revised,3,returned);
+  assert.deepEqual(watch(revised),['start','stop','start']);
+  assert.equal(pcm(revised).length,3);
+  const wide=start();emit(wide,2,1_050_000); // residual > existing pair limit
+  assert.deepEqual(watch(wide),['start','stop']);
+});
+
 test('clock retirement logs only the capture path and fault category, once per watch', () => {
   const cases = [
     ['track', 'duplicate', [1_000_000]],
