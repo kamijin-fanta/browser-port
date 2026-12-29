@@ -439,6 +439,8 @@ test('scoped PCM starts only after negotiation and retires before old-source pac
   assert.deepEqual(states(f.count).slice(-3), ['start', 'playback', 'pcm']);
   f.packet(44100);
   assert.deepEqual(states(f.count).slice(-2), ['stop', 'pcm'], 'sample rate switches retire first');
+  assert.equal(f.count.findLast(m=>m.state==='stop').sourceDetail,undefined,
+    'ordinary source changes never claim a clock fault');
   f.tick(201);
   f.packet(44100);
   assert.deepEqual(states(f.count).slice(-3), ['start', 'playback', 'pcm']);
@@ -928,6 +930,9 @@ test('clock retirement reports coarse discarded-frame evidence for this watch on
     f.packet(48000, 512, 1_021_333);
     assert.deepEqual(f.diagnostics.at(-1),
       ['[BrowserPort] Audio clock fault:', 'track', 'long-interval', evidence]);
+    assert.deepEqual(f.count.filter(m=>m.state==='stop'),[
+      {type:'audio-source-v1',state:'stop',playerId:1,sourceDetail:'sample-clock-discontinuity'}
+    ]);
   }
 });
 

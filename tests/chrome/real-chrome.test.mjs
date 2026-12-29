@@ -641,7 +641,7 @@ function nativeSocket(address) {
     if(independenceTrace&&address.endsWith('/audio-watch-v1')&&typeof e.data==='string'){
       try{
         const row=JSON.parse(e.data);
-        if(row.type==='audio-ended-v1')endNotice={playerId:row.playerId??null,generation:row.generation??null,reason:row.reason??null};
+        if(row.type==='audio-ended-v1')endNotice={playerId:row.playerId??null,generation:row.generation??null,reason:row.reason??null,sourceDetail:row.sourceDetail==='sample-clock-discontinuity'?row.sourceDetail:null};
       }catch{}
     }
     queue.push(e.data);

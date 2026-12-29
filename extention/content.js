@@ -2102,7 +2102,11 @@ if (!window.__BrowserPort_listener) {
     }
     old.observer?.disconnect();
     if (old.socket === webSocket) {
-      sendJsonMessage({ type: 'audio-source-v1', state: 'stop', playerId: old.player });
+      // A closed diagnostic category only, for the same source the
+      // extension is already retiring. Older Agents ignore the extra field.
+      sendJsonMessage({ type: 'audio-source-v1', state: 'stop', playerId: old.player,
+        ...(reason === 'sample-clock-discontinuity' && clockFault !== null
+          ? { sourceDetail: 'sample-clock-discontinuity' } : {}) });
     }
   }
 

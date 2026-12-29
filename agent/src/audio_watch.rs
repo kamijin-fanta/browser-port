@@ -3,7 +3,7 @@ use crate::{ConnId, PROTOCOL_VERSION};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicU8, Ordering},
     Arc,
 };
 use tokio::{
@@ -32,6 +32,10 @@ const CONTINUOUS_MARGIN_SECONDS: u64 = 7;
 const CONTINUOUS_BIND: &str = "audio-bind-continuous-v1";
 const CONTINUOUS_BOUND: &str = "audio-bound-continuous-v1";
 const PCM_GAP: Duration = Duration::from_millis(1500);
+const ACTIVE: u8 = 0;
+const RETIRED: u8 = 1;
+const CLOCK_DISCONTINUITY: u8 = 2;
+const CLOCK_DETAIL: &str = "sample-clock-discontinuity";
 
 pub(crate) struct Registry {
     instance: String,
@@ -44,7 +48,7 @@ struct Source {
     generation: u64,
     title: String,
     media_identity: Option<String>,
-    stopped: Arc<AtomicBool>,
+    stopped: Arc<AtomicU8>,
     events: broadcast::Sender<Packet>,
 }
 
@@ -56,12 +60,15 @@ enum Packet {
 
 impl Drop for Source {
     fn drop(&mut self) {
-        self.stopped.store(true, Ordering::Release);
+        // Preserve an explicitly reported clock fault for this generation.
+        let _ =
+            self.stopped
+                .compare_exchange(ACTIVE, RETIRED, Ordering::Release, Ordering::Relaxed);
     }
 }
 
 struct Selected {
-    stopped: Arc<AtomicBool>,
+    stopped: Arc<AtomicU8>,
     events: broadcast::Receiver<Packet>,
 }
 
@@ -86,12 +93,12 @@ impl EndReason {
 
 impl Selected {
     async fn next(&mut self) -> Result<Packet, EndReason> {
-        if self.stopped.load(Ordering::Acquire) {
+        if self.stopped.load(Ordering::Acquire) != ACTIVE {
             return Err(EndReason::SourceRetired);
         }
         // Lag closes the scope: never hide packet loss by skipping forward.
         let packet = self.events.recv().await;
-        if self.stopped.load(Ordering::Acquire) {
+        if self.stopped.load(Ordering::Acquire) != ACTIVE {
             return Err(EndReason::SourceRetired);
         }
         match packet {
@@ -154,14 +161,19 @@ impl Registry {
             generation: next,
             title: title.chars().filter(|c| !c.is_control()).take(96).collect(),
             media_identity: crate::watch_media_identity(owner, key),
-            stopped: Arc::new(AtomicBool::new(false)),
+            stopped: Arc::new(AtomicU8::new(ACTIVE)),
             events,
         });
     }
 
-    pub(crate) fn stop(&mut self, player: u32, owner: ConnId) {
+    pub(crate) fn stop(&mut self, player: u32, owner: ConnId, detail: Option<&str>) {
         if let Some(i) = index(player) {
-            if self.players[i].as_ref().is_some_and(|s| s.owner == owner) {
+            if let Some(source) = self.players[i].as_ref().filter(|s| s.owner == owner) {
+                // Never forward arbitrary publisher strings. This is only
+                // a diagnostic for the source owned by this connection.
+                if detail == Some(CLOCK_DETAIL) {
+                    source.stopped.store(CLOCK_DISCONTINUITY, Ordering::Release);
+                }
                 self.players[i] = None;
             }
         }
@@ -399,7 +411,7 @@ pub(crate) async fn serve(
             Ok(packet) => packet,
             Err(reason) => break Some(reason),
         };
-        if selected.stopped.load(Ordering::Acquire) {
+        if selected.stopped.load(Ordering::Acquire) != ACTIVE {
             break Some(EndReason::SourceRetired);
         }
         let outgoing = match packet {
@@ -412,8 +424,13 @@ pub(crate) async fn serve(
         timeout(SEND, ws.send(outgoing)).await??;
     };
     if let Some(reason) = reason.filter(|_| end_reason) {
-        let terminal = json!({"type":"audio-ended-v1","playerId":player,
+        let mut terminal = json!({"type":"audio-ended-v1","playerId":player,
             "generation":generation,"reason":reason.label()});
+        if reason == EndReason::SourceRetired
+            && selected.stopped.load(Ordering::Acquire) == CLOCK_DISCONTINUITY
+        {
+            terminal["sourceDetail"] = json!(CLOCK_DETAIL);
+        }
         let _ = timeout(SEND, ws.send(Message::Text(terminal.to_string().into()))).await;
     }
     let _ = timeout(SEND, ws.close(None)).await;
@@ -424,7 +441,10 @@ pub(crate) async fn serve(
 mod tests {
     use super::*;
     use crate::{handle_connection, OutputProcessManager, SharedState};
-    use std::sync::{atomic::AtomicU64, Mutex};
+    use std::sync::{
+        atomic::{AtomicBool, AtomicU64},
+        Mutex,
+    };
     use tokio::net::TcpListener;
     use tokio_tungstenite::{
         connect_async, tungstenite::client::IntoClientRequest, MaybeTlsStream,
@@ -669,6 +689,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn retirement_detail_is_closed_and_generation_local() {
+        let mut registry = Registry::default();
+        registry.start(1, 1, "synthetic");
+        let generation = registry.list()[0]["generation"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let mut selected = registry.select(1, &generation).unwrap();
+        registry.stop(1, 2, Some(CLOCK_DETAIL));
+        assert_eq!(selected.stopped.load(Ordering::Acquire), ACTIVE);
+        registry.stop(1, 1, Some("arbitrary peer text"));
+        assert_eq!(selected.next().await.err(), Some(EndReason::SourceRetired));
+        assert_eq!(selected.stopped.load(Ordering::Acquire), RETIRED);
+        registry.start(1, 1, "new");
+        let next = registry.list()[0]["generation"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_ne!(next, generation);
+        let mut fresh = registry.select(1, &next).unwrap();
+        registry.stop(1, 1, Some(CLOCK_DETAIL));
+        assert_eq!(fresh.next().await.err(), Some(EndReason::SourceRetired));
+        assert_eq!(fresh.stopped.load(Ordering::Acquire), CLOCK_DISCONTINUITY);
+        assert_eq!(selected.stopped.load(Ordering::Acquire), RETIRED);
+    }
+
+    #[tokio::test]
     async fn loopback_watch_never_follows_same_player_replacement() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -833,6 +880,47 @@ mod tests {
         let ended: Value =
             serde_json::from_str(receive(&mut stale).await.to_text().unwrap()).unwrap();
         assert_eq!(ended["type"], "audio-ended-v1");
+        // A reported clock fault is attributable only to the new A
+        // generation's owning publisher. Legacy clients still only close.
+        let (mut clock_watch, _) = connect_async(&endpoint).await.unwrap();
+        let fresh: Value =
+            serde_json::from_str(receive(&mut clock_watch).await.to_text().unwrap()).unwrap();
+        let generation = fresh["sources"][0]["generation"].clone();
+        let (mut legacy_clock_watch, _) = connect_async(&endpoint).await.unwrap();
+        let _ = receive(&mut legacy_clock_watch).await;
+        let choice = json!({"type":"audio-bind-v1","playerId":1,"generation":generation});
+        send(&mut legacy_clock_watch, choice.clone()).await;
+        let _ = receive(&mut legacy_clock_watch).await;
+        let mut opted = choice;
+        opted["endReasonV1"] = json!(true);
+        send(&mut clock_watch, opted).await;
+        let bound: Value =
+            serde_json::from_str(receive(&mut clock_watch).await.to_text().unwrap()).unwrap();
+        assert_eq!(bound["generation"], generation);
+        let stop = json!({"type":"audio-source-v1","state":"stop","playerId":1,"sourceDetail":CLOCK_DETAIL});
+        send(&mut b, stop.clone()).await;
+        pong(&mut b).await;
+        a.send(Message::Binary(pcm(1, 0.75).into())).await.unwrap();
+        assert_eq!(
+            receive(&mut clock_watch).await.into_data().as_ref(),
+            pcm(1, 0.75)
+        );
+        assert_eq!(
+            receive(&mut legacy_clock_watch).await.into_data().as_ref(),
+            pcm(1, 0.75)
+        );
+        send(&mut a, stop).await;
+        let terminal: Value =
+            serde_json::from_str(receive(&mut clock_watch).await.to_text().unwrap()).unwrap();
+        assert_eq!(
+            terminal,
+            json!({"type":"audio-ended-v1","playerId":1,"generation":generation,
+            "reason":"source-retired","sourceDetail":CLOCK_DETAIL})
+        );
+        assert!(receive(&mut clock_watch).await.is_close());
+        assert!(receive(&mut legacy_clock_watch).await.is_close());
+        b.send(Message::Binary(pcm(2, 0.75).into())).await.unwrap();
+        assert_eq!(receive(&mut other).await.into_data().as_ref(), pcm(2, 0.75));
         // Other deck kept delivering; its own PCM deadline still terminates
         // without borrowing the retired A generation or extending the watch.
         let terminal: Value =

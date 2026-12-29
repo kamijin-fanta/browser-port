@@ -237,6 +237,15 @@ can send one `audio-ended-v1` control before closing, carrying only its
 - `pcm-timeout`: no new PCM arrived within the existing gap deadline.
 - `watch-deadline`: the existing fixed Watch lifetime expired.
 
+For `source-retired` only, the owning extension can report the closed
+`sourceDetail: "sample-clock-discontinuity"` category when its fixed PCM
+sample-clock check rejected the source. The Agent attaches it to that
+retired generation's negotiated notice, without forwarding arbitrary
+publisher strings or a clock value. Unknown/missing details, an ordinary
+source change, and a disconnected or replaced publisher retain the generic
+reason. A different publisher cannot mark that generation. Older clients
+may ignore the optional field. No continuity check is relaxed.
+
 A disconnected or blocked socket can still close without a notice. No
 reason authorizes reconnect, a replacement generation, or partial receipt
 acceptance, and no source metadata or sample content is included.

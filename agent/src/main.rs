@@ -1360,7 +1360,9 @@ async fn handle_text_message(
                                 value["title"].as_str().unwrap_or(""),
                                 value["mediaKey"].as_str(),
                             ),
-                            Some("stop") => sources.stop(player, conn_id),
+                            Some("stop") => {
+                                sources.stop(player, conn_id, value["sourceDetail"].as_str())
+                            }
                             _ => {}
                         }
                     }
@@ -2241,7 +2243,7 @@ mod watch_identity_tests {
         let first = identity(a.list());
         // Re-announcing audio after a pause changes its stream generation,
         // but still refers to the same browser media revision and connection.
-        a.stop(1, 10);
+        a.stop(1, 10, None);
         a.start_with_media(1, 10, "same title", Some(MEDIA));
         assert_ne!(a.list()[0]["generation"], v.list()[0]["generation"]);
         assert_eq!(identity(a.list()), first);
