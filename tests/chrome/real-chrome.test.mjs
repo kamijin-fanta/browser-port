@@ -578,7 +578,8 @@ async function startAgent(t) {
   await new Promise(r => reserve.close(r));
   const child = spawn(resolve(binary), [], {
     env: {...process.env, BROWSER_PORT_AGENT_BIND:'127.0.0.1:' + port,
-      BROWSER_PORT_HEADLESS:'1', BROWSER_PORT_NDI_AVAILABLE:'false'},
+      BROWSER_PORT_HEADLESS:'1', BROWSER_PORT_NDI_AVAILABLE:'false',
+      ...(hdCadenceProbe?{BROWSER_PORT_VIDEO_WATCH_DIAGNOSTICS:'1'}:{})},
     stdio:['ignore','pipe','pipe'],
   });
   let log = '';
@@ -586,6 +587,10 @@ async function startAgent(t) {
   child.stdout.on('data', record); child.stderr.on('data', record);
   const exited = once(child, 'exit');
   t.after(async () => {
+    if(hdCadenceProbe){
+      const ends=log.match(/^BrowserPort video-watch ended player=[1-4] reason=[a-z-]+$/gm)||[];
+      t.diagnostic('Agent video Watch end reasons before Agent shutdown: '+JSON.stringify(ends.slice(-16)));
+    }
     if (child.exitCode === null) child.kill('SIGTERM');
     const force = setTimeout(() => child.kill('SIGKILL'), 2000);
     try { await exited; } finally { clearTimeout(force); }

@@ -228,13 +228,59 @@ struct Selected {
     frames: broadcast::Receiver<Bytes>,
 }
 
-impl Selected {
-    async fn next(&mut self) -> Option<Bytes> {
-        if self.stopped.load(Ordering::Acquire) {
-            return None;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WatchEnd {
+    SourceRetired,
+    SubscriberLagged,
+    SourceChannelClosed,
+    SubscriberClosed,
+    SubscriberMessage,
+    SubscriberReadError,
+    SendTimeout,
+    SendError,
+}
+
+impl WatchEnd {
+    fn label(self) -> &'static str {
+        match self {
+            Self::SourceRetired => "source-retired",
+            Self::SubscriberLagged => "subscriber-lagged",
+            Self::SourceChannelClosed => "source-channel-closed",
+            Self::SubscriberClosed => "subscriber-closed",
+            Self::SubscriberMessage => "subscriber-message",
+            Self::SubscriberReadError => "subscriber-read-error",
+            Self::SendTimeout => "send-timeout",
+            Self::SendError => "send-error",
         }
-        let frame = self.frames.recv().await.ok()?;
-        (!self.stopped.load(Ordering::Acquire)).then_some(frame)
+    }
+
+    fn report(self, enabled: bool, player: u32) {
+        if enabled {
+            // Only bounded numeric player and static reason; never titles,
+            // generation IDs, endpoints, tokens, payloads or error strings.
+            eprintln!(
+                "BrowserPort video-watch ended player={player} reason={}",
+                self.label()
+            );
+        }
+    }
+}
+
+impl Selected {
+    async fn next(&mut self) -> Result<Bytes, WatchEnd> {
+        if self.stopped.load(Ordering::Acquire) {
+            return Err(WatchEnd::SourceRetired);
+        }
+        let received = self.frames.recv().await;
+        // Retirement wins even if a previously queued packet or lag was
+        // reported. Do not deliver a packet from the invalid generation.
+        if self.stopped.load(Ordering::Acquire) {
+            return Err(WatchEnd::SourceRetired);
+        }
+        received.map_err(|error| match error {
+            broadcast::error::RecvError::Lagged(_) => WatchEnd::SubscriberLagged,
+            broadcast::error::RecvError::Closed => WatchEnd::SourceChannelClosed,
+        })
     }
 }
 
@@ -607,19 +653,39 @@ pub(crate) async fn serve(
     };
     let bound = json!({"type":"video-bound-v1","playerId":player,"generation":generation});
     timeout(SEND, ws.send(Message::Text(bound.to_string().into()))).await??;
-    loop {
+    let diagnostics = std::env::var("BROWSER_PORT_VIDEO_WATCH_DIAGNOSTICS").as_deref() == Ok("1");
+    let reason = loop {
         let frame = tokio::select! {
             biased;
-            // This socket is read-only after the explicit selection.
-            _ = ws.next() => break,
+            // This socket is read-only after the explicit selection. Preserve
+            // old fail-closed behavior for every inbound message.
+            inbound = ws.next() => break match inbound {
+                None | Some(Ok(Message::Close(_))) => WatchEnd::SubscriberClosed,
+                Some(Ok(_)) => WatchEnd::SubscriberMessage,
+                Some(Err(_)) => WatchEnd::SubscriberReadError,
+            },
             frame = selected.next() => frame,
         };
-        let Some(frame) = frame else { break };
+        let frame = match frame {
+            Ok(frame) => frame,
+            Err(reason) => break reason,
+        };
         if selected.stopped.load(Ordering::Acquire) {
-            break;
+            break WatchEnd::SourceRetired;
         }
-        timeout(SEND, ws.send(Message::Binary(frame))).await??;
-    }
+        match timeout(SEND, ws.send(Message::Binary(frame))).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                WatchEnd::SendError.report(diagnostics, player);
+                return Err(err.into());
+            }
+            Err(err) => {
+                WatchEnd::SendTimeout.report(diagnostics, player);
+                return Err(err.into());
+            }
+        }
+    };
+    reason.report(diagnostics, player);
     let _ = timeout(SEND, ws.close(None)).await;
     Ok(())
 }
@@ -717,7 +783,11 @@ mod tests {
         r.send(2, 20, b"B1");
         r.start(1, 10, "same connection, next video");
         assert!(r.select(1, "1").is_none());
-        assert!(a.next().await.is_none(), "do not drain retired frames");
+        assert_eq!(
+            a.next().await,
+            Err(WatchEnd::SourceRetired),
+            "do not drain retired frames"
+        );
         assert_eq!(b.next().await.unwrap().as_ref(), b"B1");
         r.start(1, 11, "new connection");
         let mut new_a = r.select(1, "4").unwrap();
@@ -726,9 +796,24 @@ mod tests {
         r.send(1, 11, b"A2");
         assert_eq!(new_a.next().await.unwrap().as_ref(), b"A2");
         r.disconnect(11);
-        assert!(new_a.next().await.is_none());
+        assert_eq!(new_a.next().await, Err(WatchEnd::SourceRetired));
         r.send(2, 20, b"B2");
         assert_eq!(b.next().await.unwrap().as_ref(), b"B2");
+    }
+
+    #[tokio::test]
+    async fn watch_diagnostics_distinguish_closed_channel_from_retirement() {
+        let (sender, frames) = broadcast::channel(CAPACITY);
+        let mut selected = Selected {
+            stopped: Arc::new(AtomicBool::new(false)),
+            frames,
+        };
+        drop(sender);
+        assert_eq!(selected.next().await, Err(WatchEnd::SourceChannelClosed));
+        selected.stopped.store(true, Ordering::Release);
+        assert_eq!(selected.next().await, Err(WatchEnd::SourceRetired));
+        assert_eq!(WatchEnd::SubscriberLagged.label(), "subscriber-lagged");
+        assert_eq!(WatchEnd::SendTimeout.label(), "send-timeout");
     }
 
     #[tokio::test]
@@ -739,7 +824,7 @@ mod tests {
         for _ in 0..=CAPACITY {
             r.send(1, 10, b"frame");
         }
-        assert!(a.next().await.is_none());
+        assert_eq!(a.next().await, Err(WatchEnd::SubscriberLagged));
     }
     #[tokio::test]
     async fn rate_permission_is_separate_exact_and_clears_the_clock() {

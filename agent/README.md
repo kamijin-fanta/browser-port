@@ -167,3 +167,15 @@ cached frames on close and request a new explicit selection to follow a
 replacement. The endpoint does not change the existing legacy relay or switch
 outputs. A replacement gets a new generation even when the extension reused
 its WebSocket or the player has the same title.
+
+### Scoped video Watch diagnostics
+
+Set `BROWSER_PORT_VIDEO_WATCH_DIAGNOSTICS=1` only for an explicit
+troubleshooting run. A selected Watch emits one bounded stderr line at
+termination with its player number and static cause: source retirement,
+closed source channel, subscriber lag/close/message/read failure, send
+timeout or send failure. No title, endpoint, token or media bytes are
+logged in these diagnostics. This does not enlarge the queue, bypass
+source invalidation, skip compressed frames, or reconnect a Watch.
+The real Chrome HD fixture enables this for each isolated Agent and
+reports the bounded reason lines before Agent shutdown.
