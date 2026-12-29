@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
-import {fixedWaveformMeter,workletSource} from './chrome/worklet-pcm-probe.mjs';
+import {fixedWaveformMeter,workletSource,waveformFocusSchedule,waveformReceiptReady} from './chrome/worklet-pcm-probe.mjs';
 
 test('worklet preserves actual render positions, channels and empty-input gaps',()=>{
   const emitted=[];
@@ -52,4 +52,25 @@ test('a continuous render clock alone cannot conceal missing or wrong PCM',()=>{
   const duplicate=fixedWaveformMeter(reference);
   sample(duplicate,24000);sample(duplicate,24000,25024/48000);
   assert.equal(duplicate.stats().verified,false);
+});
+
+test('long focus comparison spreads four switches past the midpoint',()=>{
+  assert.deepEqual(waveformFocusSchedule(17,false),[3000,6000,9000,12000]);
+  assert.deepEqual(waveformFocusSchedule(67,true),[13400,26800,40200,53600]);
+  assert.throws(()=>waveformFocusSchedule(35,true));
+});
+test('long waveform readiness requires both fixed generations, full waveform and observed focus',()=>{
+  const deck={sameGeneration:true,closed:false,gaps:0,longestSec:67};
+  const waveform={verified:true,checkedSeconds:67};
+  const focus=Array.from({length:4},()=>({targetVisible:true,otherHidden:true}));
+  const ready=(rows=[deck,deck],waves=[waveform,waveform],vis=focus)=>
+    waveformReceiptReady(rows,waves,67,vis);
+  assert.equal(ready(),true);
+  assert.equal(ready([deck,{...deck,sameGeneration:false}]),false);
+  assert.equal(ready([deck,{...deck,gaps:1}]),false);
+  assert.equal(ready([deck,{...deck,closed:true}]),false);
+  assert.equal(ready([deck,{...deck,longestSec:65}]),false);
+  assert.equal(ready(undefined,[waveform,{...waveform,verified:false}]),false);
+  assert.equal(ready(undefined,[waveform,{...waveform,checkedSeconds:65}]),false);
+  assert.equal(ready(undefined,undefined,[...focus.slice(0,3),{targetVisible:true,otherHidden:false}]),false);
 });

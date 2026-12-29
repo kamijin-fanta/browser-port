@@ -159,3 +159,19 @@ export function fixedWaveformMeter(reference){
       verified:anchor!==null&&failed===0&&checked===packets})
   };
 }
+
+// Keep long trials focused throughout the receipt, rather than placing all
+// switches in the first twelve seconds. Short baseline timing stays unchanged.
+export function waveformFocusSchedule(seconds,longFocus){
+  assert.ok([17,35,67].includes(seconds));
+  assert.ok(!longFocus||seconds===67,'long focus trial requires the 67-second Watch');
+  return Array.from({length:4},(_,i)=>(i+1)*(longFocus?seconds*1000/5:3000));
+}
+
+export function waveformReceiptReady(rows,waveforms,seconds,focusEvidence=[]){
+  return rows.length===2&&waveforms.length===2
+    &&focusEvidence.every(row=>row.targetVisible && row.otherHidden)
+    &&rows.every((row,i)=>row.sameGeneration&&!row.closed&&row.gaps===0
+      &&row.longestSec>=seconds-0.5&&waveforms[i].verified
+      &&waveforms[i].checkedSeconds>=seconds-0.5);
+}

@@ -14,7 +14,7 @@ import puppeteer from 'puppeteer';
 import {analyzeFixturePair,locateFixtureFrame} from './pcm-fingerprint.mjs';
 import {stageClockVariant} from './pcm-clock-variant.mjs';
 import {assessLoopPair,loopPairReceipt} from './loop-pair-receipt.mjs';
-import {stageWorkletProbe,workletRoute,workletSource,fixedWaveformMeter} from './worklet-pcm-probe.mjs';
+import {stageWorkletProbe,workletRoute,workletSource,fixedWaveformMeter,waveformFocusSchedule,waveformReceiptReady} from './worklet-pcm-probe.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const extensionDir = join(root, 'extention');
@@ -62,6 +62,9 @@ assert.ok(!waveformClockProbe||clockProbe,'fixed waveform comparisons are fixtur
 const audioProbeSeconds=Number(process.env.BROWSER_PORT_CHROME_PROBE_SECONDS || '17');
 assert.ok([17,35,67].includes(audioProbeSeconds),'bounded continuity probe length');
 assert.ok(clockProbe || audioProbeSeconds===17,'long capture is fixture-only');
+const longWaveformFocus=process.env.BROWSER_PORT_CHROME_LONG_WAVEFORM_FOCUS==='1';
+assert.ok(!longWaveformFocus||(waveformClockProbe&&audioProbeSeconds===67),
+  'long focus is isolated to fixed-reference 67-second comparisons');
 const fingerprintProbe=process.env.BROWSER_PORT_CHROME_FINGERPRINT_PROBE==='1';
 assert.ok(!fingerprintProbe||(clockProbe&&audioProbePath==='default'),'waveform diagnostics use the isolated normal track path');
 const clockVariant=process.env.BROWSER_PORT_CHROME_CLOCK_VARIANT || 'default';
@@ -841,11 +844,14 @@ async function measureFixedAudio(t,address,label,changeFocus,references){
   }));
   const started=performance.now();
   let nextFocus=0;
+  const focusSchedule=waveformFocusSchedule(audioProbeSeconds,longWaveformFocus);
+  const focusEvidence=[];
   try {
     while(performance.now()-started<audioProbeSeconds*1000){
       drain();
-      if(changeFocus && nextFocus<4 && performance.now()-started>3000*(nextFocus+1)){
-        await changeFocus(nextFocus++);
+      if(changeFocus && nextFocus<focusSchedule.length && performance.now()-started>focusSchedule[nextFocus]){
+        const observed=await changeFocus(nextFocus++);
+        if(longWaveformFocus)focusEvidence.push({elapsedMs:Math.round(performance.now()-started),...observed});
       }
       await wait(70);
     }
@@ -858,9 +864,10 @@ async function measureFixedAudio(t,address,label,changeFocus,references){
     if(waveformMeters){
       const waveform=waveformMeters.map(m=>m.stats());
       t.diagnostic(label+' fixed-reference waveform '+JSON.stringify(waveform));
-      t.diagnostic(label+' clock + waveform readiness: '+result.every((row,i)=>
-        row.sameGeneration&&!row.closed&&row.gaps===0&&row.longestSec>=audioProbeSeconds-0.5
-        &&waveform[i].verified&&waveform[i].checkedSeconds>=audioProbeSeconds-0.5));
+      if(longWaveformFocus)t.diagnostic(label+' actual visibility evidence: '+JSON.stringify(focusEvidence));
+      const focusVerified=!longWaveformFocus||focusEvidence.length===focusSchedule.length;
+      t.diagnostic(label+' clock + waveform readiness: '+(focusVerified
+        &&waveformReceiptReady(result,waveform,audioProbeSeconds,focusEvidence)));
     }else{
       assert.ok(toneSeen.every(Boolean),label+' must contain the expected non-silent PCM on both decks');
     }
@@ -868,7 +875,7 @@ async function measureFixedAudio(t,address,label,changeFocus,references){
     if(audioProbeSeconds===35 || audioProbeSeconds===67){
       const requested=audioProbeSeconds===67?63:31;
       const ready=result.every(row=>row.sameGeneration&&!row.closed&&row.longestSec>=requested&&row.gaps===0);
-      t.diagnostic(label+' '+requested+'s '+(requested===31?'pair-ready':'continuous-ready')+' A/B: '+ready);
+      t.diagnostic(label+' '+requested+'s '+(requested===31?'pair-ready':'continuous-ready')+' A/B'+(waveformClockProbe?' (clock only)':'')+': '+ready);
     }
     if(changeFocus) assert.equal(nextFocus,4);
   } finally { taps.forEach(tap=>tap.ws.close()); }
@@ -2529,14 +2536,23 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
         await Promise.race([(i%2===0?a:b).bringToFront(),
           new Promise((_,reject)=>{timeout=setTimeout(()=>reject(new Error('Tab activation timed out')),4000);})]);
       } finally {clearTimeout(timeout);}
+      if(longWaveformFocus){
+        const [target,other]=i%2===0?[a,b]:[b,a];
+        const [targetState,otherState]=await Promise.all(
+          [target,other].map(page=>page.evaluate(()=>document.visibilityState)));
+        return {target:i%2===0?'A':'B',targetVisible:targetState==='visible',
+          otherHidden:otherState==='hidden'};
+      }
     };
-    // A 67-second run is one stationary, same-generation diagnostic.
-    // Do not accidentally schedule two long watches or rebind on loss.
-    const trials=audioProbeSeconds===67
+    // A 67-second run uses one fixed Watch per deck, never rebinds on loss.
+    // The comparative focus arm alternates active tabs throughout that Watch.
+    const trials=longWaveformFocus
+      ? [['Four A/B tab focus changes across 67s',boundedFocus]]
+      : audioProbeSeconds===67
       ? [['Stationary foreground B',null]]
       : [['Stationary foreground B',null],['Four A/B tab focus changes',boundedFocus]];
     for(const [label,focus] of trials){
-      if(focus===null){
+      if(focus===null||longWaveformFocus){
         // Startup is itself an experimental outcome. Keep the default
         // transport acceptance strict and record a bounded no-start result.
         const deadline=Date.now()+12_000;
@@ -2550,6 +2566,7 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
           const expected=['webaudio','worklet'].includes(audioProbePath)?'webaudio':'track';
           assert.ok(audioPaths.every(p=>p[0]===expected),'both trial paths must have started');
           t.diagnostic('Audio probe startup unavailable: '+JSON.stringify({profile:audioProbePath,players,paths:audioPaths,graph:audioGraph,clockFaults}));
+          if(waveformClockProbe)t.diagnostic(label+' clock + waveform readiness: false (startup unavailable)');
           reportFingerprints(false);
           return;
         }
@@ -2559,6 +2576,7 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
           await until(async()=> (await sourceList(address,'audio')).sources.length===2,label+' A/B audio sources');
         }catch(error){
           t.diagnostic(label+' experimental source unavailable: '+JSON.stringify({paths:audioPaths,graph:audioGraph,clockFaults}));
+          t.diagnostic(label+' clock + waveform readiness: false (source unavailable)');
           return;
         }
       }else await until(async()=> (await sourceList(address,'audio')).sources.length===2,label+' A/B audio sources');
