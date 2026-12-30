@@ -1010,6 +1010,20 @@ async fn run_browser_port(
     Ok(())
 }
 
+// Watch and control responses are latency-sensitive. On loopback, avoid
+// Nagle coalescing a short segment behind an outstanding ACK. Do not
+// alter the policy for remote legacy clients, and keep a connection
+// usable if the platform cannot set this option.
+fn native_loopback(stream: &TcpStream) -> anyhow::Result<bool> {
+    let local = stream.local_addr()?.ip().is_loopback() && stream.peer_addr()?.ip().is_loopback();
+    if local {
+        if let Err(err) = stream.set_nodelay(true) {
+            eprintln!("loopback TCP_NODELAY unavailable: {err}");
+        }
+    }
+    Ok(local)
+}
+
 async fn handle_connection(
     stream: TcpStream,
     state: Arc<RwLock<SharedState>>,
@@ -1018,7 +1032,7 @@ async fn handle_connection(
     stop: Arc<AtomicBool>,
     output_manager: Arc<Mutex<OutputProcessManager>>,
 ) -> anyhow::Result<()> {
-    let local = stream.local_addr()?.ip().is_loopback() && stream.peer_addr()?.ip().is_loopback();
+    let local = native_loopback(&stream)?;
     let mut scoped = false;
     let mut audio = false;
     let mut control = false;
@@ -2192,6 +2206,21 @@ mod watch_identity_tests {
         assert_eq!(state.player_streams[&2].fps, Some(30.0));
         state.update_stream_status(2, &json!({"stats":null}));
         assert_eq!(state.player_streams[&2].fps, None);
+    }
+
+    #[tokio::test]
+    async fn native_loopback_socket_uses_low_latency_tcp() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        server.set_nodelay(false).unwrap();
+        client.set_nodelay(false).unwrap();
+        assert!(native_loopback(&server).unwrap());
+        assert!(server.nodelay().unwrap());
+        // Only the accepted Agent socket is configured, never the peer.
+        assert!(!client.nodelay().unwrap());
     }
 
     #[tokio::test]
