@@ -186,6 +186,19 @@ cannot be ruled out by timestamps alone. The copied synthetic fixture
 can report the staged and accepted raw pair independently; hosted Chrome
 repeatability for this new guard must be checked separately.
 
+A later independent candidate-browsing run (CI 52669404116) retired B
+while opening the second unassigned tab. The synthetic waveform identified
+zero missing PCM samples in both the late buffer and its next actual buffer:
+prior cumulative residual -3.100 ms, adjacent error +5.967 ms to +2.867 ms,
+then -5.933 ms to -3.067 ms, with unchanged discard statistics. For this
+exact 48 kHz/1024-frame geometry the crossing pair may remain within the
+existing 5 ms cumulative envelope on either side of the original anchor;
+the existing 7 ms pair interval, 500 us return to the previous residual,
+fixed deadline and all media/reader/scope/discard conditions remain required.
+Both real packets are held until proof; no larger clock envelope or
+interpolation is introduced. The strict candidate test is unchanged, and
+a deterministic regression reproduces and exercises rejection boundaries.
+
 The synthetic Chrome clock probe accepts a 67-second stationary diagnostic (`BROWSER_PORT_CHROME_CLOCK_PROBE=1 BROWSER_PORT_CHROME_PROBE_SECONDS=67`) for the negotiated 63-second Watch on A/B. It reports continuity and generation without reconnecting; a negative readiness result is not a successful match.
 
 The paced loopback Agent regression uses synthetic PCM only: replacement

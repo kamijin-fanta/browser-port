@@ -2406,11 +2406,15 @@ if (!window.__BrowserPort_listener) {
     const priorResidual = first.residualUs - first.intervalError;
     // A late step can instead cross the original anchor from a previously
     // accepted negative residual. Chrome measured -4.699 -> +0.667 ->
-    // -4.765ms with contiguous fixture PCM. Do not widen the existing
-    // cumulative envelope or allow arbitrary incremental clock drift.
+    // -4.765ms and -3.100 -> +2.867 -> -3.067ms with contiguous fixture PCM.
+    // Both sides must stay in the existing cumulative envelope, the late
+    // interval in the existing pair limit, and the actual next buffer must
+    // return tightly to the previous residual. Do not widen either bound,
+    // re-anchor, or allow arbitrary incremental clock drift.
     const crossing = first.exactChromeGeometry && priorResidual < -first.strict
       && priorResidual >= -first.bound && first.intervalError > first.bound
-      && first.intervalError <= first.pairBound && Math.abs(first.residualUs) <= first.strict;
+      && first.intervalError <= first.pairBound && first.residualUs >= -first.strict
+      && first.residualUs <= first.bound;
     // Conversely the positive interval may exceed the bound while the
     // residual stays just inside it after a small negative prior residual.
     // That packet still fails the single-step test: require the same actual
