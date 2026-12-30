@@ -8,12 +8,12 @@ import { once } from 'node:events';
 import { cp, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join, resolve, isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {analyzeFixturePair,locateFixtureFrame} from './pcm-fingerprint.mjs';
 import {stageClockVariant} from './pcm-clock-variant.mjs';
 import {stageClockFaultTrace} from './clock-fault-trace.mjs';
-import {hdContinuousSpool} from './hd-continuous-spool.mjs';
+import {hdContinuousSpool,exportHdReplay} from './hd-continuous-spool.mjs';
 import {assessLoopPair,loopPairReceipt} from './loop-pair-receipt.mjs';
 import {stageWorkletProbe,workletRoute,workletSource,fixedWaveformMeter,waveformFocusSchedule,waveformReceiptReady,waveformWatchOptions} from './worklet-pcm-probe.mjs';
 
@@ -52,6 +52,9 @@ const callbackCadenceProbe=process.env.BROWSER_PORT_CHROME_CALLBACK_CADENCE_PROB
 const hdCadenceProfile=process.env.BROWSER_PORT_CHROME_HD_CADENCE_PROBE||'';
 assert.ok(['','720','1080'].includes(hdCadenceProfile),'bounded HD fixture resolution');
 const hdCadenceProbe=hdCadenceProfile!=='';
+const hdReplayDir=process.env.BROWSER_PORT_CHROME_HD_REPLAY_DIR||'';
+assert.ok(!hdReplayDir||(hdCadenceProbe&&isAbsolute(hdReplayDir)),
+  'replay export requires the isolated synthetic HD fixture and a new absolute directory');
 const hdFocusRounds=Number(process.env.BROWSER_PORT_CHROME_HD_FOCUS_ROUNDS||'1');
 assert.ok([1,2,3].includes(hdFocusRounds)&&(hdCadenceProbe||hdFocusRounds===1),'bounded HD focus rounds');
 const hdStress=hdFocusRounds>1;
@@ -704,12 +707,14 @@ async function startAgent(t) {
   return address;
 }
 
-function nativeSocket(address) {
+function nativeSocket(address,recordArrival=false) {
   const ws = new WebSocket(address);
   ws.binaryType = 'arraybuffer';
   let closed = false, queueDrops=0, endNotice=null;
   const queue = [];
+  const arrivals=recordArrival?new WeakMap():null;
   ws.onmessage = e => {
+    if(arrivals&&e.data instanceof ArrayBuffer)arrivals.set(e.data,performance.now());
     if(independenceTrace&&address.endsWith('/audio-watch-v1')&&typeof e.data==='string'){
       try{
         const row=JSON.parse(e.data);
@@ -724,6 +729,7 @@ function nativeSocket(address) {
   return { ws, closed:()=>closed, dropped:()=>queueDrops, endNotice:()=>endNotice,
     next: () => until(() => queue.length ? { data:queue.shift() } : closed ? {closed:true}:null, 'watch message'),
     drain() { return queue.splice(0); },
+    arrival: raw=>arrivals?.get(raw),
   };
 }
 async function sourceList(address, kind) {
@@ -736,8 +742,8 @@ async function sourceList(address, kind) {
     return list;
   } finally { socket.ws.close(); }
 }
-async function watch(address, kind, player, {allowRebind=false,pair=false,long=false,continuous=0}={}) {
-  const socket = nativeSocket(address + '/' + kind + '-watch-v1');
+async function watch(address, kind, player, {allowRebind=false,pair=false,long=false,continuous=0,recordArrival=false}={}) {
+  const socket = nativeSocket(address + '/' + kind + '-watch-v1',recordArrival);
   let keep=false;
   try {
     const reply = await socket.next();
@@ -1629,7 +1635,7 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
     // Record the other watch too; a background tab is not guaranteed to
     // present at 60fps. Verify the received H.264 stream, not just the
     // settings or the HTML video's intrinsic dimensions.
-    const watches=await Promise.all([watch(address,'video',1),watch(address,'video',2)]);
+    const watches=await Promise.all([1,2].map(player=>watch(address,'video',player,{recordArrival:Boolean(hdReplayDir)})));
     t.after(()=>watches.forEach(w=>w.ws.close()));
     const pages=[a,b];
     const snapshot=page=>page.$eval('video',v=>{
@@ -1638,12 +1644,13 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
         time:v.currentTime,width:v.videoWidth,height:v.videoHeight,paused:v.paused};
     });
     const continuity=pages.map(makeHdContinuity);
-    const continuous=pages.map((_,i)=>hdContinuousSpool(join(dir,'continuous-'+i+'.h264')));
+    const continuous=pages.map((_,i)=>hdContinuousSpool(join(dir,'continuous-'+i+'.h264'),{trace:Boolean(hdReplayDir)}));
     t.after(()=>Promise.all(continuous.map(spool=>spool.dispose())));
     const measurements=[];
     // Anchor once after binding. After this point even packets received
     // between measurement windows are checked; no hidden warm-up gaps.
     watches.forEach(w=>w.drain());
+    const arrivalAnchor=performance.now();
     const initialDrops=watches.map(w=>w.dropped());
     const drain=(tracks=null)=>{
       for(const [i,w] of watches.entries()){
@@ -1654,7 +1661,8 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
           const b=Buffer.from(raw);
           const pts=Number(b.readBigUInt64LE(8));
           recordHdPts(continuity[i],pts,!r);
-          continuous[i].accept(b.subarray(20),key,!r);
+          const timing=hdReplayDir?{arrivalUs:Math.round((w.arrival(raw)-arrivalAnchor)*1000),ptsUs:pts}:undefined;
+          continuous[i].accept(b.subarray(20),key,!r,timing);
           if(!r)continue;
           if(r.pts.length)r.gaps.push((pts-r.pts.at(-1))/1000);
           r.pts.push(pts);
@@ -1730,13 +1738,17 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
     // A fresh keyframe in each window can hide a focus-transition decode
     // failure. Separately verify the single, unbroken bitstream from the
     // first usable keyframe, with every subsequent actual payload.
+    const replayLanes=[];
     for(const [i,spool] of continuous.entries()){
       const stat=await spool.complete();
       assert.equal(stat.frames+stat.skipped,continuity[i].packets);
       assert.ok(stat.transitionFrames>0,'transition access units included in full decode');
       const stream=probeHdStream(spool.path,fixtureSize,stat.frames);
+      const {frames,skipped,transitionFrames,bytes,peakPending}=stat;
+      const summary={frames,skipped,transitionFrames,bytes,peakPending};
+      if(hdReplayDir)replayLanes.push({path:spool.path,stat});
       t.diagnostic('Real Chrome HD continuous decode: '+JSON.stringify({
-        height:fixtureSize[1],rounds:hdFocusRounds,player:i+1,...stat,decodedFrames:Number(stream.nb_read_frames)
+        height:fixtureSize[1],rounds:hdFocusRounds,player:i+1,...summary,decodedFrames:Number(stream.nb_read_frames)
       }));
     }
     for(const {path,expectedFrames,metrics} of measurements){
@@ -1744,6 +1756,7 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
       t.diagnostic('Real Chrome HD cadence: '+JSON.stringify({...metrics,decodedFrames:Number(stream.nb_read_frames)}));
     }
     assert.equal(netA.created.size,0);assert.equal(netB.created.size,0);
+    if(hdReplayDir)await exportHdReplay(hdReplayDir,{width:fixtureSize[0],height:fixtureSize[1],rounds:hdFocusRounds,lanes:replayLanes});
     return;
   }
   if(videoCadenceProbe){
