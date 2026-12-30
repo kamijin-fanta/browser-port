@@ -263,7 +263,7 @@ test('track timestamp pacing is not reset by callback-only seek state', () => {
   assert.deepEqual(a.accepted, [[10_000_000, true], [10_040_000, false]]);
 });
 
-function encoderFixture(page = 'https://www.youtube.com/watch?v=fixture', withTrack = false) {
+function encoderFixture(page = 'https://www.youtube.com/watch?v=fixture', withTrack = false, processorFault = null) {
   const checks = [];
   const configured = [];
   const readers = [], callbacks = [], encodedFrames = [], closedFrames = [];
@@ -276,6 +276,7 @@ function encoderFixture(page = 'https://www.youtube.com/watch?v=fixture', withTr
     console,
     MediaStreamTrackProcessor: class {
       constructor() {
+        if(processorFault==='constructor')throw new Error('fixture processor constructor failed');
         let resolve, reject;
         const reader = {
           read: () => new Promise((r,j)=>{resolve=r;reject=j;}),
@@ -286,7 +287,10 @@ function encoderFixture(page = 'https://www.youtube.com/watch?v=fixture', withTr
           fail: () => reject(new Error('fixture reader ended')),
         };
         readers.push(reader);
-        this.readable={getReader:()=>reader};
+        this.readable={getReader:()=>{
+          if(processorFault==='reader')throw new Error('fixture getReader failed');
+          return reader;
+        }};
       }
     },
     VideoFrame: class {
@@ -343,6 +347,7 @@ function encoderFixture(page = 'https://www.youtube.com/watch?v=fixture', withTr
     replaceSource: (src = 'replacement-before-recapture') => { videoElement.currentSrc = src; },
     endTrack: () => { videoTrack.readyState='ended'; },
     stopReader: () => stopTrackProcessor(),
+    startReader: () => startTrackProcessor(),
     running: () => processorRunning,
     media: () => controlMediaId,
     setAudio: () => { audioScope={fixture:true}; },
@@ -992,4 +997,37 @@ test('media change while video recovery configuration is pending cannot announce
   const states=a.sent.filter(p=>typeof p==='string').map(JSON.parse).filter(s=>s.type==='video-source-v1').map(s=>s.state);
   assert.deepEqual(states,['start','stop']);
   }
+});
+
+
+test('unsupported video track construction or getReader falls back to a new video-only scope',async()=>{
+  for(const fault of ['constructor','reader']){
+    const a=encoderFixture(undefined,true,fault);
+    const start=a.begin(1,320);a.optIn();a.setAudio();
+    a.checks[0]();await start;
+    assert.equal(a.running(),false);
+    assert.equal(a.checks.length,2);
+    assert.equal(a.encoders[0].state,'closed');
+    a.checks[1]();await new Promise(setImmediate);
+    assert.equal(a.callbacks.length,1,'DOM fallback');
+    assert.equal(a.running(),false);
+    a.callbacks[0](1000,{mediaTime:1});
+    assert.deepEqual(a.encodedFrames,[[1,1_000_000,true]]);
+    assert.equal(a.audio(),true);
+    const states=a.sent.filter(p=>typeof p==='string').map(JSON.parse).filter(s=>s.type==='video-source-v1').map(s=>s.state);
+    assert.deepEqual(states,['start','stop','start']);
+  }
+});
+
+test('play event cannot start a TrackProcessor before asynchronous codec configuration',async()=>{
+  const f=encoderFixture(undefined,true);
+  const ready=f.begin(1,320);f.optIn();
+  f.startReader();
+  assert.equal(f.readers.length,0);
+  assert.equal(f.running(),false);
+  f.checks[0]();await ready;
+  assert.equal(f.readers.length,1);
+  assert.equal(f.running(),true);
+  f.readers[0].emit(1_000_000);await new Promise(setImmediate);
+  assert.deepEqual(f.encodedFrames,[[0,1_000_000,true]]);
 });

@@ -377,11 +377,11 @@ async function stageProbeExtension(dir) {
       '    if (videoElement.seeking) {\n      fixtureCadence.seeking++;\n      scheduleVideoFrame();');
     replaceOnce(`  function encodeVideoFrame(frame, forcedTimestampUs, forcedCadenceUs) {
     if (youtubeAdHold || youtubeAdShowing(videoElement)) return;
-    if (!encoder || encoder.state === 'closed') return;
+    if (!encoder || encoder.state !== 'configured') return;
     if (encoder.encodeQueueSize > 2) return;`, `  function encodeVideoFrame(frame, forcedTimestampUs, forcedCadenceUs) {
     fixtureCadence.attempts++;
     if (youtubeAdHold || youtubeAdShowing(videoElement)) { fixtureCadence.ad++; return; }
-    if (!encoder || encoder.state === 'closed') { fixtureCadence.encoderUnavailable++; return; }
+    if (!encoder || encoder.state !== 'configured') { fixtureCadence.encoderUnavailable++; return; }
     if (encoder.encodeQueueSize > 2) { fixtureCadence.queue++; return; }`);
     replaceOnce('    if (lastEncodedTimestampUs !== null && (timestampUs <= lastEncodedTimestampUs', `
     if(lastEncodedTimestampUs!==null){

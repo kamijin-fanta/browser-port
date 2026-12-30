@@ -2591,17 +2591,31 @@ if (!window.__BrowserPort_listener) {
   }
 
   function startTrackProcessor() {
+    const instance = encoder;
+    // Playback events can arrive while codec support detection is pending.
+    // Only the configured owner may start consuming native video frames.
+    if (!instance || instance.state !== 'configured') return;
     if (!videoTrack || !('MediaStreamTrackProcessor' in window)) {
       scheduleVideoFrame();
       return;
     }
+    const video = videoElement;
+    const track = videoTrack;
+    const capture = currentCaptureId;
+    const media = controlMediaId;
     stopTrackProcessor();
     cancelScheduledVideoFrame();
-    trackProcessor = new MediaStreamTrackProcessor({ track: videoTrack });
-    const reader = trackProcessor.readable.getReader();
-    trackReader = reader;
-    processorRunning = true;
-    void processTrackFrames(reader, encoder);
+    try {
+      trackProcessor = new MediaStreamTrackProcessor({ track });
+      const reader = trackProcessor.readable.getReader();
+      trackReader = reader;
+      processorRunning = true;
+      void processTrackFrames(reader, instance);
+    } catch (err) {
+      console.error('[BrowserPort] Video track reader could not start:', err);
+      stopTrackProcessor();
+      if (encoder === instance) recoverEndedVideoReader(instance, video, track, capture, media);
+    }
   }
 
   async function processTrackFrames(reader, instance) {
@@ -2696,7 +2710,7 @@ if (!window.__BrowserPort_listener) {
 
   function encodeVideoFrame(frame, forcedTimestampUs, forcedCadenceUs) {
     if (youtubeAdHold || youtubeAdShowing(videoElement)) return;
-    if (!encoder || encoder.state === 'closed') return;
+    if (!encoder || encoder.state !== 'configured') return;
     if (encoder.encodeQueueSize > 2) return;
 
     let timestampUs = forcedTimestampUs;
