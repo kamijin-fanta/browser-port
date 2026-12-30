@@ -697,3 +697,59 @@ test('track frames remain owned by the reader on both accepted and rejected path
   assert.equal(f.closed.length,0);
   assert.deepEqual(f.accepted,[[0,true]]);
 });
+
+function configFixture(player=1) {
+  const sent=[];
+  const element={currentSrc:'fixture.mp4',srcObject:null};
+  const ctx={
+    console, location:{href:'https://example.test/fixture'}, btoa,
+    window:{addEventListener(){}},
+    document:{body:{},querySelector:()=>element,addEventListener(){}},
+    MutationObserver:class{observe(){}},
+    chrome:{runtime:{onMessage:{addListener(){}},sendMessage:()=>Promise.resolve()}},
+    WebSocket:{OPEN:1}, performance,
+    setTimeout:()=>1,clearTimeout(){},
+    element, player, send:value=>sent.push(typeof value==='string'?JSON.parse(value):'picture'),
+  };
+  runInNewContext(source.slice(0,-entry.length)+`
+    captureActive=true; currentPlayerId=player; controlMediaId='fixture';
+    videoElement=element; lastVideoSrc=element.currentSrc; lastVideoStream=null;
+    webSocket={readyState:1,send};
+    globalThis.emit=(description, width=1920, height=1080)=>{
+      handleEncodedChunk({type:'key',byteLength:1,timestamp:0,copyTo:buffer=>{buffer[0]=0x65;}},
+        {decoderConfig:{codec:'avc1.640028',codedWidth:width,codedHeight:height,description}});
+    };
+    globalThis.emitView=(bytes, offset, length)=>{
+      const backing=Uint8Array.from(bytes);
+      emit(new DataView(backing.buffer,offset,length));
+      return backing;
+    };
+    globalThis.resend=()=>sendDecoderConfig();
+  }`,ctx);
+  return {ctx,sent};
+}
+
+test('equal-size changed decoder parameter sets are sent before their picture',()=>{
+  const a=configFixture(), b=configFixture(2);
+  a.ctx.emit(Uint8Array.of(1,2,3).buffer);
+  b.ctx.emit(Uint8Array.of(9,8,7).buffer);
+  a.ctx.emit(Uint8Array.of(1,2,3).buffer);
+  a.ctx.emit(Uint8Array.of(1,9,3).buffer);
+  assert.deepEqual(a.sent.map(x=>typeof x==='string'?x:x.description),
+    ['AQID','picture','picture','AQkD','picture']);
+  assert.deepEqual(b.sent.map(x=>typeof x==='string'?x:x.description),['CQgH','picture']);
+  assert.equal(a.sent[3].playerId,1);
+  assert.equal(b.sent[0].playerId,2);
+});
+
+test('decoder config preserves the exact BufferSource slice and reconnect snapshot',()=>{
+  const a=configFixture();
+  const backing=a.ctx.emitView([0,1,2,3,255],1,3);
+  backing[2]=99;
+  a.ctx.resend();
+  a.ctx.emit(Uint8Array.of(1,2,3).buffer,1280,720);
+  assert.deepEqual(a.sent.map(x=>typeof x==='string'?x:x.description),
+    ['AQID','picture','AQID','AQID','picture']);
+  assert.equal(a.sent[3].codedWidth,1280);
+  assert.equal(a.sent[3].codedHeight,720);
+});

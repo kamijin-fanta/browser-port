@@ -1621,11 +1621,19 @@ if (!window.__BrowserPort_listener) {
           height: config.codedHeight,
         };
       }
-      const signature = `${config.codec}|${config.codedWidth}x${config.codedHeight}|` +
-        `${config.description ? config.description.byteLength : 0}`;
+      // An AVC parameter set can change without changing its byte length,
+      // codec string or picture size. Compare the exact description and
+      // retain an immutable wire snapshot for a later reconnect.
+      const description = config.description == null ? null : bufferToBase64(config.description);
+      const signature = JSON.stringify([config.codec, config.codedWidth, config.codedHeight, description]);
       if (signature !== lastDecoderConfigSig) {
         lastDecoderConfigSig = signature;
-        pendingDecoderConfig = config;
+        pendingDecoderConfig = {
+          codec: config.codec,
+          codedWidth: config.codedWidth,
+          codedHeight: config.codedHeight,
+          description,
+        };
         sendDecoderConfig();
       }
     }
@@ -1638,17 +1646,13 @@ if (!window.__BrowserPort_listener) {
       return;
     }
 
-    const description = pendingDecoderConfig.description
-      ? bufferToBase64(pendingDecoderConfig.description)
-      : null;
-
     webSocket.send(JSON.stringify({
       type: 'config',
       playerId: currentPlayerId,
       codec: pendingDecoderConfig.codec,
       codedWidth: pendingDecoderConfig.codedWidth,
       codedHeight: pendingDecoderConfig.codedHeight,
-      description,
+      description: pendingDecoderConfig.description,
     }));
   }
 
@@ -2645,7 +2649,9 @@ if (!window.__BrowserPort_listener) {
   }
 
   function bufferToBase64(buffer) {
-    const bytes = new Uint8Array(buffer);
+    const bytes = ArrayBuffer.isView(buffer)
+      ? new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength)
+      : new Uint8Array(buffer);
     let binary = '';
     for (let i = 0; i < bytes.length; i++) {
       binary += String.fromCharCode(bytes[i]);
