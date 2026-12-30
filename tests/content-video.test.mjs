@@ -305,7 +305,8 @@ function encoderFixture(page = 'https://www.youtube.com/watch?v=fixture', withTr
     WebSocket: { OPEN: 1 },
     VideoEncoder: class {
       state = 'unconfigured';
-      constructor({ output }) { this.output = output; encoders.push(this); }
+      constructor({ output, error }) { this.output = output; this.error = error; encoders.push(this); }
+      fail() { this.state='closed'; this.error(new Error('fixture codec error')); }
       configure(config) { configured.push([encoders.indexOf(this), config.width]); this.state = 'configured'; }
       close() { this.state = 'closed'; }
       encodeQueueSize=0;
@@ -345,6 +346,8 @@ function encoderFixture(page = 'https://www.youtube.com/watch?v=fixture', withTr
     running: () => processorRunning,
     media: () => controlMediaId,
     setAudio: () => { audioScope={fixture:true}; },
+    setGrant: () => { nativeGrant={token:'fixture-grant',video:videoElement}; },
+    hasGrant: () => nativeGrant !== null,
     audio: () => audioScope?.fixture === true,
     retire: () => { retireVideoSource(); encoder.close(); },
     optIn: () => { videoWatchSupported = true; announceVideoSource(); },
@@ -915,5 +918,78 @@ test('intentional stop, truly ended track and changed source cannot trigger a DO
     assert.equal(f.checks.length,1,kind);
     assert.equal(f.callbacks.length,0,kind);
     assert.equal(f.readers[0].released,true,kind);
+  }
+});
+
+
+test('an asynchronous encoder failure retires video and retries once on the same media', async()=>{
+  for(const track of [false,true]){
+    const a=encoderFixture(undefined,track),b=encoderFixture(undefined,track);
+    const first=a.begin(1,320);a.checks[0]();await first;a.optIn();a.setAudio();a.setGrant();
+    const other=b.begin(2,320);b.checks[0]();await other;b.optIn();b.setAudio();b.setGrant();
+    const packet={byteLength:1,copyTo:d=>d.set([1]),type:'key',timestamp:10_000_000};
+    const states=f=>f.sent.filter(p=>typeof p==='string').map(JSON.parse).filter(s=>s.type==='video-source-v1').map(s=>s.state);
+    a.encoders[0].fail();
+    assert.equal(a.hasGrant(),false,'retire exact old grant');
+    assert.deepEqual(states(a),['start','stop']);
+    assert.equal(a.running(),false);
+    assert.equal(a.checks.length,2,'one recovery');
+    if(track) {
+      assert.equal(a.readers[0].released,true);
+      a.readers[0].emit(10_000_000);await new Promise(setImmediate);
+      assert.deepEqual(a.closedFrames,[10_000_000],'close retired native frame');
+    } else {
+      a.callbacks[0](1000,{mediaTime:10});
+    }
+    a.encoders[0].output(packet);
+    assert.equal(a.sent.filter(p=>typeof p!=='string').length,0);
+    a.checks[1]();await new Promise(setImmediate);
+    assert.deepEqual(states(a),['start','stop','start']);
+    assert.equal(a.hasGrant(),false,'do not restore revoked grant');
+    if(track) {
+      a.readers[1].emit(1_000_000);await new Promise(setImmediate);
+    } else {
+      a.callbacks[1](2000,{mediaTime:1});
+    }
+    assert.deepEqual(a.encodedFrames,[[1,1_000_000,true]]);
+    // A delayed callback from the old encoder may not retire the new one.
+    a.encoders[0].fail();assert.deepEqual(states(a),['start','stop','start']);
+    a.encoders[1].fail();await new Promise(setImmediate);
+    assert.deepEqual(states(a),['start','stop','start','stop']);
+    assert.equal(a.checks.length,2,'no indefinite recovery loop');
+    assert.equal(a.running(),false);assert.equal(a.audio(),true);
+    assert.equal(b.encoders[0].state,'configured');assert.equal(b.audio(),true);
+    assert.equal(b.hasGrant(),true);assert.deepEqual(states(b),['start']);
+  }
+});
+
+test('encoder failure after media replacement or a truly ended track must not retry',async()=>{
+  for(const kind of ['source','track']){
+    const f=encoderFixture(undefined,true);
+    const first=f.begin(1,320);f.checks[0]();await first;f.optIn();f.setAudio();f.setGrant();
+    if(kind==='source')f.replaceSource();
+    else f.endTrack();
+    f.encoders[0].fail();await new Promise(setImmediate);
+    assert.equal(f.hasGrant(),false);assert.equal(f.running(),false);
+    assert.equal(f.checks.length,1);
+    assert.equal(f.audio(),true);
+    const states=f.sent.filter(p=>typeof p==='string').map(JSON.parse).filter(s=>s.type==='video-source-v1').map(s=>s.state);
+    assert.deepEqual(states,['start','stop']);
+  }
+});
+
+
+test('media change while video recovery configuration is pending cannot announce a fresh Watch',async()=>{
+  for(const fault of ['encoder','reader']){
+  const a=encoderFixture(undefined,true);
+  const first=a.begin(1,320);a.checks[0]();await first;a.optIn();a.setAudio();
+  if(fault==='encoder')a.encoders[0].fail();else a.readers[0].end();
+  await new Promise(setImmediate);assert.equal(a.checks.length,2);
+  a.replaceSource();a.checks[1]();await new Promise(setImmediate);
+  assert.deepEqual(a.configured,[[0,320]]);
+  assert.equal(a.encoders[1].state,'closed');
+  assert.equal(a.readers.length,1);assert.equal(a.running(),false);assert.equal(a.audio(),true);
+  const states=a.sent.filter(p=>typeof p==='string').map(JSON.parse).filter(s=>s.type==='video-source-v1').map(s=>s.state);
+  assert.deepEqual(states,['start','stop']);
   }
 });

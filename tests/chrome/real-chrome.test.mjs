@@ -47,6 +47,7 @@ assert.ok([0,3].includes(handoffBrowseTabs)&&(!handoffBrowseTabs||handoffClockPr
 const canonicalProbe=pageIdentityProbe||crossTabProbe;
 const audioTrackProbe=process.env.BROWSER_PORT_CHROME_AUDIO_TRACK_PROBE==='1';
 const videoReaderProbe=process.env.BROWSER_PORT_CHROME_VIDEO_READER_PROBE==='1';
+const videoEncoderProbe=process.env.BROWSER_PORT_CHROME_VIDEO_ENCODER_PROBE==='1';
 const callbackCadenceProbe=process.env.BROWSER_PORT_CHROME_CALLBACK_CADENCE_PROBE==='1';
 const hdCadenceProfile=process.env.BROWSER_PORT_CHROME_HD_CADENCE_PROBE||'';
 assert.ok(['','720','1080'].includes(hdCadenceProfile),'bounded HD fixture resolution');
@@ -58,7 +59,7 @@ assert.ok(!hdCadenceProbe||!callbackCadenceProbe,'HD fixture uses the unmodified
 const videoCadenceProbe=process.env.BROWSER_PORT_CHROME_VIDEO_CADENCE_PROBE==='1'||callbackCadenceProbe||hdCadenceProbe;
 const cadenceTarget=hdCadenceProbe?60:callbackCadenceProbe?15:30;
 const fixtureSize=hdCadenceProbe?(hdCadenceProfile==='720'?[1280,720]:[1920,1080]):[320,180];
-assert.ok([clockProbe,readerProbe,pauseProbe,loopProbe,Boolean(terminalProbe),assignmentGrantProbe,audioTrackProbe,videoReaderProbe,videoCadenceProbe,pageIdentityProbe,crossTabProbe].filter(Boolean).length <= 1,'test arms use independent profiles');
+assert.ok([clockProbe,readerProbe,pauseProbe,loopProbe,Boolean(terminalProbe),assignmentGrantProbe,audioTrackProbe,videoReaderProbe,videoEncoderProbe,videoCadenceProbe,pageIdentityProbe,crossTabProbe].filter(Boolean).length <= 1,'test arms use independent profiles');
 const rateIndependenceTrace=process.env.BROWSER_PORT_CHROME_RATE_INDEPENDENCE_TRACE==='1';
 const canonicalIndependenceTrace=process.env.BROWSER_PORT_CHROME_CANONICAL_INDEPENDENCE_TRACE==='1';
 assert.ok(!canonicalIndependenceTrace||pageIdentityProbe,'canonical trace requires the canonical page fixture');
@@ -67,7 +68,7 @@ const clockMetadataProbe=process.env.BROWSER_PORT_CHROME_CLOCK_METADATA_PROBE===
 assert.ok(!clockMetadataProbe||((pageIdentityProbe||crossTabProbe||pauseProbe)&&!independentWaveformProbe),
   'metadata diagnostics use only the ordinary generated audio fixtures');
 const independenceTrace=rateIndependenceTrace||canonicalIndependenceTrace||canonicalWaveformProbe||clockMetadataProbe;
-assert.ok(!rateIndependenceTrace||![clockProbe,readerProbe,pauseProbe,loopProbe,terminalProbe,assignmentGrantProbe,audioTrackProbe,videoReaderProbe,videoCadenceProbe,pageIdentityProbe,crossTabProbe].some(Boolean),
+assert.ok(!rateIndependenceTrace||![clockProbe,readerProbe,pauseProbe,loopProbe,terminalProbe,assignmentGrantProbe,audioTrackProbe,videoReaderProbe,videoEncoderProbe,videoCadenceProbe,pageIdentityProbe,crossTabProbe].some(Boolean),
   'rate independence diagnostics observe the regular unmodified dual-deck acceptance');
 
 const audioProbePath = process.env.BROWSER_PORT_CHROME_PROBE_AUDIO_PATH || 'default';
@@ -442,6 +443,21 @@ async function stageProbeExtension(dir) {
     `;
     code=code.slice(0,-entry.length-1)+hook+entry+'\n';
   }
+  if(videoEncoderProbe){
+    // Exercise real WebCodecs close + the product error-recovery entry point
+    // in the isolated fixture. This is injected, not a driver fault.
+    const entry='    encoder = instance;\n\n    let config;';
+    assert.ok(code.includes(entry));
+    code=code.replace(entry,`    encoder = instance;
+    document.addEventListener('browserport-fixture-close-video-encoder',()=>{
+      if(!current() || instance.state!=='configured')return;
+      console.debug('[BrowserPort fixture] Closing configured video encoder');
+      instance.close();
+      recoverFailedVideoEncoder(instance,video,track,capture,media,configured);
+    },{once:true});
+
+    let config;`);
+  }
   if(readerProbe){
     // Mutate only the copied fixture extension, never the real package.
     // Cancel a real reader while retaining its live source track.
@@ -484,7 +500,7 @@ async function stageProbeExtension(dir) {
 
 // Exercise the actual staging hook even without a locally available Chrome.
 test('fixture-only capture variant preserves product source and clock guard', {
-  skip: !clockProbe && !readerProbe && !audioTrackProbe && !videoReaderProbe && !callbackCadenceProbe && !independentWaveformProbe && !clockMetadataProbe,
+  skip: !clockProbe && !readerProbe && !audioTrackProbe && !videoReaderProbe && !videoEncoderProbe && !callbackCadenceProbe && !independentWaveformProbe && !clockMetadataProbe,
 }, async t => {
   const dir=await mkdtemp(join(tmpdir(),'browserport-probe-stage-'));
   t.after(()=>rm(dir,{recursive:true,force:true}));
@@ -514,6 +530,7 @@ test('fixture-only capture variant preserves product source and clock guard', {
   assert.equal(code.includes('browserport-fixture-end-reader'),readerProbe);
   assert.ok(!source.includes('browserport-fixture-end-reader'));
   assert.equal(code.includes('browserport-fixture-end-video-reader'),videoReaderProbe);
+  assert.equal(code.includes('browserport-fixture-close-video-encoder'),videoEncoderProbe);
   assert.ok(!source.includes('browserport-fixture-end-video-reader'));
   assert.ok(source.includes('audioScope.initialTrackDiscards'));
   assert.equal(code.includes('fixtureObserveRead'),independentWaveformProbe);
@@ -1195,6 +1212,7 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
   : loopProbe ? 'real Chrome natural EOF wrap retires only the looping deck PCM'
   : pauseProbe ? 'real Chrome pause and resume preserve video, fresh clock and independent fixed PCM'
   : videoReaderProbe ? 'real Chrome live video reader cancellation falls back to fresh scoped video only'
+  : videoEncoderProbe ? 'real Chrome injected encoder close recovers video once without rebinding audio'
   : audioTrackProbe ? 'real Chrome capture audio track removal and replacement preserves video and other deck'
   : callbackCadenceProbe ? 'real Chrome video callback fallback at 2x and 0.5x with independent video watches'
   : hdCadenceProbe ? 'real Chrome '+hdCadenceProfile+'p60 dual-source cadence and H.264 decode'
@@ -1270,7 +1288,7 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
   });
 
   t.diagnostic(await browser.version());
-  const extension=await browser.installExtension(clockProbe||readerProbe||audioTrackProbe||videoReaderProbe||callbackCadenceProbe||independentWaveformProbe||clockMetadataProbe ? await stageProbeExtension(dir) : extensionDir);
+  const extension=await browser.installExtension(clockProbe||readerProbe||audioTrackProbe||videoReaderProbe||videoEncoderProbe||callbackCadenceProbe||independentWaveformProbe||clockMetadataProbe ? await stageProbeExtension(dir) : extensionDir);
   assert.ok(extension.id);
   if(hdCadenceProbe){
     // Capture only numeric timing and closed reason categories from the
@@ -2638,16 +2656,19 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
     }
     return;
   }
-  if(videoReaderProbe){
-    const [av,bv,aw,bw]=await dualEvidence(t,address,null,'before A video reader cancellation');
-    let requested=false,recovered=false;
+  if(videoReaderProbe||videoEncoderProbe){
+    const event=videoEncoderProbe?'browserport-fixture-close-video-encoder':'browserport-fixture-end-video-reader';
+    const requestLog=videoEncoderProbe?'[BrowserPort fixture] Closing configured video encoder':'[BrowserPort fixture] Canceling live video reader';
+    const recoveryLog=videoEncoderProbe?'[BrowserPort] Video encoder failed; retrying current media once':'[BrowserPort] Video track reader ended; using DOM video capture';
+    const [av,bv,aw,bw]=await dualEvidence(t,address,null,'before A video fault');
+    let requested=0,recovered=0;
     a.on('console',m=>{
-      if(m.text()==='[BrowserPort fixture] Canceling live video reader')requested=true;
-      if(m.text()==='[BrowserPort] Video track reader ended; using DOM video capture')recovered=true;
+      if(m.text()===requestLog)requested++;
+      if(m.text()===recoveryLog)recovered++;
     });
     await a.bringToFront();
-    await a.evaluate(()=>document.dispatchEvent(new Event('browserport-fixture-end-video-reader')));
-    await until(()=>requested&&recovered&&av.closed(),'A video reader retired old Watch');
+    await a.evaluate(event=>document.dispatchEvent(new Event(event)),event);
+    await until(()=>requested===1&&recovered===1&&av.closed(),'A video fault retired old Watch');
     await until(async()=> (await sourceList(address,'video')).sources.some(
       x=>x.playerId===1&&x.generation!==av.source.generation),'A fresh video generation');
     const again=await watch(address,'video',1);
@@ -2664,8 +2685,20 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
       assert.ok(player===1?pcm.hz>200&&pcm.hz<650:pcm.hz>650&&pcm.hz<1150);
       assert.equal((await sourceList(address,'audio')).sources.find(x=>x.playerId===player)?.generation,tap.source.generation);
     }
+    if(videoEncoderProbe){
+      // The second fault in the same media terminates only A video, not
+      // the audio or the other deck, and does not start another retry.
+      await a.evaluate(event=>document.dispatchEvent(new Event(event)),event);
+      await until(()=>requested===2&&again.closed(),'A second encoder fault retires retry');
+      for(let i=0;i<5;i++){
+        assert.ok(!(await sourceList(address,'video')).sources.some(x=>x.playerId===1));
+        assert.equal(bv.closed(),false);assert.equal(aw.closed(),false);assert.equal(bw.closed(),false);
+        await new Promise(r=>setTimeout(r,200));
+      }
+      assert.equal(recovered,1,'bounded recovery');
+    }
     assert.equal(netA.created.size,0);assert.equal(netB.created.size,0);
-    t.diagnostic('A live reader cancellation: new video Watch/keyframe on same media, original A/B PCM and B video retained.');
+    t.diagnostic('A video fault: new video Watch/keyframe on same media, original A/B PCM and B video retained.');
     return;
   }
   if(audioTrackProbe){

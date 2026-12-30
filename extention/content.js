@@ -86,6 +86,7 @@ if (!window.__BrowserPort_listener) {
   let trackReader = null;
   let processorRunning = false;
   let videoReaderFallbackMediaId = null;
+  let videoEncoderRetryMediaId = null;
   let lastEncodedTimestampUs = null;
   let lastEncodeCadenceUs = null;
   let lastEncodeGapUs = null;
@@ -1401,7 +1402,7 @@ if (!window.__BrowserPort_listener) {
     }
   }
 
-  async function startEncoding() {
+  async function startEncoding(retryGuard = null) {
     if (!videoElement) return;
     if (!('VideoEncoder' in window)) {
       throw new Error('このブラウザはWebCodecsに対応していません');
@@ -1410,6 +1411,9 @@ if (!window.__BrowserPort_listener) {
     const video = videoElement;
     const player = currentPlayerId;
     const capture = currentCaptureId;
+    const media = controlMediaId;
+    const track = videoTrack;
+    let configured = false;
     const current = () => encoder === instance && videoElement === video
       && player === currentPlayerId && capture === currentCaptureId && !youtubeAdHold && !youtubeAdShowing(video);
     const instance = new VideoEncoder({
@@ -1419,14 +1423,29 @@ if (!window.__BrowserPort_listener) {
       error: (err) => {
         if (!current()) return;
         console.error('[BrowserPort] Encoder error:', err);
-        reportStatus('error', 'エンコーダーでエラーが発生しました');
+        recoverFailedVideoEncoder(instance, video, track, capture, media, configured);
       },
     });
     encoder = instance;
 
-    const config = await selectEncoderConfig(video, current);
-    if (!current() || !config || instance.state === 'closed' || retireChangedYoutubePage()) return;
-    instance.configure(config);
+    let config;
+    try {
+      const eligible = () => current() && (!retryGuard || retryGuard());
+      config = await selectEncoderConfig(video, eligible);
+      if (!current()) return;
+      if (retryGuard && !eligible()) {
+        resetFailedVideoEncoder(instance);
+        return;
+      }
+      if (!config || instance.state === 'closed' || retireChangedYoutubePage()) return;
+      instance.configure(config);
+      configured = true;
+    } catch (err) {
+      // A rejected configuration must not leave an unconfigured object
+      // blocking a later explicit play/reconnect. Never retry it in a loop.
+      if (current()) resetFailedVideoEncoder(instance);
+      throw err;
+    }
     activeEncoderConfig = config;
     currentCodec = typeof config.codec === 'string' ? config.codec : null;
     currentResolution = Number.isFinite(config.width) && Number.isFinite(config.height)
@@ -1459,6 +1478,49 @@ if (!window.__BrowserPort_listener) {
     } else {
       scheduleVideoFrame();
     }
+  }
+
+  function resetFailedVideoEncoder(instance) {
+    if (encoder !== instance) return false;
+    // Fence old chunks and native playback rights before a new encoder can
+    // announce video. Neither the audio graph nor its Watch is restarted.
+    encoder = null;
+    stopTrackProcessor();
+    cancelScheduledVideoFrame();
+    retireVideoSource();
+    if (instance.state !== 'closed') {
+      try { instance.close(); } catch {}
+    }
+    activeEncoderConfig = null;
+    pendingDecoderConfig = null;
+    lastDecoderConfigSig = null;
+    currentCodec = null;
+    currentResolution = null;
+    return true;
+  }
+
+  function recoverFailedVideoEncoder(instance, video, track, capture, media, configured) {
+    if (!resetFailedVideoEncoder(instance)) return;
+    if (retireChangedYoutubePage()) return;
+    const sameMedia = () => isCurrentCapture(capture) && media && controlMediaId === media
+      && capturedVideoIsCurrent(video) && !video.ended && videoTrack === track
+      && track?.readyState !== 'ended' && (!track || mediaStream?.getVideoTracks().includes(track));
+    if (!configured || !sameMedia() || videoEncoderRetryMediaId === media
+      || webSocket?.readyState !== WebSocket.OPEN) {
+      reportStatus('error', 'エンコーダーでエラーが発生しました');
+      return;
+    }
+    // WebCodecs may close a configured encoder asynchronously. Retry once
+    // on the same reviewed video only; repeated errors leave video stopped
+    // rather than generating an endless series of Watch generations.
+    videoEncoderRetryMediaId = media;
+    console.warn('[BrowserPort] Video encoder failed; retrying current media once');
+    startEncoding(sameMedia).catch(err => {
+      if (sameMedia()) {
+        console.error('[BrowserPort] Video encoder retry failed:', err);
+        reportStatus('error', '映像エンコーダーの再起動に失敗しました');
+      }
+    });
   }
 
   function clampVideoSize(videoWidth, videoHeight, maxWidth, maxHeight) {
@@ -2579,10 +2641,10 @@ if (!window.__BrowserPort_listener) {
     if (instance.state !== 'closed') instance.close();
     pendingDecoderConfig = null;
     lastDecoderConfigSig = null;
-    if (!isCurrentCapture(capture) || !media || controlMediaId !== media
-      || !capturedVideoIsCurrent(video) || video.ended || track?.readyState !== 'live'
-      || !mediaStream?.getVideoTracks().includes(track)
-      || videoReaderFallbackMediaId === media) {
+    const sameMedia = () => isCurrentCapture(capture) && media && controlMediaId === media
+      && capturedVideoIsCurrent(video) && !video.ended && videoTrack === track
+      && track?.readyState === 'live' && mediaStream?.getVideoTracks().includes(track);
+    if (!sameMedia() || videoReaderFallbackMediaId === media) {
       reportStatus('error', '映像トラックが停止しました');
       return;
     }
@@ -2592,8 +2654,8 @@ if (!window.__BrowserPort_listener) {
     videoReaderFallbackMediaId = media;
     if (webSocket?.readyState !== WebSocket.OPEN) return;
     console.warn('[BrowserPort] Video track reader ended; using DOM video capture');
-    startEncoding().catch(err => {
-      if (isCurrentCapture(capture) && controlMediaId === media && videoElement === video) {
+    startEncoding(sameMedia).catch(err => {
+      if (sameMedia()) {
         console.error('[BrowserPort] Video fallback encoder failed:', err);
         reportStatus('error', '映像の再キャプチャに失敗しました');
       }
@@ -3008,6 +3070,7 @@ if (!window.__BrowserPort_listener) {
     detachVideoListeners();
     stopTrackProcessor();
     videoReaderFallbackMediaId = null;
+    videoEncoderRetryMediaId = null;
     stopAudioCapture();
 
     cancelScheduledVideoFrame();

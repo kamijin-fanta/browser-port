@@ -12,6 +12,7 @@ const variants=[
   ['audio track replacement', {AUDIO_TRACK_PROBE:'1'}],
   ['reader end', {READER_PROBE:'1'}],
   ['video reader end', {VIDEO_READER_PROBE:'1'}],
+  ['video encoder close', {VIDEO_ENCODER_PROBE:'1'}],
   ['reader stall', {READER_PROBE:'stall'}],
   ['track', {CLOCK_PROBE:'1'}],
   ['web audio', {CLOCK_PROBE:'1',PROBE_AUDIO_PATH:'webaudio'}],
