@@ -30,10 +30,10 @@ jobs:
   rate-independence-diagnostic:
     # Explicitly requested investigation only; keep the regular full
     # integration job and its failures independent of repeated diagnostics.
-    if: github.event_name == 'push' && github.ref == 'refs/heads/yt-deck-browserport-integration' && (contains(github.event.head_commit.message, '[rate-independence]') || contains(github.event.head_commit.message, '[canonical-independence]') || contains(github.event.head_commit.message, '[canonical-waveform]') || contains(github.event.head_commit.message, '[clock-metadata]'))
+    if: github.event_name == 'push' && github.ref == 'refs/heads/yt-deck-browserport-integration' && (contains(github.event.head_commit.message, '[rate-independence]') || contains(github.event.head_commit.message, '[canonical-independence]') || contains(github.event.head_commit.message, '[canonical-waveform]') || contains(github.event.head_commit.message, '[clock-metadata]') || contains(github.event.head_commit.message, '[max-pcm]'))
     name: Deck independence diagnostic
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 15
     permissions:
       contents: read
     steps:
@@ -129,12 +129,28 @@ jobs:
           done
           exit "$status"
 
+      - name: Maximum 383-second real Chrome A/B PCM receipt
+        # Optional long diagnostic: one negotiated Watch per deck, production
+        # TrackProcessor, four focus changes, no stitching or retry on loss.
+        if: contains(github.event.head_commit.message, '[max-pcm]')
+        working-directory: tests/chrome
+        timeout-minutes: 10
+        env:
+          PUPPETEER_CACHE_DIR: ${{ runner.temp }}/browserport-chrome
+          BROWSER_PORT_REAL_CHROME_AGENT: ${{ github.workspace }}/agent/target/debug/browser-port
+          BROWSER_PORT_CHROME_NO_SANDBOX: '1'
+          BROWSER_PORT_CHROME_CLOCK_PROBE: '1'
+          BROWSER_PORT_CHROME_PROBE_SECONDS: '387'
+          BROWSER_PORT_CHROME_LONG_WAVEFORM_FOCUS: '1'
+          BROWSER_PORT_CHROME_PROBE_AUDIO_PATH: track-waveform
+        run: xvfb-run -a npm test
+
   relay-only-linux:
     # Integration-branch smoke only: no proprietary NDI SDK, packaging,
     # package upload, release, or macOS/Windows runner. An explicit fixture-only
     # waveform or clock metadata diagnostic uses its separate job; regular product pushes
     # still run the full suite and preserve all prior failures.
-    if: github.event_name == 'push' && github.ref == 'refs/heads/yt-deck-browserport-integration' && !contains(github.event.head_commit.message, '[canonical-waveform]') && !contains(github.event.head_commit.message, '[clock-metadata]')
+    if: github.event_name == 'push' && github.ref == 'refs/heads/yt-deck-browserport-integration' && !contains(github.event.head_commit.message, '[canonical-waveform]') && !contains(github.event.head_commit.message, '[clock-metadata]') && !contains(github.event.head_commit.message, '[max-pcm]')
     name: Relay-only Linux smoke
     runs-on: ubuntu-latest
     permissions:

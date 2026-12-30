@@ -60,13 +60,18 @@ test('long focus comparison spreads four switches past the midpoint',()=>{
   assert.throws(()=>waveformFocusSchedule(35,true));
   assert.deepEqual(waveformFocusSchedule(184,true),[36800,73600,110400,147200]);
   assert.throws(()=>waveformFocusSchedule(184,false));
+  assert.deepEqual(waveformFocusSchedule(387,true),[77400,154800,232200,309600]);
+  assert.throws(()=>waveformFocusSchedule(387,false));
+  assert.throws(()=>waveformFocusSchedule(388,true));
 });
-test('three minute focus uses a separately negotiated continuous Watch',()=>{
+test('three-minute and maximum duration use a separately negotiated continuous Watch',()=>{
   assert.deepEqual(waveformWatchOptions(17),{allowRebind:true,pair:false,long:false,continuous:0});
   assert.deepEqual(waveformWatchOptions(35),{allowRebind:true,pair:true,long:false,continuous:0});
   assert.deepEqual(waveformWatchOptions(67),{allowRebind:true,pair:false,long:true,continuous:0});
   assert.deepEqual(waveformWatchOptions(184),{allowRebind:true,pair:false,long:false,continuous:180});
   assert.throws(()=>waveformWatchOptions(185));
+  assert.deepEqual(waveformWatchOptions(387),{allowRebind:true,pair:false,long:false,continuous:383});
+  assert.throws(()=>waveformWatchOptions(388));
 });
 test('long waveform readiness requires both fixed generations, full waveform and observed focus',()=>{
   const deck={sameGeneration:true,closed:false,gaps:0,queueDrops:0,longestSec:67};
@@ -90,6 +95,12 @@ test('long waveform readiness requires both fixed generations, full waveform and
   assert.equal(waveformReceiptReady([longDeck,longDeck],[longWave,longWave],184,focus),true);
   assert.equal(waveformReceiptReady([longDeck,deck],[longWave,longWave],184,focus),false);
   assert.equal(waveformReceiptReady([longDeck,longDeck],[longWave,waveform],184,focus),false);
+  const maxDeck={...deck,longestSec:387},maxWave={...waveform,checkedSeconds:387};
+  assert.equal(waveformReceiptReady([maxDeck,maxDeck],[maxWave,maxWave],387,focus),true);
+  assert.equal(waveformReceiptReady([maxDeck,maxDeck],[maxWave,maxWave],387,focus.slice(1)),false);
+  assert.equal(waveformReceiptReady([maxDeck,{...maxDeck,longestSec:383}],[maxWave,maxWave],387,focus),false);
+  assert.equal(waveformReceiptReady([maxDeck,maxDeck],[maxWave,{...maxWave,checkedSeconds:383}],387,focus),false);
+  assert.equal(waveformReceiptReady([maxDeck,{...maxDeck,queueDrops:1}],[maxWave,maxWave],387,focus),false);
 });
 
 test('fixed waveform diagnostics distinguish sample slips from clock offsets without reanchoring',()=>{

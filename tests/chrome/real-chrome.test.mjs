@@ -80,14 +80,15 @@ assert.ok(clockProbe || audioProbePath==='default','alternate capture path is fi
 const waveformClockProbe=audioProbePath==='worklet'||audioProbePath==='track-waveform';
 assert.ok(!waveformClockProbe||clockProbe,'fixed waveform comparisons are fixture-only');
 const audioProbeSeconds=Number(process.env.BROWSER_PORT_CHROME_PROBE_SECONDS || '17');
-assert.ok([17,35,67,184].includes(audioProbeSeconds),'bounded continuity probe length');
+assert.ok([17,35,67,184,387].includes(audioProbeSeconds),'bounded continuity probe length');
 assert.ok(clockProbe || audioProbeSeconds===17,'long capture is fixture-only');
 const longWaveformFocus=process.env.BROWSER_PORT_CHROME_LONG_WAVEFORM_FOCUS==='1';
-assert.ok(!longWaveformFocus||(waveformClockProbe&&[67,184].includes(audioProbeSeconds)),
+assert.ok(!longWaveformFocus||(waveformClockProbe&&[67,184,387].includes(audioProbeSeconds)),
   'long focus is isolated to fixed-reference extended comparisons');
-const threeMinuteWaveformProbe=audioProbeSeconds===184;
-assert.ok(!threeMinuteWaveformProbe||(clockProbe&&audioProbePath==='track-waveform'&&longWaveformFocus),
-  '180-second negotiated Watch uses only the production track path with focus evidence');
+const maxWaveformProbe=audioProbeSeconds===387;
+const negotiatedWaveformProbe=audioProbeSeconds===184||maxWaveformProbe;
+assert.ok(!negotiatedWaveformProbe||(clockProbe&&audioProbePath==='track-waveform'&&longWaveformFocus),
+  'negotiated 180/383-second Watch uses only the production track path with focus evidence');
 const fingerprintProbe=process.env.BROWSER_PORT_CHROME_FINGERPRINT_PROBE==='1';
 assert.ok(!fingerprintProbe||(clockProbe&&audioProbePath==='default'),'waveform diagnostics use the isolated normal track path');
 const clockVariant=process.env.BROWSER_PORT_CHROME_CLOCK_VARIANT || 'default';
@@ -1020,8 +1021,8 @@ async function measureFixedAudio(t,address,label,changeFocus,references){
       assert.ok(toneSeen.every(Boolean),label+' must contain the expected non-silent PCM on both decks');
     }
     t.diagnostic(label+' '+audioProbeSeconds+'s, fixed generations: '+JSON.stringify(result));
-    if([35,67,184].includes(audioProbeSeconds)){
-      const requested=audioProbeSeconds===184?180:audioProbeSeconds===67?63:31;
+    if([35,67,184,387].includes(audioProbeSeconds)){
+      const requested=audioProbeSeconds===387?383:audioProbeSeconds===184?180:audioProbeSeconds===67?63:31;
       const ready=result.every(row=>row.sameGeneration&&!row.closed&&row.longestSec>=requested&&row.gaps===0&&row.queueDrops===0);
       t.diagnostic(label+' '+requested+'s '+(requested===31?'pair-ready':'continuous-ready')+' A/B'+(waveformClockProbe?' (clock only)':'')+': '+ready);
     }
@@ -1226,7 +1227,7 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
   : readerProbe ? 'real Chrome audio reader replacement keeps the other deck live'
   : clockProbe ? 'real Chrome fixed A/B audio continuity and tab focus'
   : 'real Chrome toolbar assignment, live settings, A/B WebCodecs PCM, native controls and resource/document replacement', {
-  skip: !binary, timeout: hdStress?330000:threeMinuteWaveformProbe?300000:terminalProbe?170000:150000,
+  skip: !binary, timeout: hdStress?330000:maxWaveformProbe?540000:negotiatedWaveformProbe?300000:terminalProbe?170000:150000,
 }, async t => {
   const dir=await mkdtemp(join(tmpdir(),'browserport-chrome-fixture-'));
   let browser, server, relayTraceSession;
@@ -1257,19 +1258,19 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
   assert.equal(manifest.host_permissions,undefined);
   assert.equal(manifest.content_scripts,undefined);
   const media={}, fingerprintReference=[];
-  const mediaSeconds=threeMinuteWaveformProbe?220:hdCadenceProbe?(hdStress?75:40):(terminalProbe||loopPairProbe||clockProbe&&audioProbeSeconds>17)?120:90;
+  const mediaSeconds=maxWaveformProbe?430:negotiatedWaveformProbe?220:hdCadenceProbe?(hdStress?75:40):(terminalProbe||loopPairProbe||clockProbe&&audioProbeSeconds>17)?120:90;
   for(const [deck,hz] of [['A',440],['B',880],...(crossTabProbe?[['C',660]]:[])]){
     const path=join(dir,deck+'.mp4');
     const useFingerprint=waveformClockProbe||fingerprintProbe||(loopPairProbe&&deck==='B')||(independentWaveformProbe&&deck!=='C');
     const audio=useFingerprint
       ? `anoisesrc=color=white:amplitude=0.25:sample_rate=48000:duration=${mediaSeconds}:seed=${hz},lowpass=f=3500`
       : `sine=f=${hz}:r=48000:d=${mediaSeconds}`;
-    execFileSync('ffmpeg',['-nostdin','-v','error','-f','lavfi','-i',`testsrc2=s=${fixtureSize.join("x")}:r=${hdCadenceProbe?60:30}:d=${mediaSeconds}`,'-f','lavfi','-i',audio,'-c:v','libx264','-preset','ultrafast','-g',hdCadenceProbe?'60':'15','-threads:v',hdCadenceProbe?'2':'1','-pix_fmt','yuv420p','-c:a','aac','-movflags','+faststart',path],{stdio:'pipe',timeout:hdStress?120000:hdCadenceProbe||threeMinuteWaveformProbe?60000:30000});
+    execFileSync('ffmpeg',['-nostdin','-v','error','-f','lavfi','-i',`testsrc2=s=${fixtureSize.join("x")}:r=${hdCadenceProbe?60:30}:d=${mediaSeconds}`,'-f','lavfi','-i',audio,'-c:v','libx264','-preset','ultrafast','-g',hdCadenceProbe?'60':'15','-threads:v',hdCadenceProbe?'2':'1','-pix_fmt','yuv420p','-c:a','aac','-movflags','+faststart',path],{stdio:'pipe',timeout:hdStress?120000:maxWaveformProbe?90000:hdCadenceProbe||negotiatedWaveformProbe?60000:30000});
     media[deck]=await readFile(path);
     if(useFingerprint){
       // Decode the exact AAC fixture, including its container priming.
       // Chrome capture is independently compared to this waveform.
-      const raw=execFileSync('ffmpeg',['-nostdin','-v','error','-i',path,'-map','0:a:0','-ac','1','-ar','48000','-f','f32le','pipe:1'],{maxBuffer:(threeMinuteWaveformProbe?64:32)*1024*1024,timeout:30000});
+      const raw=execFileSync('ffmpeg',['-nostdin','-v','error','-i',path,'-map','0:a:0','-ac','1','-ar','48000','-f','f32le','pipe:1'],{maxBuffer:(maxWaveformProbe?96:negotiatedWaveformProbe?64:32)*1024*1024,timeout:maxWaveformProbe?45000:30000});
       assert.equal(raw.length%4,0);
       const pcm=new Float32Array(raw.length/4);
       for(let i=0;i<pcm.length;i++)pcm[i]=raw.readFloatLE(i*4);
