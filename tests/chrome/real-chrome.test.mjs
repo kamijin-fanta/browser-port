@@ -46,6 +46,7 @@ assert.ok([0,3].includes(handoffBrowseTabs)&&(!handoffBrowseTabs||handoffClockPr
   'extra unassigned candidates are confined to the A/B waveform diagnostic');
 const canonicalProbe=pageIdentityProbe||crossTabProbe;
 const audioTrackProbe=process.env.BROWSER_PORT_CHROME_AUDIO_TRACK_PROBE==='1';
+const videoReaderProbe=process.env.BROWSER_PORT_CHROME_VIDEO_READER_PROBE==='1';
 const callbackCadenceProbe=process.env.BROWSER_PORT_CHROME_CALLBACK_CADENCE_PROBE==='1';
 const hdCadenceProfile=process.env.BROWSER_PORT_CHROME_HD_CADENCE_PROBE||'';
 assert.ok(['','720','1080'].includes(hdCadenceProfile),'bounded HD fixture resolution');
@@ -57,7 +58,7 @@ assert.ok(!hdCadenceProbe||!callbackCadenceProbe,'HD fixture uses the unmodified
 const videoCadenceProbe=process.env.BROWSER_PORT_CHROME_VIDEO_CADENCE_PROBE==='1'||callbackCadenceProbe||hdCadenceProbe;
 const cadenceTarget=hdCadenceProbe?60:callbackCadenceProbe?15:30;
 const fixtureSize=hdCadenceProbe?(hdCadenceProfile==='720'?[1280,720]:[1920,1080]):[320,180];
-assert.ok([clockProbe,readerProbe,pauseProbe,loopProbe,Boolean(terminalProbe),assignmentGrantProbe,audioTrackProbe,videoCadenceProbe,pageIdentityProbe,crossTabProbe].filter(Boolean).length <= 1,'test arms use independent profiles');
+assert.ok([clockProbe,readerProbe,pauseProbe,loopProbe,Boolean(terminalProbe),assignmentGrantProbe,audioTrackProbe,videoReaderProbe,videoCadenceProbe,pageIdentityProbe,crossTabProbe].filter(Boolean).length <= 1,'test arms use independent profiles');
 const rateIndependenceTrace=process.env.BROWSER_PORT_CHROME_RATE_INDEPENDENCE_TRACE==='1';
 const canonicalIndependenceTrace=process.env.BROWSER_PORT_CHROME_CANONICAL_INDEPENDENCE_TRACE==='1';
 assert.ok(!canonicalIndependenceTrace||pageIdentityProbe,'canonical trace requires the canonical page fixture');
@@ -66,7 +67,7 @@ const clockMetadataProbe=process.env.BROWSER_PORT_CHROME_CLOCK_METADATA_PROBE===
 assert.ok(!clockMetadataProbe||((pageIdentityProbe||crossTabProbe||pauseProbe)&&!independentWaveformProbe),
   'metadata diagnostics use only the ordinary generated audio fixtures');
 const independenceTrace=rateIndependenceTrace||canonicalIndependenceTrace||canonicalWaveformProbe||clockMetadataProbe;
-assert.ok(!rateIndependenceTrace||![clockProbe,readerProbe,pauseProbe,loopProbe,terminalProbe,assignmentGrantProbe,audioTrackProbe,videoCadenceProbe,pageIdentityProbe,crossTabProbe].some(Boolean),
+assert.ok(!rateIndependenceTrace||![clockProbe,readerProbe,pauseProbe,loopProbe,terminalProbe,assignmentGrantProbe,audioTrackProbe,videoReaderProbe,videoCadenceProbe,pageIdentityProbe,crossTabProbe].some(Boolean),
   'rate independence diagnostics observe the regular unmodified dual-deck acceptance');
 
 const audioProbePath = process.env.BROWSER_PORT_CHROME_PROBE_AUDIO_PATH || 'default';
@@ -428,6 +429,19 @@ async function stageProbeExtension(dir) {
     `;
     code=code.slice(0,-entry.length-1)+hook+entry+'\n';
   }
+  if(videoReaderProbe){
+    const entry='  consumePendingSearchRequest();\n}';
+    assert.ok(code.endsWith(entry+'\n'));
+    const hook=`
+      document.addEventListener('browserport-fixture-end-video-reader',()=>{
+        if(trackReader && processorRunning && videoTrack?.readyState==='live'){
+          console.debug('[BrowserPort fixture] Canceling live video reader');
+          trackReader.cancel().catch(()=>{});
+        }
+      },{once:true});
+    `;
+    code=code.slice(0,-entry.length-1)+hook+entry+'\n';
+  }
   if(readerProbe){
     // Mutate only the copied fixture extension, never the real package.
     // Cancel a real reader while retaining its live source track.
@@ -470,7 +484,7 @@ async function stageProbeExtension(dir) {
 
 // Exercise the actual staging hook even without a locally available Chrome.
 test('fixture-only capture variant preserves product source and clock guard', {
-  skip: !clockProbe && !readerProbe && !audioTrackProbe && !callbackCadenceProbe && !independentWaveformProbe && !clockMetadataProbe,
+  skip: !clockProbe && !readerProbe && !audioTrackProbe && !videoReaderProbe && !callbackCadenceProbe && !independentWaveformProbe && !clockMetadataProbe,
 }, async t => {
   const dir=await mkdtemp(join(tmpdir(),'browserport-probe-stage-'));
   t.after(()=>rm(dir,{recursive:true,force:true}));
@@ -499,6 +513,8 @@ test('fixture-only capture variant preserves product source and clock guard', {
   assert.equal(code.includes('fixtureCadence.sent++'),callbackCadenceProbe);
   assert.equal(code.includes('browserport-fixture-end-reader'),readerProbe);
   assert.ok(!source.includes('browserport-fixture-end-reader'));
+  assert.equal(code.includes('browserport-fixture-end-video-reader'),videoReaderProbe);
+  assert.ok(!source.includes('browserport-fixture-end-video-reader'));
   assert.ok(source.includes('audioScope.initialTrackDiscards'));
   assert.equal(code.includes('fixtureObserveRead'),independentWaveformProbe);
   assert.ok(!source.includes('fixtureObserveRead'));
@@ -1178,6 +1194,7 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
   : loopPairProbe ? 'real Chrome natural EOF fresh 31-second paired receipt and waveform diagnostic'
   : loopProbe ? 'real Chrome natural EOF wrap retires only the looping deck PCM'
   : pauseProbe ? 'real Chrome pause and resume preserve video, fresh clock and independent fixed PCM'
+  : videoReaderProbe ? 'real Chrome live video reader cancellation falls back to fresh scoped video only'
   : audioTrackProbe ? 'real Chrome capture audio track removal and replacement preserves video and other deck'
   : callbackCadenceProbe ? 'real Chrome video callback fallback at 2x and 0.5x with independent video watches'
   : hdCadenceProbe ? 'real Chrome '+hdCadenceProfile+'p60 dual-source cadence and H.264 decode'
@@ -1253,7 +1270,7 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
   });
 
   t.diagnostic(await browser.version());
-  const extension=await browser.installExtension(clockProbe||readerProbe||audioTrackProbe||callbackCadenceProbe||independentWaveformProbe||clockMetadataProbe ? await stageProbeExtension(dir) : extensionDir);
+  const extension=await browser.installExtension(clockProbe||readerProbe||audioTrackProbe||videoReaderProbe||callbackCadenceProbe||independentWaveformProbe||clockMetadataProbe ? await stageProbeExtension(dir) : extensionDir);
   assert.ok(extension.id);
   if(hdCadenceProbe){
     // Capture only numeric timing and closed reason categories from the
@@ -2619,6 +2636,36 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
         assert.equal(await b.$eval('video',v=>v.paused),false);
       }finally{taps.forEach(tap=>tap.ws.close());}
     }
+    return;
+  }
+  if(videoReaderProbe){
+    const [av,bv,aw,bw]=await dualEvidence(t,address,null,'before A video reader cancellation');
+    let requested=false,recovered=false;
+    a.on('console',m=>{
+      if(m.text()==='[BrowserPort fixture] Canceling live video reader')requested=true;
+      if(m.text()==='[BrowserPort] Video track reader ended; using DOM video capture')recovered=true;
+    });
+    await a.bringToFront();
+    await a.evaluate(()=>document.dispatchEvent(new Event('browserport-fixture-end-video-reader')));
+    await until(()=>requested&&recovered&&av.closed(),'A video reader retired old Watch');
+    await until(async()=> (await sourceList(address,'video')).sources.some(
+      x=>x.playerId===1&&x.generation!==av.source.generation),'A fresh video generation');
+    const again=await watch(address,'video',1);
+    t.after(()=>again.ws.close());
+    assert.notEqual(again.source.generation,av.source.generation);
+    assert.equal(again.source.mediaIdentity,av.source.mediaIdentity);
+    await until(()=>again.drain().some(raw=>videoEvidence(raw,1)),'A new independent video keyframe');
+    assert.equal(bv.closed(),false);
+    bv.drain();await until(()=>bv.drain().some(raw=>videoEvidence(raw,2)),'original B keyframe');
+    for(const [tap,player] of [[aw,1],[bw,2]]){
+      assert.equal(tap.closed(),false,'original PCM scope '+player);
+      tap.drain();
+      const pcm=await until(()=>tap.drain().map(raw=>pcmEvidence(raw,player)).find(Boolean),'original PCM '+player);
+      assert.ok(player===1?pcm.hz>200&&pcm.hz<650:pcm.hz>650&&pcm.hz<1150);
+      assert.equal((await sourceList(address,'audio')).sources.find(x=>x.playerId===player)?.generation,tap.source.generation);
+    }
+    assert.equal(netA.created.size,0);assert.equal(netB.created.size,0);
+    t.diagnostic('A live reader cancellation: new video Watch/keyframe on same media, original A/B PCM and B video retained.');
     return;
   }
   if(audioTrackProbe){

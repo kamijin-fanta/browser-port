@@ -263,9 +263,10 @@ test('track timestamp pacing is not reset by callback-only seek state', () => {
   assert.deepEqual(a.accepted, [[10_000_000, true], [10_040_000, false]]);
 });
 
-function encoderFixture(page = 'https://www.youtube.com/watch?v=fixture') {
+function encoderFixture(page = 'https://www.youtube.com/watch?v=fixture', withTrack = false) {
   const checks = [];
   const configured = [];
+  const readers = [], callbacks = [], encodedFrames = [], closedFrames = [];
   let selectedVideo;
   const encoders = [];
   const sent = [];
@@ -273,6 +274,27 @@ function encoderFixture(page = 'https://www.youtube.com/watch?v=fixture') {
   const timers = new Map();
   const ctx = {
     console,
+    MediaStreamTrackProcessor: class {
+      constructor() {
+        let resolve, reject;
+        const reader = {
+          read: () => new Promise((r,j)=>{resolve=r;reject=j;}),
+          cancel: () => Promise.resolve(),
+          releaseLock: () => {reader.released=true;},
+          emit: timestamp => resolve({done:false,value:{timestamp,close:()=>closedFrames.push(timestamp)}}),
+          end: () => resolve({done:true}),
+          fail: () => reject(new Error('fixture reader ended')),
+        };
+        readers.push(reader);
+        this.readable={getReader:()=>reader};
+      }
+    },
+    VideoFrame: class {
+      constructor(_video,{timestamp}){this.timestamp=timestamp;}
+      close(){closedFrames.push(this.timestamp);}
+    },
+    requestFrame: fn=>{callbacks.push(fn);return callbacks.length;},
+    cancelFrame: ()=>{},
     URL, location: { href: page },
     document: { body: {}, addEventListener: (type, fn) => events.set(type, fn), querySelector: () => selectedVideo },
     MutationObserver: class { observe() {} },
@@ -286,6 +308,8 @@ function encoderFixture(page = 'https://www.youtube.com/watch?v=fixture') {
       constructor({ output }) { this.output = output; encoders.push(this); }
       configure(config) { configured.push([encoders.indexOf(this), config.width]); this.state = 'configured'; }
       close() { this.state = 'closed'; }
+      encodeQueueSize=0;
+      encode(frame,flags){encodedFrames.push([encoders.indexOf(this),frame.timestamp,flags.keyFrame]);}
     },
     selectVideo: video => { selectedVideo = video; },
     check: video => new Promise(resolve => checks.push(() => resolve({
@@ -294,13 +318,19 @@ function encoderFixture(page = 'https://www.youtube.com/watch?v=fixture') {
     socket: { readyState: 1, send: packet => sent.push(packet) },
   };
   ctx.window = { addEventListener() {}, VideoEncoder: ctx.VideoEncoder };
+  if(withTrack)ctx.window.MediaStreamTrackProcessor=ctx.MediaStreamTrackProcessor;
   const inject = `
   selectEncoderConfig = check;
   webSocket = socket;
   captureActive = true;
   globalThis.videoEncoding = {
     begin: (player, width) => {
-      videoElement = { videoWidth: width, currentSrc: 'fixture-' + player, requestVideoFrameCallback: () => 1 };
+      videoElement = { videoWidth: width, currentSrc: 'fixture-' + player, readyState: 4,
+        requestVideoFrameCallback: requestFrame, cancelVideoFrameCallback: cancelFrame, paused:false };
+      if (${withTrack}) {
+        videoTrack = {readyState:'live'};
+        mediaStream = {getVideoTracks:()=>[videoTrack]};
+      }
       selectVideo(videoElement);
       lastVideoSrc = videoElement.currentSrc;
       scopedAudioCapturePage = location.href;
@@ -310,6 +340,12 @@ function encoderFixture(page = 'https://www.youtube.com/watch?v=fixture') {
       return startEncoding();
     },
     replaceSource: (src = 'replacement-before-recapture') => { videoElement.currentSrc = src; },
+    endTrack: () => { videoTrack.readyState='ended'; },
+    stopReader: () => stopTrackProcessor(),
+    running: () => processorRunning,
+    media: () => controlMediaId,
+    setAudio: () => { audioScope={fixture:true}; },
+    audio: () => audioScope?.fixture === true,
     retire: () => { retireVideoSource(); encoder.close(); },
     optIn: () => { videoWatchSupported = true; announceVideoSource(); },
     report: () => reportPlayback(true),
@@ -317,7 +353,7 @@ function encoderFixture(page = 'https://www.youtube.com/watch?v=fixture') {
   };
 }`;
   runInNewContext(source.slice(0, -entry.length) + inject, ctx);
-  return { ...ctx.videoEncoding, checks, configured, encoders, sent, events, timers, navigate: href => { ctx.location.href = href; } };
+  return { ...ctx.videoEncoding, checks, configured, encoders, sent, events, timers, readers, callbacks, encodedFrames, closedFrames, navigate: href => { ctx.location.href = href; } };
 }
 
 test('slow support detection cannot configure the replacement encoder', async () => {
@@ -834,4 +870,50 @@ test('failed DOM callback registration does not block a subsequent schedule',()=
   a.failRegister(false);
   a.schedule(); a.callbacks[0](0,{mediaTime:0});
   assert.deepEqual(a.accepted,[[0,true]]);
+});
+
+test('unexpected live video reader end rebinds only video to one fresh DOM encoder', async()=>{
+  for(const fault of ['end','fail']){
+    const a=encoderFixture(undefined,true),b=encoderFixture(undefined,true);
+    const start=a.begin(1,320);a.checks[0]();await start;a.optIn();a.setAudio();
+    const other=b.begin(2,320);b.checks[0]();await other;b.optIn();b.setAudio();
+    a.readers[0].emit(10_000_000);await new Promise(setImmediate);
+    a.readers[0][fault]();await new Promise(setImmediate);
+    assert.equal(a.running(),false);
+    assert.equal(a.readers[0].released,true);
+    assert.equal(a.encoders[0].state,'closed');
+    assert.equal(a.checks.length,2,'fresh video encoder only');
+    assert.equal(a.audio(),true,'audio scope unchanged');
+    assert.equal(a.media(),'media-1');
+    a.checks[1]();await new Promise(setImmediate);
+    assert.equal(a.readers.length,1,'the failed reader is not recreated');
+    assert.equal(a.callbacks.length,1);
+    a.callbacks[0](1000,{mediaTime:1});
+    assert.deepEqual(a.encodedFrames,[[0,10_000_000,true],[1,1_000_000,true]]);
+    assert.deepEqual(a.closedFrames,[10_000_000,1_000_000]);
+    const watches=a.sent.filter(p=>typeof p==='string').map(JSON.parse).filter(s=>s.type==='video-source-v1');
+    assert.deepEqual(watches.map(w=>w.state),['start','stop','start']);
+    const chunk={byteLength:1,copyTo:d=>d.set([1]),type:'key',timestamp:10_000_000};
+    a.encoders[0].output(chunk);
+    assert.equal(a.sent.filter(p=>typeof p!=='string').length,0,'old encoder output fenced');
+    b.readers[0].emit(20_000_000);await new Promise(setImmediate);
+    assert.deepEqual(b.encodedFrames,[[0,20_000_000,true]]);
+    assert.equal(b.encoders[0].state,'configured');
+    assert.equal(b.running(),true);assert.equal(b.audio(),true);
+  }
+});
+
+test('intentional stop, truly ended track and changed source cannot trigger a DOM fallback',async()=>{
+  for(const kind of ['stop','ended','source']){
+    const f=encoderFixture(undefined,true);
+    const start=f.begin(1,320);f.checks[0]();await start;f.optIn();
+    if(kind==='stop')f.stopReader();
+    if(kind==='ended')f.endTrack();
+    if(kind==='source')f.replaceSource();
+    f.readers[0].end();await new Promise(setImmediate);
+    assert.equal(f.running(),false,kind);
+    assert.equal(f.checks.length,1,kind);
+    assert.equal(f.callbacks.length,0,kind);
+    assert.equal(f.readers[0].released,true,kind);
+  }
 });

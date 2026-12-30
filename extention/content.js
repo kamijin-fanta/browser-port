@@ -85,6 +85,7 @@ if (!window.__BrowserPort_listener) {
   let trackProcessor = null;
   let trackReader = null;
   let processorRunning = false;
+  let videoReaderFallbackMediaId = null;
   let lastEncodedTimestampUs = null;
   let lastEncodeCadenceUs = null;
   let lastEncodeGapUs = null;
@@ -500,7 +501,9 @@ if (!window.__BrowserPort_listener) {
     }
 
     if (videoTrack && 'MediaStreamTrackProcessor' in window) {
-      if (!processorRunning) {
+      if (controlMediaId && videoReaderFallbackMediaId === controlMediaId) {
+        scheduleVideoFrame();
+      } else if (!processorRunning) {
         startTrackProcessor();
       }
     } else if (frameCallbackHandle === null) {
@@ -1451,7 +1454,8 @@ if (!window.__BrowserPort_listener) {
 
     reportStatus('capturing');
     if (videoTrack && 'MediaStreamTrackProcessor' in window) {
-      startTrackProcessor();
+      if (controlMediaId && videoReaderFallbackMediaId === controlMediaId) scheduleVideoFrame();
+      else startTrackProcessor();
     } else {
       scheduleVideoFrame();
     }
@@ -2530,6 +2534,7 @@ if (!window.__BrowserPort_listener) {
       return;
     }
     stopTrackProcessor();
+    cancelScheduledVideoFrame();
     trackProcessor = new MediaStreamTrackProcessor({ track: videoTrack });
     const reader = trackProcessor.readable.getReader();
     trackReader = reader;
@@ -2538,7 +2543,14 @@ if (!window.__BrowserPort_listener) {
   }
 
   async function processTrackFrames(reader, instance) {
-    const current = () => processorRunning && trackReader === reader && encoder === instance;
+    const video = videoElement;
+    const track = videoTrack;
+    const capture = currentCaptureId;
+    const media = controlMediaId;
+    const ownsReader = () => processorRunning && trackReader === reader && encoder === instance;
+    const sameSource = () => videoElement === video && videoTrack === track
+      && currentCaptureId === capture && controlMediaId === media;
+    const current = () => ownsReader() && sameSource();
     try {
       while (current()) {
         const { value: frame, done } = await reader.read();
@@ -2551,7 +2563,41 @@ if (!window.__BrowserPort_listener) {
       }
     } catch (err) {
       if (current()) console.error('[BrowserPort] Track processor read failed:', err);
+    } finally {
+      if (ownsReader()) {
+        stopTrackProcessor();
+        if (sameSource()) recoverEndedVideoReader(instance, video, track, capture, media);
+      }
     }
+  }
+
+  function recoverEndedVideoReader(instance, video, track, capture, media) {
+    // A terminal reader cannot keep its video Watch or native playback
+    // grant alive. Fence old queued chunks BEFORE creating another encoder.
+    retireVideoSource();
+    encoder = null;
+    if (instance.state !== 'closed') instance.close();
+    pendingDecoderConfig = null;
+    lastDecoderConfigSig = null;
+    if (!isCurrentCapture(capture) || !media || controlMediaId !== media
+      || !capturedVideoIsCurrent(video) || video.ended || track?.readyState !== 'live'
+      || !mediaStream?.getVideoTracks().includes(track)
+      || videoReaderFallbackMediaId === media) {
+      reportStatus('error', '映像トラックが停止しました');
+      return;
+    }
+    // One switch per exact reviewed media, with a fresh video generation
+    // and keyframe rather than changing the timestamp domain in place.
+    // Audio TrackProcessor, its sample clock and its Watch are untouched.
+    videoReaderFallbackMediaId = media;
+    if (webSocket?.readyState !== WebSocket.OPEN) return;
+    console.warn('[BrowserPort] Video track reader ended; using DOM video capture');
+    startEncoding().catch(err => {
+      if (isCurrentCapture(capture) && controlMediaId === media && videoElement === video) {
+        console.error('[BrowserPort] Video fallback encoder failed:', err);
+        reportStatus('error', '映像の再キャプチャに失敗しました');
+      }
+    });
   }
 
   function onVideoFrame(now, metadata) {
@@ -2664,12 +2710,13 @@ if (!window.__BrowserPort_listener) {
 
   function stopTrackProcessor() {
     processorRunning = false;
-    if (trackReader) {
-      trackReader.cancel().catch(() => { });
-      trackReader.releaseLock();
-      trackReader = null;
-    }
+    const reader = trackReader;
+    trackReader = null;
     trackProcessor = null;
+    if (reader) {
+      try { reader.cancel().catch(() => { }); } catch {}
+      try { reader.releaseLock(); } catch {}
+    }
   }
 
   function safeJsonParse(raw) {
@@ -2960,6 +3007,7 @@ if (!window.__BrowserPort_listener) {
     stopStatusReporter();
     detachVideoListeners();
     stopTrackProcessor();
+    videoReaderFallbackMediaId = null;
     stopAudioCapture();
 
     cancelScheduledVideoFrame();
