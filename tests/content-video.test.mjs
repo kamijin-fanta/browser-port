@@ -9,10 +9,12 @@ assert.ok(source.endsWith(entry));
 
 function fixture() {
   const accepted = [];
+  const created = [], closed = [];
+  let failEncode = false;
   let clockMs = 0;
   class Frame {
-    constructor(_video, { timestamp }) { this.timestamp = timestamp; }
-    close() {}
+    constructor(_video, { timestamp }) { this.timestamp = timestamp; created.push(this); }
+    close() { closed.push(this); }
   }
   const ctx = {
     console,
@@ -25,7 +27,10 @@ function fixture() {
     performance: { now: () => clockMs },
     setTimeout: () => 1,
     clearTimeout() {},
-    accepted: (pts, key) => accepted.push([pts, key]),
+    accepted: (pts, key) => {
+      if (failEncode) throw new Error("encoder failed");
+      accepted.push([pts, key]);
+    },
   };
   const inject = `
   ENCODE.targetFps = 30;
@@ -46,7 +51,8 @@ function fixture() {
   };
 }`;
   runInNewContext(source.slice(0, -entry.length) + inject, ctx);
-  return { ...ctx.video, accepted, clock: ms => { clockMs = ms; } };
+  return { ...ctx.video, accepted, created, closed,
+    failEncode: value => { failEncode = value; }, clock: ms => { clockMs = ms; } };
 }
 
 test('callback clock restarts on a natural wrap without changing the other player', () => {
@@ -648,4 +654,46 @@ test('a silent change to another YouTube page retires the exact old Watch on fra
     assert.deepEqual(events(b),[[2,'start',newId]]);
     assert.equal(pictures(b),1);
   }
+});
+
+test('callback creates and closes only pictures accepted at reduced output cadence', () => {
+  for (const target of [30, 15]) {
+    const f=fixture(); f.target(target);
+    for (let n=0; n<600; n++) {
+      const wallMs=n*1000/60;
+      f.clock(wallMs); f.callback(n/60,wallMs);
+    }
+    assert.ok(Math.abs(f.accepted.length-target*10)<=1);
+    assert.equal(f.created.length,f.accepted.length);
+    assert.deepEqual(f.closed,f.created);
+  }
+});
+
+test('callback does not allocate rejected pictures and closes owned frames on encode failure', () => {
+  const f=fixture();
+  f.callback(0);
+  f.callback(0); f.callback(0.001);
+  f.queue(3); f.callback(0.04);
+  f.seeking(true); f.callback(2);
+  f.seeking(false); f.queue(0);
+  assert.equal(f.created.length,1);
+  f.failEncode(true);
+  assert.throws(()=>f.callback(2.04),/encoder failed/);
+  assert.equal(f.created.length,2);
+  assert.deepEqual(f.closed,f.created);
+  f.failEncode(false);
+  f.callback(2.08);
+  assert.deepEqual(f.accepted,[[0,true],[2_080_000,true]]);
+  assert.deepEqual(f.closed,f.created);
+});
+
+test('track frames remain owned by the reader on both accepted and rejected paths', () => {
+  const f=fixture();
+  f.track(0); f.track(1);
+  f.queue(3); f.track(40_000);
+  f.queue(0); f.failEncode(true);
+  assert.throws(()=>f.track(80_000),/encoder failed/);
+  assert.equal(f.created.length,4);
+  assert.equal(f.closed.length,0);
+  assert.deepEqual(f.accepted,[[0,true]]);
 });

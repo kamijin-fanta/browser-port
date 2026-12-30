@@ -341,7 +341,7 @@ async function stageProbeExtension(dir) {
     replaceOnce('  function scheduleVideoFrame() {', `
       const newFixtureCadence=()=>({callbacks:0, unavailable:0, seeking:0, attempts:0,
         ad:0, encoderUnavailable:0, queue:0, stale:0, burst:0, early:0,
-        encoded:0, compensated:0, chunks:0, sent:0, presentedGaps:0, lastPresented:null,
+        encoded:0, compensated:0, framesCreated:0, framesClosed:0, chunks:0, sent:0, presentedGaps:0, lastPresented:null,
         maxCallbackGapUs:0, lastCallbackUs:null, observations:[]});
       let fixtureCadence=newFixtureCadence();
       document.addEventListener('browserport-fixture-cadence-reset',()=>{
@@ -388,8 +388,12 @@ async function stageProbeExtension(dir) {
       else if(cadenceUs+earlyUs<nextEncodeTimestampUs)fixtureCadence.early++;
     }
     if (lastEncodedTimestampUs !== null && (timestampUs <= lastEncodedTimestampUs`);
-    replaceOnce('    encoder.encode(frame, { keyFrame });',
-      '    encoder.encode(frame, { keyFrame });\n    fixtureCadence.encoded++;\n    if(compensated)fixtureCadence.compensated++;');
+    replaceOnce('    const inputFrame = frame ?? new VideoFrame(videoElement, { timestamp: timestampUs });',
+      '    const inputFrame = frame ?? new VideoFrame(videoElement, { timestamp: timestampUs });\n    if(ownsFrame)fixtureCadence.framesCreated++;');
+    replaceOnce('      encoder.encode(inputFrame, { keyFrame });',
+      '      encoder.encode(inputFrame, { keyFrame });\n      fixtureCadence.encoded++;\n      if(compensated)fixtureCadence.compensated++;');
+    replaceOnce('      if (ownsFrame) inputFrame.close();',
+      '      if (ownsFrame) { inputFrame.close(); fixtureCadence.framesClosed++; }');
     replaceOnce('  function handleEncodedChunk(chunk, metadata) {',
       '  function handleEncodedChunk(chunk, metadata) {\n    fixtureCadence.chunks++;');
     replaceOnce('    markVideoChunkEncoded(payloadSize);',
@@ -1754,6 +1758,8 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
         t.diagnostic('Real Chrome callback counterfactual: '+JSON.stringify({player:i+1,speed,
           observations:observations.length,actualEncoded:counters.encoded,replays}));
         assert.equal(counters.attempts+counters.unavailable+counters.seeking,counters.callbacks);
+        assert.equal(counters.framesCreated,counters.encoded,"only accepted callbacks allocate pictures");
+        assert.equal(counters.framesClosed,counters.framesCreated,"all owned pictures closed");
         assert.equal(counters.encoded+counters.ad+counters.encoderUnavailable+counters.queue+
           counters.stale+counters.burst+counters.early,counters.attempts);
       }

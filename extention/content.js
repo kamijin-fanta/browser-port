@@ -2542,11 +2542,9 @@ if (!window.__BrowserPort_listener) {
     callbackSeekCompleted = false;
     callbackClockIsMedia = usesMediaTime;
 
-    const frame = new VideoFrame(videoElement, { timestamp: timestampUs });
     // A callback mediaTime advances with playbackRate; the real encoder
     // budget is per wall second. Preserve media PTS but pace by callback now.
-    encodeVideoFrame(frame, timestampUs, Math.round(now * 1000));
-    frame.close();
+    encodeVideoFrame(null, timestampUs, Math.round(now * 1000));
 
     scheduleVideoFrame();
   }
@@ -2558,7 +2556,7 @@ if (!window.__BrowserPort_listener) {
 
     let timestampUs = forcedTimestampUs;
     if (!Number.isFinite(timestampUs)) {
-      timestampUs = Number.isFinite(frame.timestamp)
+      timestampUs = Number.isFinite(frame?.timestamp)
         ? frame.timestamp
         : Math.round(performance.now() * 1000);
     }
@@ -2591,6 +2589,12 @@ if (!window.__BrowserPort_listener) {
       || burstGap
       || cadenceUs + earlyUs < nextEncodeTimestampUs)) return;
 
+    // The DOM callback has no frame yet. Avoid creating a native picture
+    // for an ad, backed-up encoder, duplicate PTS or off-cadence callback.
+    // A TrackProcessor frame already exists and belongs to its reader.
+    const ownsFrame = frame === null;
+    const inputFrame = frame ?? new VideoFrame(videoElement, { timestamp: timestampUs });
+
     // Keep the user-selected frame interval as an upper bound, but also
     // cap elapsed time. A 5 fps source with the default 120-frame GOP
     // would otherwise take up to 24 s to join, longer than a scoped watch.
@@ -2599,7 +2603,11 @@ if (!window.__BrowserPort_listener) {
     const keyFrame = forceNextKeyframe || lastKeyframeAtMs === null
       || framesSinceKeyframe >= ENCODE.keyframeInterval
       || nowMs - lastKeyframeAtMs >= MAX_KEYFRAME_GAP_MS;
-    encoder.encode(frame, { keyFrame });
+    try {
+      encoder.encode(inputFrame, { keyFrame });
+    } finally {
+      if (ownsFrame) inputFrame.close();
+    }
     forceNextKeyframe = false;
     if (keyFrame) {
       lastKeyframeAtMs = nowMs;
