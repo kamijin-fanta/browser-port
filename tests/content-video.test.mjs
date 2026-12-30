@@ -10,7 +10,8 @@ assert.ok(source.endsWith(entry));
 function fixture() {
   const accepted = [];
   const created = [], closed = [];
-  let failEncode = false;
+  const callbacks = [], cancelled = [], timeouts = [], clearedTimers = [];
+  let failEncode = false, failRegister = false;
   let clockMs = 0;
   class Frame {
     constructor(_video, { timestamp }) { this.timestamp = timestamp; created.push(this); }
@@ -25,8 +26,13 @@ function fixture() {
     VideoFrame: Frame,
     WebSocket: { OPEN: 1 },
     performance: { now: () => clockMs },
-    setTimeout: () => 1,
-    clearTimeout() {},
+    setTimeout: fn => { timeouts.push(fn); return timeouts.length; },
+    clearTimeout: id => { clearedTimers.push(id); },
+    requestFrame: fn => {
+      if (failRegister) throw new Error("callback registration failed");
+      callbacks.push(fn); return callbacks.length;
+    },
+    cancelFrame: id => { cancelled.push(id); },
     accepted: (pts, key) => {
       if (failEncode) throw new Error("encoder failed");
       accepted.push([pts, key]);
@@ -35,7 +41,7 @@ function fixture() {
   const inject = `
   ENCODE.targetFps = 30;
   videoElement = { paused: false, playbackRate: 1, currentTime: 0, seeking: false,
-    requestVideoFrameCallback: () => 1 };
+    requestVideoFrameCallback: requestFrame, cancelVideoFrameCallback: cancelFrame };
   encoder = { state: 'configured', encodeQueueSize: 0,
     encode: (frame, flags) => accepted(frame.timestamp, flags.keyFrame) };
   globalThis.video = {
@@ -48,11 +54,22 @@ function fixture() {
     markSent: bytes => markVideoChunkEncoded(bytes),
     stats: capturing => buildStreamStats(capturing),
     resetMetrics: () => resetMetricsWindow(),
+    schedule: () => scheduleVideoFrame(),
+    cancel: () => cancelScheduledVideoFrame(),
+    pending: () => frameCallbackHandle !== null,
+    useTimer: () => { delete videoElement.requestVideoFrameCallback; },
+    replace: kind => {
+      if (kind === 'video') videoElement = {...videoElement};
+      if (kind === 'encoder') encoder = {...encoder};
+      if (kind === 'capture') currentCaptureId = 'capture-new';
+      if (kind === 'media') controlMediaId = 'media-new';
+    },
   };
 }`;
   runInNewContext(source.slice(0, -entry.length) + inject, ctx);
-  return { ...ctx.video, accepted, created, closed,
-    failEncode: value => { failEncode = value; }, clock: ms => { clockMs = ms; } };
+  return { ...ctx.video, accepted, created, closed, callbacks, cancelled, timeouts, clearedTimers,
+    failEncode: value => { failEncode = value; }, failRegister: value => { failRegister = value; },
+    clock: ms => { clockMs = ms; } };
 }
 
 test('callback clock restarts on a natural wrap without changing the other player', () => {
@@ -752,4 +769,69 @@ test('decoder config preserves the exact BufferSource slice and reconnect snapsh
     ['AQID','picture','AQID','AQID','picture']);
   assert.equal(a.sent[3].codedWidth,1280);
   assert.equal(a.sent[3].codedHeight,720);
+});
+
+test('only the current scheduled DOM callback can encode or schedule another picture',()=>{
+  for(const kind of ['video','encoder','capture','media']){
+    const a=fixture(), b=fixture();
+    a.schedule(); a.schedule(); b.schedule();
+    assert.equal(a.callbacks.length,1,'one pending callback per deck');
+    a.replace(kind); a.schedule();
+    assert.deepEqual(a.cancelled,[1]);
+    assert.equal(a.callbacks.length,2);
+    a.callbacks[0](99000,{mediaTime:99});
+    assert.equal(a.callbacks.length,2,'late old callback cannot create another pending callback');
+    assert.equal(a.created.length,0,'old metadata must not reach the new encoder');
+    b.callbacks[0](1000,{mediaTime:1});
+    a.callbacks[1](2000,{mediaTime:2});
+    assert.deepEqual(a.accepted,[[2_000_000,true]]);
+    assert.deepEqual(b.accepted,[[1_000_000,true]]);
+    assert.equal(a.callbacks.length,3);
+    a.callbacks[1](100000,{mediaTime:100});
+    assert.equal(a.callbacks.length,3,'consumed callback is also fenced');
+    assert.equal(a.accepted.length,1);
+    a.cancel();
+    a.callbacks[2](2040,{mediaTime:2.04});
+    assert.equal(a.pending(),false);
+    assert.equal(a.accepted.length,1);
+  }
+});
+
+test('a callback that throws releases its pending slot for later recovery',()=>{
+  const a=fixture();
+  a.schedule();
+  a.failEncode(true);
+  assert.throws(()=>a.callbacks[0](0,{mediaTime:0}),/encoder failed/);
+  assert.equal(a.pending(),false);
+  assert.deepEqual(a.closed,a.created);
+  a.failEncode(false);
+  a.schedule();
+  a.callbacks[1](40,{mediaTime:.04});
+  assert.deepEqual(a.accepted,[[40_000,true]]);
+  assert.equal(a.pending(),true);
+});
+
+test('timer fallback queues one picture and ignores a cancelled timer from a previous media scope',()=>{
+  const a=fixture(); a.useTimer();
+  a.schedule(); a.schedule();
+  assert.equal(a.timeouts.length,1);
+  a.replace('media'); a.schedule();
+  assert.deepEqual(a.clearedTimers,[1]);
+  a.clock(500); a.timeouts[0]();
+  assert.equal(a.created.length,0);
+  a.clock(1000); a.timeouts[1]();
+  assert.deepEqual(a.accepted,[[1_000_000,true]]);
+  assert.equal(a.timeouts.length,3);
+  a.cancel(); a.timeouts[2]();
+  assert.equal(a.accepted.length,1);
+  assert.equal(a.pending(),false);
+});
+
+test('failed DOM callback registration does not block a subsequent schedule',()=>{
+  const a=fixture(); a.failRegister(true);
+  assert.throws(()=>a.schedule(),/callback registration failed/);
+  assert.equal(a.pending(),false);
+  a.failRegister(false);
+  a.schedule(); a.callbacks[0](0,{mediaTime:0});
+  assert.deepEqual(a.accepted,[[0,true]]);
 });

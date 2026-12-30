@@ -371,11 +371,7 @@ if (!window.__BrowserPort_listener) {
       // Only the video encoder needs a new configuration. Keep both
       // tracks and the established audio source, while fencing late chunks.
       stopTrackProcessor();
-      if (frameCallbackHandle !== null) {
-        if (typeof videoElement.cancelVideoFrameCallback === 'function') videoElement.cancelVideoFrameCallback(frameCallbackHandle);
-        else clearTimeout(frameCallbackHandle);
-        frameCallbackHandle = null;
-      }
+      cancelScheduledVideoFrame();
       const oldEncoder = encoder;
       encoder = null;
       oldEncoder.close();
@@ -623,11 +619,7 @@ if (!window.__BrowserPort_listener) {
           clearTimeout(audioFallbackTimer);
           audioFallbackTimer = null;
         }
-        if (frameCallbackHandle !== null) {
-          if (typeof video.cancelVideoFrameCallback === 'function') video.cancelVideoFrameCallback(frameCallbackHandle);
-          else clearTimeout(frameCallbackHandle);
-          frameCallbackHandle = null;
-        }
+        cancelScheduledVideoFrame();
         const old = encoder;
         encoder = null;
         if (old && old.state !== 'closed') old.close();
@@ -2481,13 +2473,50 @@ if (!window.__BrowserPort_listener) {
     }, 1500);
   }
 
-  function scheduleVideoFrame() {
-    if (!videoElement) return;
-    if (typeof videoElement.requestVideoFrameCallback === 'function') {
-      frameCallbackHandle = videoElement.requestVideoFrameCallback(onVideoFrame);
+  function cancelScheduledVideoFrame() {
+    const pending = frameCallbackHandle;
+    if (!pending) return;
+    frameCallbackHandle = null;
+    if (pending.videoCallback) {
+      pending.video.cancelVideoFrameCallback?.(pending.id);
     } else {
-      frameCallbackHandle = setTimeout(() => onVideoFrame(performance.now(), {}),
-        1000 / ENCODE.targetFps);
+      clearTimeout(pending.id);
+    }
+  }
+
+  function scheduleVideoFrame() {
+    const video = videoElement;
+    const instance = encoder;
+    const capture = currentCaptureId;
+    const media = controlMediaId;
+    if (!video || !instance || instance.state !== 'configured') return;
+    const active = frameCallbackHandle;
+    if (active?.video === video && active.instance === instance
+      && active.capture === capture && active.media === media) return;
+    cancelScheduledVideoFrame();
+
+    const pending = {
+      video, instance, capture, media,
+      videoCallback: typeof video.requestVideoFrameCallback === 'function',
+      id: null,
+    };
+    frameCallbackHandle = pending;
+    const invoke = (now, metadata) => {
+      // Cancellation is not a source identity check: a queued callback may
+      // be delivered late. Do not let its old mediaTime reach the new encoder.
+      if (frameCallbackHandle !== pending) return;
+      frameCallbackHandle = null;
+      if (videoElement !== video || encoder !== instance || currentCaptureId !== capture
+        || controlMediaId !== media || instance.state !== 'configured') return;
+      onVideoFrame(now, metadata);
+    };
+    try {
+      pending.id = pending.videoCallback
+        ? video.requestVideoFrameCallback(invoke)
+        : setTimeout(() => invoke(performance.now(), {}), 1000 / ENCODE.targetFps);
+    } catch (err) {
+      if (frameCallbackHandle === pending) frameCallbackHandle = null;
+      throw err;
     }
   }
 
@@ -2929,14 +2958,7 @@ if (!window.__BrowserPort_listener) {
     stopTrackProcessor();
     stopAudioCapture();
 
-    if (videoElement && frameCallbackHandle !== null) {
-      if (typeof videoElement.cancelVideoFrameCallback === 'function') {
-        videoElement.cancelVideoFrameCallback(frameCallbackHandle);
-      } else {
-        clearTimeout(frameCallbackHandle);
-      }
-      frameCallbackHandle = null;
-    }
+    cancelScheduledVideoFrame();
 
     retireVideoSource();
     if (encoder) {
