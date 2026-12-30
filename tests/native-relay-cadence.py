@@ -61,7 +61,22 @@ def publisher(port, player, fps, count, length, ready, go, done, results, start)
                 {"type": "hello", "role": "browser-port-extension", "protocolVersion": 1}
             )
         )
-        assert json.loads(ws.recv(timeout=3))["type"] == "hello-ack"
+        # Another extension can broadcast stats between registration and
+        # the hello acknowledgement. Only ignore that known read-only
+        # status, never an error or unexpected handshake response.
+        deadline = time.monotonic() + 3
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("publisher hello acknowledgement timed out")
+            reply = json.loads(ws.recv(timeout=remaining))
+            if reply.get("type") == "hello-ack":
+                assert reply.get("role") == "browser-port-extension"
+                assert reply.get("protocolVersion") == 1
+                break
+            assert (reply.get("type"), reply.get("event")) == (
+                "status", "browser-port-stats"
+            ), f"unexpected publisher handshake response: {reply}"
         ws.send(
             json.dumps(
                 {

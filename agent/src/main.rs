@@ -1789,18 +1789,18 @@ async fn handle_binary_message(
             binary_info.payload_len,
         );
     }
-    if binary_info.msg_type == MSG_TYPE_VIDEO
+    let scoped_video_sent = if binary_info.msg_type == MSG_TYPE_VIDEO
         && payload
             .get(1..4)
             .is_some_and(|hdr| hdr[0] == 1 && hdr[1] <= 1 && hdr[2] == 0)
         && payload.len() == 20 + binary_info.payload_len
     {
         let sources = Arc::clone(&state.read().await.video_sources);
-        sources
-            .read()
-            .await
-            .send(binary_info.player_id, conn_id, payload);
-    }
+        let registry = sources.read().await;
+        registry.send(binary_info.player_id, conn_id, payload)
+    } else {
+        false
+    };
     if binary_info.msg_type == MSG_TYPE_AUDIO {
         let sources = state.read().await.audio_sources.clone();
         sources
@@ -1811,6 +1811,13 @@ async fn handle_binary_message(
     // Tungstenite already owns immutable message bytes. Both the scoped
     // watcher and legacy fan-out can retain the same validated allocation.
     broadcast_to_clients(state, Message::Binary(payload.clone())).await;
+    // A publisher can have several complete WebSocket messages ready after
+    // a scheduling stall. Yield only after a real scoped video enqueue, and
+    // after releasing registry guards, so the Watch gets a chance to drain
+    // its existing bounded queue. A genuinely lagged receiver still ends.
+    if scoped_video_sent {
+        tokio::task::yield_now().await;
+    }
 }
 
 fn parse_binary_info(payload: &[u8]) -> Option<BinaryInfo> {

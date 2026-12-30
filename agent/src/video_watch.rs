@@ -452,9 +452,9 @@ impl Registry {
         }
     }
 
-    pub(crate) fn send(&self, player: u32, owner: ConnId, payload: &Bytes) {
+    pub(crate) fn send(&self, player: u32, owner: ConnId, payload: &Bytes) -> bool {
         let Some(source) = index(player).and_then(|i| self.players[i].as_ref()) else {
-            return;
+            return false;
         };
         if source.owner == owner
             && source.frames.receiver_count() != 0
@@ -468,11 +468,15 @@ impl Registry {
                 }
                 now
             });
-            let _ = source.frames.send(VideoFrame {
-                payload: payload.clone(),
-                enqueued,
-            });
+            return source
+                .frames
+                .send(VideoFrame {
+                    payload: payload.clone(),
+                    enqueued,
+                })
+                .is_ok();
         }
+        false
     }
 
     pub(super) fn list(&self) -> Vec<Value> {
@@ -982,12 +986,14 @@ mod tests {
         let mut registry = Registry::default();
         registry.start(1, 10, "A");
         registry.start(2, 20, "B");
+        assert!(!registry.send(1, 10, &Bytes::from_static(b"no watcher")));
+        assert!(!registry.send(0, 10, &Bytes::from_static(b"invalid player")));
         let mut a = registry.select(1, "1").unwrap();
         let mut a_second = registry.select(1, "1").unwrap();
         let mut b = registry.select(2, "2").unwrap();
         let payload = Bytes::from(vec![0x35; 256 * 1024]);
         let address = payload.as_ptr();
-        registry.send(1, 10, &payload);
+        assert!(registry.send(1, 10, &payload));
         drop(payload);
         let first = a.next().await.unwrap();
         let second = a_second.next().await.unwrap();
@@ -995,7 +1001,7 @@ mod tests {
         assert_eq!(second.as_ptr(), address);
         assert_eq!(first, second);
         assert!(b.frames.is_empty());
-        registry.send(1, 20, &Bytes::from_static(b"wrong owner"));
+        assert!(!registry.send(1, 20, &Bytes::from_static(b"wrong owner")));
         assert!(a.frames.is_empty());
         registry.send(1, 10, &first);
         registry.start(1, 10, "replacement");

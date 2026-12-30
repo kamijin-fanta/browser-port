@@ -68,3 +68,36 @@ local transport, but do **not** establish a guaranteed speedup or reliable
 60 FPS. A separate 20 FPS, 8 Mbps, two-second control delivered all 40
 packets per deck. No real Chrome, decoding or displayed frame rate was
 measured in this comparison.
+
+## Scoped relay scheduler fairness (Linux, 2026-12-30)
+
+Further comparison used optimized release binaries with the previous
+loopback TCP_NODELAY change present in both. The candidate yields to the
+async scheduler **only after a successful scoped video enqueue** and after
+releasing registry guards and finishing legacy fan-out. This gives ready
+Watch tasks an opportunity to drain existing bounded queues when a
+publisher has several complete messages buffered after a scheduling
+stall. It does not enlarge the four-frame queue, drop a compressed frame,
+change the media timestamp, delay source retirement, or relax permission,
+freshness, and lag handling.
+
+Four alternating 4-second trials per binary and bitrate, using the same
+two independent producers and two Watch receivers at nominal 60 FPS:
+
+| Per-deck bitrate | Build | Complete A+B runs | Received / sent packets | Median of lane p95 latency |
+|---|---|---:|---:|---:|
+| 8 Mbps | TCP_NODELAY only | 0/4 | 972 / 1920 | 7.74 ms |
+| 8 Mbps | scoped scheduler yield | 4/4 | 1920 / 1920 | 12.12 ms |
+| 30 Mbps | TCP_NODELAY only | 4/4 | 1920 / 1920 | 6.17 ms |
+| 30 Mbps | scoped scheduler yield | 4/4 | 1920 / 1920 | 6.47 ms |
+
+The 8 Mbps previous runs ended early on subscriber lag; latency measured
+only on received frames cannot be interpreted as a lower latency for an
+equally long successful stream. The median maximum producer gaps were
+77.05 / 35.15 ms at 8 Mbps and 29.12 / 42.99 ms at 30 Mbps; thus timing
+varies even between alternating runs. The measurements support the
+scoped yield's delivery robustness under this observed workload, not a
+universal speedup or actual capture/decoder/Program FPS guarantee. The
+benchmark's initial publisher handshake also handles a concurrently
+broadcast read-only stats message before its expected hello acknowledgement;
+errors, unexpected messages, and post-bind loss still fail the run.
