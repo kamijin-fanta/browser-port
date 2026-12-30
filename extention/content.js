@@ -2345,7 +2345,11 @@ if (!window.__BrowserPort_listener) {
     const crossing = first.exactChromeGeometry && priorResidual < -first.strict
       && priorResidual >= -first.bound && first.intervalError > first.bound
       && first.intervalError <= first.pairBound && Math.abs(first.residualUs) <= first.strict;
-    if ((!crossing && first.residualUs <= first.bound)
+    // Conversely the positive interval may exceed the bound while the
+    // residual stays just inside it after a small negative prior residual.
+    // That packet still fails the single-step test: require the same actual
+    // confirming pair, not a wider single-step or cumulative allowance.
+    if ((!crossing && first.residualUs <= first.bound && first.intervalError <= first.bound)
       || !trackClockPairCurrent(scope, c, audioTrackReader, audioTrackProcessor)) return false;
     const extended = !crossing
       && (first.intervalError > first.pairBound || first.residualUs > first.pairBound);

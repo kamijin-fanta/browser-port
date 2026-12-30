@@ -987,3 +987,49 @@ test('same-element media replacement retires scoped PCM until a new capture is b
   f.packet();
   assert.equal(f.count.filter(m => m.type === 'audio-source-v1' && m.state === 'start').length, 1);
 });
+
+test('a late interval just outside the bound while residual remains inside needs a real confirming packet', () => {
+  // Chrome candidate 3 A: prior -0.201ms residual, +5.167ms
+  // interval, +4.966ms residual, then -5.033ms interval and
+  // -0.068ms residual. Independent fixture PCM had zero gap.
+  const rate=48000,frames=1024,step=frames*1e6/rate;
+  const start=()=>{
+    const f=scopedFixture();f.enable();f.trackClockFixture();f.trackDiscards(7);
+    f.packet(rate,frames,1_000_000);
+    f.tab.currentTime=8+frames/rate;f.packet(rate,frames,1_021_133);
+    return f;
+  };
+  const emit=(f,i,t)=>{f.tab.currentTime=8+i*frames/rate;f.packet(rate,frames,t,i);};
+  const late=1_047_633,returned=1_063_933;
+  const pcm=f=>f.count.filter(m=>m.type==='pcm');
+  const watch=f=>f.count.filter(m=>m.state==='start'||m.state==='stop').map(m=>m.state);
+  const good=start();emit(good,2,late);
+  assert.deepEqual(watch(good),['start']);
+  assert.equal(pcm(good).length,2,'no provisional PCM');
+  good.tick(16.3);emit(good,3,returned);
+  assert.deepEqual(watch(good),['start']);
+  assert.deepEqual(pcm(good).map(m=>m.positionUs),Array.from({length:4},(_,i)=>Math.round(8e6+i*step)));
+  assert.deepEqual(pcm(good).map(m=>m.firstSample),[0,0,2,3]);
+  emit(good,4,1_085_333);
+  good.tick(100);good.runTimers();
+  assert.equal(pcm(good).length,5);
+  assert.deepEqual(watch(good),['start']);
+  for(const [name,alter,next] of [
+    ['no compensating return',()=>{},1_068_966],
+    ['whole buffer gap',()=>{},1_090_299],
+    ['duplicate',()=>{},late],
+    ['discard increase',f=>f.updateTrackDiscards(8),returned],
+    ['unknown discards',f=>f.updateTrackDiscards(undefined),returned],
+    ['reader replacement',f=>f.replaceReader(),returned],
+    ['expired pair',f=>f.tick(100),returned],
+  ]){
+    const f=start();emit(f,2,late);
+    assert.equal(pcm(f).length,2,name);
+    alter(f);emit(f,3,next);
+    assert.deepEqual(watch(f),['start','stop'],name);
+    assert.deepEqual(states(f.count).slice(-2),['stop','pcm'],name);
+  }
+  const timed=start();emit(timed,2,late);timed.tick(100);timed.runTimers();
+  assert.deepEqual(watch(timed),['start','stop']);
+  assert.equal(pcm(timed).length,2);
+});
