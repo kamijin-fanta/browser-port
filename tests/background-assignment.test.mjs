@@ -13,7 +13,7 @@ const page = id => 'https://video.example/watch/' + id;
 const activeTab = id => ({ id, url: page(id), status: 'complete', windowId: id + 100 });
 const tick = () => new Promise(setImmediate);
 
-function fixture({ nativeAddress = null, grantTimers = false, forceLegacyBase64 = false } = {}) {
+function fixture({ nativeAddress = null, grantTimers = false, assignmentTimeouts = false, forceLegacyBase64 = false } = {}) {
   let listener, update, remove, connect, selected = activeTab(11), legacyDecodes=0;
   const calls = [], diagnostics = [];
   const sockets = [];
@@ -35,10 +35,13 @@ function fixture({ nativeAddress = null, grantTimers = false, forceLegacyBase64 
   }
   const ctx = {
     console: { log() {}, warn() {}, debug:(...args)=>diagnostics.push(args) },
-    crypto: { randomUUID }, URL, atob: value => { legacyDecodes++; return atob(value); },
+    crypto: { randomUUID }, URL, performance, atob: value => { legacyDecodes++; return atob(value); },
     setInterval() {},
-    setTimeout(fn, ms) { if (grantTimers && ms <= 150) return setTimeout(fn, ms); },
-    clearTimeout(timer) { if (grantTimers) clearTimeout(timer); },
+    setTimeout(fn, ms) {
+      if (assignmentTimeouts && ms >= 1000) return setTimeout(fn, 25);
+      if (grantTimers && ms <= 150) return setTimeout(fn, ms);
+    },
+    clearTimeout(timer) { if (grantTimers || assignmentTimeouts) clearTimeout(timer); },
     WebSocket: nativeAddress ? NativeSocket : Socket,
     chrome: {
       storage: { local: { async get() { return nativeAddress ? { browserPortSettings: { wsUrl: nativeAddress, extensionRelay: true } } : {}; }, async set() {} } },
@@ -48,7 +51,7 @@ function fixture({ nativeAddress = null, grantTimers = false, forceLegacyBase64 
         onMessage: { addListener(fn) { listener = fn; } },
       },
       tabs: {
-        query: async () => [selected],
+        query: async () => hook.query?.() ?? [selected],
         async get(tabId) {
           calls.push(['get-tab', tabId]);
           return hook.getTab?.(tabId) ?? activeTab(tabId);
@@ -64,7 +67,8 @@ function fixture({ nativeAddress = null, grantTimers = false, forceLegacyBase64 
         onUpdated: { addListener(fn) { update = fn; } },
         async sendMessage(tabId, message, target) {
           calls.push([message.type, tabId, target?.documentId, message.captureId]);
-          return hook.message?.(tabId, message, target) ?? { ok: true, mediaId: 'media-' + tabId };
+          return hook.message?.(tabId, message, target) ?? { ok: true, mediaId: 'media-' + tabId,
+            ...(message.type === 'PREPARE_CAPTURE' ? {captureDeadlineMs: message.captureDeadlineMs} : {}) };
         },
       },
       windows: {
@@ -282,6 +286,97 @@ test('a permission or readiness failure preserves both old captures', async () =
     assert.equal(state[2].tabId, 12);
     assert.deepEqual(f.calls.filter(([type, id]) => type === 'STOP_CAPTURE' && id !== 13), []);
   }
+});
+
+test('a stalled handoff API settles without replacing another deck or accepting a late reply', { timeout: 2000 }, async () => {
+  for (const stage of ['query', 'inject', 'PREPARE_CAPTURE', 'START_CAPTURE']) {
+    const f = await seeded({assignmentTimeouts: true});
+    const old = JSON.parse(JSON.stringify(await f.assignments()));
+    let release;
+    const delayed = () => new Promise(resolve => {release = resolve;});
+    if (stage === 'query') f.hook.query = delayed;
+    else if (stage === 'inject') f.hook.inject = delayed;
+    else f.hook.message = (_id,m) => m.type === stage ? delayed() : undefined;
+    const attempt = await f.assign(13, 1);
+    assert.equal(attempt.success, false, stage);
+    assert.ok(release, stage);
+    assert.deepEqual(JSON.parse(JSON.stringify(await f.assignments())), old, stage);
+    assert.equal(f.calls.filter(([type])=>type === 'START_CAPTURE').length, stage === 'START_CAPTURE' ? 1 : 0, stage);
+    assert.equal(f.calls.filter(([type,id])=>type==='STOP_CAPTURE' && id!==13).length,0, stage);
+    delete f.hook.query;delete f.hook.inject;delete f.hook.message;
+    f.select(14);
+    assert.equal((await f.assign(14,3)).success,true,stage);
+    release({ok:true,mediaId:'late'});
+    await tick();
+    const rows=await f.assignments();
+    assert.equal(rows[1].captureId,old[1].captureId,stage);
+    assert.equal(rows[2].captureId,old[2].captureId,stage);
+    assert.equal(rows[3].tabId,14,stage);
+  }
+});
+
+test('an old content script cannot acknowledge deadline support or start an assignment', async () => {
+  const f=await seeded();
+  f.hook.message=(_id,m)=>m.type==='PREPARE_CAPTURE'?{ok:true}:undefined;
+  assert.equal((await f.assign(13,1)).success,false);
+  assert.ok(!f.calls.some(([type])=>type==='START_CAPTURE'));
+  assert.equal((await f.assignments())[1].tabId,11);
+});
+
+test('ambiguous same-document replacement retires only the affected old assignment', {timeout:2000},async()=>{
+  const f=await relaySeeded({assignmentTimeouts:true});
+  const old=await f.assignments();
+  const a=f.openPort(old[1]), b=f.openPort(old[2]);
+  let candidate,release;
+  f.select(11);
+  f.hook.message=(id,m,dst)=>{
+    if(m.type==='START_CAPTURE'){
+      candidate=f.openPort({tabId:id,documentId:dst.documentId,captureId:m.captureId});
+      return new Promise(resolve=>{release=resolve;});
+    }
+  };
+  const count=f.sockets.length;
+  assert.equal((await f.assign(11,3)).success,false);
+  assert.equal(candidate.disconnected,true);
+  assert.equal(a.disconnected,true);
+  assert.equal(b.disconnected,false);
+  assert.equal(f.sockets.length,count,'candidate must not activate');
+  const rows=await f.assignments();
+  assert.equal(rows[1].tabId,null);
+  assert.equal(rows[3].tabId,null);
+  assert.equal(rows[2].captureId,old[2].captureId);
+  const stops=f.calls.filter(([type])=>type==='STOP_CAPTURE');
+  assert.equal(stops.length,2);
+  assert.ok(stops.every(([,id,doc])=>id===11&&doc==='doc-11'));
+  release({ok:true,mediaId:'late'});
+  await tick();
+  assert.equal((await f.assignments())[3].tabId,null);
+  assert.equal(f.sockets.length,count);
+});
+
+test('an explicit failure after replacing a capture retires only the named old capture',async()=>{
+  const f=await seeded();
+  const a=(await f.assignments())[1];
+  f.select(11);
+  f.hook.message=(_id,m)=>m.type==='START_CAPTURE'?{ok:false,replacedCaptureId:a.captureId}:undefined;
+  assert.equal((await f.assign(11,3)).success,false);
+  assert.equal((await f.assignments())[1].tabId,null);
+  assert.equal((await f.assignments())[2].tabId,12);
+});
+
+test('a stalled old-document STOP does not hold the new assignment, and reports an unconfirmed stop', {timeout:2000},async()=>{
+  const f=await seeded({assignmentTimeouts:true});
+  let release;
+  f.hook.message=(id,m)=>m.type==='STOP_CAPTURE'&&id===11?new Promise(resolve=>{release=resolve;}):undefined;
+  const r=await f.assign(13,1);
+  assert.equal(r.success,true);
+  assert.equal(typeof r.warning,'string');
+  assert.ok(release);
+  assert.equal((await f.assignments())[1].tabId,13);
+  f.select(14);
+  assert.equal((await f.assign(14,3)).success,true);
+  release({ok:true});await tick();
+  assert.equal((await f.assignments())[3].tabId,14);
 });
 
 test('acknowledged handoff retires only the old targeted document', async () => {

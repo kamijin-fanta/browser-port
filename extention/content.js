@@ -36,6 +36,7 @@ if (!window.__BrowserPort_listener) {
   const STATUS_REPORT_INTERVAL_MS = 1000;
   const RECONNECT_INTERVAL_MS = 1000;
   const CONNECT_TIMEOUT_MS = 5000;
+  const ASSIGN_CAPTURE_WAIT_MS = 8000;
 
   const CHUNK_HEADER_SIZE = 20;
   const CHUNK_TYPE_VIDEO = 1;
@@ -144,27 +145,40 @@ if (!window.__BrowserPort_listener) {
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     switch (message.type) {
       case 'PREPARE_CAPTURE': {
+        const now = Date.now();
+        const deadline = message.captureDeadlineMs;
+        if (!Number.isSafeInteger(deadline) || deadline <= now || deadline > now + ASSIGN_CAPTURE_WAIT_MS) {
+          sendResponse({ ok: false });
+          return false;
+        }
         const video = findVideo();
         preparedCapture = typeof message.captureId === 'string' && captureReady(video)
-          ? { id: message.captureId, video, src: getVideoSrc(video), stream: video.srcObject, page: location.href }
+          ? { id: message.captureId, video, src: getVideoSrc(video), stream: video.srcObject,
+              page: location.href, deadline, monotonicDeadline: performance.now() + (deadline - now) }
           : null;
-        sendResponse({ ok: preparedCapture !== null });
+        sendResponse({ ok: preparedCapture !== null, captureDeadlineMs: deadline });
         return false;
       }
       case 'START_CAPTURE': {
         const review = preparedCapture;
-        if (!review || review.id !== message.captureId) {
+        if (!review || review.id !== message.captureId || review.deadline !== message.captureDeadlineMs) {
           sendResponse({ ok: false });
           return false;
         }
-        // Consume one review even if the selected media has already changed.
+        // Consume one review even if the selected media has already changed
+        // or the worker has already abandoned this exact attempt.
         preparedCapture = null;
+        if (Date.now() >= review.deadline || performance.now() >= review.monotonicDeadline) {
+          sendResponse({ ok: false });
+          return false;
+        }
         const video = findVideo();
         if (!captureReady(video) || video !== review.video || getVideoSrc(video) !== review.src
             || video.srcObject !== review.stream || location.href !== review.page) {
           sendResponse({ ok: false });
           return false;
         }
+        const replacedCaptureId = currentCaptureId;
         captureActive = true;
         applyRuntimeSettings(message.settings);
         cleanup();
@@ -178,7 +192,9 @@ if (!window.__BrowserPort_listener) {
           cleanup();
           currentCaptureId = null;
         }
-        sendResponse({ ok: started, mediaId: started ? controlMediaId : null, ...(started && youtubeAdHold ? { waitingForAd: true } : {}) });
+        sendResponse({ ok: started, mediaId: started ? controlMediaId : null,
+          ...(!started && replacedCaptureId ? { replacedCaptureId } : {}),
+          ...(started && youtubeAdHold ? { waitingForAd: true } : {}) });
         return false;
       }
       case 'NATIVE_PLAYBACK_READY':
@@ -205,7 +221,15 @@ if (!window.__BrowserPort_listener) {
         return false;
       }
       case 'STOP_CAPTURE':
-        if (message.captureId !== currentCaptureId) return false;
+        if (typeof message.captureId !== 'string' || !message.captureId) return false;
+        if (preparedCapture?.id === message.captureId) preparedCapture = null;
+        if (message.captureId !== currentCaptureId) {
+          // An exact cancellation can arrive before START or after retirement.
+          // It is safe to acknowledge an already-inactive ID, without touching
+          // an unrelated active capture or a newer prepare token.
+          sendResponse({ ok: true });
+          return false;
+        }
         captureActive = false;
         currentCaptureId = null;
         cleanup();

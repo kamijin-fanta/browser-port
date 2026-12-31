@@ -29,6 +29,8 @@ function fixture(youtube = false) {
     close() { this.readyState = RelaySocket.CLOSED; }
   }
   let listener, starts = 0, closes = 0, tracksStopped = 0;
+  let wallOffset=0, monotonicOffset=0;
+  const captureDeadlines=new Map();
   const video = {
     readyState: 4, currentSrc: 'a.mp4', srcObject: null,
     closest: () => youtube ? moviePlayer : null,
@@ -48,7 +50,9 @@ function fixture(youtube = false) {
   };
   const track = { stop() { tracksStopped++; } };
   const ctx = {
-    video, socket, track, URL, performance, WebSocket: RelaySocket,
+    video, socket, track, URL,
+    Date: {now:()=>Date.now()+wallOffset},
+    performance: {now:()=>performance.now()+monotonicOffset}, WebSocket: RelaySocket,
     console: { log() {}, warn() {}, error() {} },
     setTimeout(fn) { const id = Symbol(); timers.set(id, fn); return id; },
     clearTimeout(id) { timers.delete(id); },
@@ -120,6 +124,10 @@ function fixture(youtube = false) {
     globalThis.adHeld = () => youtubeAdHold;
   }`, ctx);
   const request = (message) => {
+    if (['PREPARE_CAPTURE','START_CAPTURE'].includes(message.type) && !Object.hasOwn(message,'captureDeadlineMs')) {
+      if (message.type==='PREPARE_CAPTURE') captureDeadlines.set(message.captureId,ctx.Date.now()+8000);
+      message={...message,captureDeadlineMs:captureDeadlines.get(message.captureId)};
+    }
     let response;
     listener(message, {}, x => { response = x; });
     return response;
@@ -127,7 +135,8 @@ function fixture(youtube = false) {
   return { ctx, events, messages, frames, delayed, video, request, sockets, timers, intervals, videoTracks,
     observers, classes: value => { classes = value; },
     select: value => { selectedVideo = value; },
-    starts: () => starts, closes: () => closes, tracksStopped: () => tracksStopped };
+    starts: () => starts, closes: () => closes, tracksStopped: () => tracksStopped,
+    advance: (ms,wallMs=ms)=>{monotonicOffset+=ms;wallOffset+=wallMs;} };
 }
 
 test('unrelated video insertions do not retire an assigned current media scope', () => {
@@ -214,6 +223,45 @@ test('restoring a document invalidates its old prepare token and its delayed loa
   assert.equal(start('manual'), false, 'the prepare token is single-use');
 });
 
+
+test('capture start requires an exact, unexpired deadline even if wall time rolls back',()=>{
+  for(const wallMs of [9000,-1000]){
+    const f=fixture();
+    f.ctx.attachCapture('old');f.ctx.instrumentStart();
+    const deadline=f.ctx.Date.now()+8000;
+    const prepare=(id,expires=deadline)=>f.request({type:'PREPARE_CAPTURE',captureId:id,captureDeadlineMs:expires});
+    const start=(id,expires=deadline)=>f.request({type:'START_CAPTURE',captureId:id,playerId:1,captureDeadlineMs:expires});
+    assert.equal(f.request({type:'PREPARE_CAPTURE',captureId:'legacy',captureDeadlineMs:undefined}).ok,false);
+    assert.equal(prepare('too-far',deadline+9000).ok,false);
+    assert.equal(prepare('candidate').captureDeadlineMs,deadline);
+    assert.equal(start('candidate',deadline+1).ok,false,'changed deadline may not consume the valid token');
+    f.advance(9000,wallMs);
+    assert.equal(start('candidate').ok,false,'expired consent withheld');
+    assert.equal(f.starts(),0);
+    assert.equal(f.closes(),0);
+    assert.equal(f.ctx.retained().media,'media-a');
+    const fresh=f.ctx.Date.now()+8000;
+    assert.equal(prepare('fresh',fresh).ok,true);
+    assert.equal(start('fresh',fresh).ok,true);
+    assert.equal(f.starts(),1);
+  }
+});
+
+test('STOP cancels only the exact prepared token and a late START cannot replace the live source',()=>{
+  const f=fixture();f.ctx.attachCapture('old');f.ctx.instrumentStart();
+  const deadline=f.ctx.Date.now()+8000;
+  const prepare=id=>f.request({type:'PREPARE_CAPTURE',captureId:id,captureDeadlineMs:deadline});
+  const start=id=>f.request({type:'START_CAPTURE',captureId:id,playerId:1,captureDeadlineMs:deadline});
+  assert.equal(prepare('candidate').ok,true);
+  assert.equal(f.request({type:'STOP_CAPTURE',captureId:'candidate'}).ok,true);
+  assert.equal(start('candidate').ok,false);
+  assert.equal(f.starts(),0);
+  assert.equal(f.closes(),0);
+  assert.equal(prepare('fresh').ok,true);
+  assert.equal(f.request({type:'STOP_CAPTURE',captureId:'candidate'}).ok,true);
+  assert.equal(start('fresh').ok,true);
+  assert.equal(f.starts(),1);
+});
 
 test('a retired socket cannot register, report an error or cancel the new handshake timer', () => {
   const f = fixture();

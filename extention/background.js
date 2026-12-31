@@ -364,19 +364,30 @@ async function focusAssignedPlayer({ playerId, tabId, captureId, documentId }) {
 // A combined assignment is a single explicit ordinary-playback consent.
 // Wait for the *initial* capture/media only; never carry the consent over
 // an ad, reconnect with a new media ID, or a tab/document change.
+const ASSIGN_CAPTURE_WAIT_MS = 8000;
+const ASSIGN_STOP_WAIT_MS = 1200;
 const ASSIGN_GRANT_WAIT_MS = 5000;
 const ASSIGN_GRANT_POLL_MS = 100;
 
-async function boundedTabMessage(tabId, message, options, deadline) {
-  const remaining = deadline - Date.now();
-  if (remaining <= 0) return null;
+// A content script or tab API may never settle (suspended renderer,
+// crashed tab, lost reply). Racing an absolute deadline releases the worker
+// lock, but does not cancel a delivered message. Capture start therefore
+// carries a separately enforced deadline and exact single-use prepare token.
+async function boundedOperation(call, deadline, monotonicDeadline = performance.now() + ASSIGN_CAPTURE_WAIT_MS) {
+  const remaining = Math.min(deadline - Date.now(), monotonicDeadline - performance.now());
+  if (remaining <= 0 || remaining > ASSIGN_CAPTURE_WAIT_MS) return null;
   let timer;
   try {
-    return await Promise.race([
-      chrome.tabs.sendMessage(tabId, message, options).catch(() => null),
+    const result = await Promise.race([
+      Promise.resolve().then(call).catch(() => null),
       new Promise(resolve => { timer = setTimeout(() => resolve(null), remaining); }),
     ]);
+    return Date.now() < deadline && performance.now() < monotonicDeadline ? result : null;
   } finally { clearTimeout(timer); }
+}
+
+function boundedTabMessage(tabId, message, options, deadline, monotonicDeadline) {
+  return boundedOperation(() => chrome.tabs.sendMessage(tabId, message, options), deadline, monotonicDeadline);
 }
 
 async function grantInitialAssignment(playerId, assignment, pageUrl, isSelected) {
@@ -387,20 +398,20 @@ async function grantInitialAssignment(playerId, assignment, pageUrl, isSelected)
   const deadline = Date.now() + ASSIGN_GRANT_WAIT_MS;
   const options = { documentId };
   const pin = { captureId, mediaId, pageUrl, initialAssignmentDeadlineMs: deadline };
-  while (Date.now() < deadline && current() && await isSelected()) {
+  while (Date.now() < deadline && current() && await isSelected(deadline)) {
     const ready = await boundedTabMessage(tabId, {
       type: 'NATIVE_PLAYBACK_READY', ...pin,
     }, options, deadline);
     if (!current() || !ready?.current || Date.now() >= deadline) return 'not-granted';
     if (ready.ready) {
-      if (!await isSelected() || !current() || Date.now() >= deadline) return 'not-granted';
+      if (!await isSelected(deadline) || !current() || Date.now() >= deadline) return 'not-granted';
       const assignmentGrantRequest = crypto.randomUUID();
       // Exactly one grant request. A lost reply is not permission to retry.
       const result = await boundedTabMessage(tabId, {
         type: 'GRANT_NATIVE_PLAYBACK', ...pin, assignmentGrantRequest,
         allow: true, allowRate: false, allowLoop: false,
       }, options, deadline);
-      if (result?.ok && current() && await isSelected()) return 'allowed';
+      if (result?.ok && current() && await isSelected(deadline) && current()) return 'allowed';
       // A late revoke must not clear a different, separately reviewed
       // grant. The content script matches this attempt identifier.
       const revoke = await boundedTabMessage(tabId, {
@@ -420,43 +431,67 @@ async function handleAssignPlayer(tabId, playerId, pageUrl, allowLocalPlayback =
   }
   if (pendingAssignment) return { success: false, error: 'Another assignment is being prepared.' };
 
-  const attempt = { tabId, playerId, revision: assignmentRevision };
+  const captureDeadlineMs = Date.now() + ASSIGN_CAPTURE_WAIT_MS;
+  const captureMonotonicDeadline = performance.now() + ASSIGN_CAPTURE_WAIT_MS;
+  const attempt = { tabId, playerId, revision: assignmentRevision, captureDeadlineMs, captureMonotonicDeadline };
   pendingAssignment = attempt;
   let candidate;
   const isCurrent = () => attempt.revision === assignmentRevision;
-  const isSelected = async () => {
-    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    return isCurrent() && tab?.id === tabId && tab.url === pageUrl && tab.status === 'complete';
+  const isSelected = async (deadline, monotonicDeadline) => {
+    const tabs = await boundedOperation(() => chrome.tabs.query({ active: true, currentWindow: true }), deadline, monotonicDeadline);
+    const tab = tabs?.[0];
+    return isCurrent() && Date.now() < deadline && tab?.id === tabId && tab.url === pageUrl && tab.status === 'complete';
   };
 
   try {
-    if (!await isSelected()) return { success: false, error: TAB_CHANGED };
+    if (!await isSelected(captureDeadlineMs, captureMonotonicDeadline)) return { success: false, error: TAB_CHANGED };
     // Preparing a replacement must never start capture or stop another tab.
-    const [injection] = await chrome.scripting.executeScript({
+    const injected = await boundedOperation(() => chrome.scripting.executeScript({
       target: { tabId, frameIds: [0] },
       files: ['content.js'],
-    });
-    if (!injection?.documentId || injection.frameId !== 0 || !await isSelected()) {
+    }), captureDeadlineMs, captureMonotonicDeadline);
+    const injection = injected?.[0];
+    if (!injection?.documentId || injection.frameId !== 0 || !await isSelected(captureDeadlineMs, captureMonotonicDeadline)) {
       return { success: false, error: TAB_CHANGED };
     }
     const documentId = injection.documentId;
     const options = { documentId };
     const captureId = crypto.randomUUID();
-    const ready = await chrome.tabs.sendMessage(tabId, { type: 'PREPARE_CAPTURE', captureId }, options);
-    if (!ready?.ok) return { success: false, error: TAB_UNAVAILABLE };
-    if (!await isSelected()) return { success: false, error: TAB_CHANGED };
+    const ready = await boundedTabMessage(tabId, { type: 'PREPARE_CAPTURE', captureId, captureDeadlineMs }, options, captureDeadlineMs, captureMonotonicDeadline);
+    // A stale content script without deadline support must not receive START.
+    if (!ready?.ok || ready.captureDeadlineMs !== captureDeadlineMs) return { success: false, error: TAB_UNAVAILABLE };
+    if (!await isSelected(captureDeadlineMs, captureMonotonicDeadline)) return { success: false, error: TAB_CHANGED };
 
     candidate = { tabId, documentId, captureId, status: 'capturing', stats: null };
     attempt.candidate = { playerId, tabId, documentId, captureId };
-    const started = await chrome.tabs.sendMessage(tabId, {
+    const started = await boundedTabMessage(tabId, {
       type: 'START_CAPTURE',
       playerId,
       settings: state.settings,
       captureId,
-    }, options);
+      captureDeadlineMs,
+    }, options, captureDeadlineMs, captureMonotonicDeadline);
     if (!started?.ok || !isCurrent()) {
-      await stopAssignment(candidate);
-      return { success: false, error: isCurrent() ? TAB_UNAVAILABLE : TAB_CHANGED };
+      // If START may have run in the same document, its previous capture
+      // cannot be assumed alive. Retire only that exact involved document,
+      // never another tab's deck, and never retry the ambiguous START.
+      const uncertain = [];
+      for (const [id, assignment] of Object.entries(state.assignments)) {
+        if (assignment.tabId === tabId && assignment.documentId === documentId
+          && (started === null || started?.ok || started?.replacedCaptureId === assignment.captureId)) {
+          state.assignments[id] = createIdleAssignment();
+          uncertain.push(assignment);
+        }
+      }
+      // Close the pending identity before waiting for its exact STOP reply;
+      // a reconnect cannot reopen the candidate relay during that wait.
+      attempt.candidate = null;
+      const stopped = await Promise.all([candidate, ...uncertain].map(stopAssignment));
+      return {
+        success: false,
+        error: stopped.every(Boolean) ? (isCurrent() ? TAB_UNAVAILABLE : TAB_CHANGED)
+          : 'Capture start could not be confirmed. Reload the affected tab before assigning it again.',
+      };
     }
 
     candidate.mediaId = typeof started.mediaId === 'string' ? started.mediaId : null;
@@ -474,7 +509,8 @@ async function handleAssignPlayer(tabId, playerId, pageUrl, allowLocalPlayback =
     }
     state.assignments[playerId] = candidate;
     localRelays.get(candidate.captureId)?.activate();
-    await Promise.all(displaced.map(stopAssignment));
+    const displacedStopped = await Promise.all(displaced.map(stopAssignment));
+    const stopWarning = displacedStopped.every(Boolean) ? null : '以前の配信停止を確認できません。必要に応じて以前のタブを再読み込みしてください。';
     // Assignment is complete even if the optional local control grant
     // can't be issued. Report partial success without replacing/renewing
     // the capture, and never retry after the single grant request.
@@ -482,10 +518,11 @@ async function handleAssignPlayer(tabId, playerId, pageUrl, allowLocalPlayback =
       let localPlayback = 'not-granted';
       try { localPlayback = await grantInitialAssignment(playerId, candidate, pageUrl, isSelected); }
       catch { localPlayback = 'unconfirmed'; }
-      return { success: true, localPlayback };
+      return { success: true, localPlayback, ...(stopWarning ? { warning: stopWarning } : {}) };
     }
-    return { success: true };
+    return { success: true, ...(stopWarning ? { warning: stopWarning } : {}) };
   } catch {
+    attempt.candidate = null;
     if (candidate) await stopAssignment(candidate);
     return { success: false, error: isCurrent() ? TAB_UNAVAILABLE : TAB_CHANGED };
   } finally {
@@ -539,14 +576,12 @@ async function controlPlayer({ playerId, tabId, pageUrl, captureId, mediaId, act
 
 async function stopAssignment(assignment) {
   closeLocalRelay(assignment.captureId);
-  try {
-    await chrome.tabs.sendMessage(assignment.tabId, {
-      type: 'STOP_CAPTURE', captureId: assignment.captureId,
-    }, { documentId: assignment.documentId });
-  } catch {
-    // A stopped or navigated-away document may no longer exist. Never
-    // send the stop to a different page that happens to reuse its tab ID.
-  }
+  // A stopped or navigated-away document may no longer exist. Never
+  // send the stop to a different page that happens to reuse its tab ID.
+  const result = await boundedTabMessage(assignment.tabId, {
+    type: 'STOP_CAPTURE', captureId: assignment.captureId,
+  }, { documentId: assignment.documentId }, Date.now() + ASSIGN_STOP_WAIT_MS);
+  return result?.ok === true;
 }
 
 async function handleUnassignPlayer(playerId) {
@@ -557,8 +592,8 @@ async function handleUnassignPlayer(playerId) {
     closeLocalRelay(pendingAssignment?.candidate?.captureId);
   }
   state.assignments[playerId] = createIdleAssignment();
-  if (assignment.tabId !== null) await stopAssignment(assignment);
-  return { success: true };
+  const confirmed = assignment.tabId === null || await stopAssignment(assignment);
+  return { success: true, ...(confirmed ? {} : { warning: '割り当ては解除しましたが、配信停止を確認できません。対象タブを再読み込みしてください。' }) };
 }
 
 async function handleSaveSettings(rawSettings) {
@@ -680,7 +715,9 @@ function relayPlayer(port, captureId) {
   const matches = row => row?.captureId === captureId
     && row.tabId === port.sender.tab.id && row.documentId === port.sender.documentId;
   const pending = pendingAssignment?.candidate;
-  if (pendingAssignment?.revision === assignmentRevision && matches(pending)) return pending.playerId;
+  if (pendingAssignment?.revision === assignmentRevision
+    && Date.now() < pendingAssignment.captureDeadlineMs
+    && performance.now() < pendingAssignment.captureMonotonicDeadline && matches(pending)) return pending.playerId;
   for (const [player, row] of Object.entries(state.assignments)) {
     if (matches(row)) return Number(player);
   }

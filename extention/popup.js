@@ -576,7 +576,10 @@ async function onPlayerClick(playerId, isActive, isCurrentTab, allowLocalPlaybac
     chrome.runtime.sendMessage(
       { type: 'UNASSIGN_PLAYER', playerId },
       (response) => {
-        if (response?.success) refreshState();
+        if (response?.success) {
+          if (assignmentResult && response.warning) assignmentResult.textContent = response.warning;
+          refreshState();
+        }
       },
     );
     return;
@@ -604,9 +607,11 @@ async function onPlayerClick(playerId, isActive, isCurrentTab, allowLocalPlaybac
         : response.localPlayback === 'unconfirmed'
           ? '配信は開始済みです。操作許可は確認できません。下の操作欄から確認してください。'
           : '配信のみ開始しました。操作許可は行われていません。';
+      if (assignmentResult && response.warning) assignmentResult.textContent = [assignmentResult.textContent, response.warning].filter(Boolean).join(' ');
       await refreshState();
     } else {
       if (assignmentResult) assignmentResult.textContent = response?.error || '割り当てに失敗しました';
+      await refreshState();
     }
   } catch {
     if (assignmentResult) assignmentResult.textContent = '割り当てを確認できませんでした。';
