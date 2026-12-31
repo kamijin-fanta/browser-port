@@ -1090,3 +1090,69 @@ test('a late interval just outside the bound while residual remains inside needs
   assert.deepEqual(watch(timed),['start','stop']);
   assert.equal(pcm(timed).length,2);
 });
+
+test('fixed cumulative cap can retain a larger adjacent excursion only from ordinary negative clock bias', () => {
+  // Actual Chrome 160 CI 52984754267, A while opening an unassigned candidate:
+  // residual -0.935ms, late interval +9.167ms -> residual +8.232ms,
+  // next interval -9.033ms -> residual -0.801ms. Independent fixture
+  // waveform matched both packets with zero missing PCM and no discards.
+  const rate=48000,frames=1024,step=frames*1e6/rate;
+  const start=(prior=-935,initialFrames=frames)=>{
+    const f=scopedFixture();f.enable();f.trackClockFixture();f.trackDiscards(7);
+    f.packet(rate,initialFrames,1_000_000);
+    f.tab.currentTime=8+initialFrames/rate;
+    f.packet(rate,frames,Math.round(1e6+initialFrames*1e6/rate+prior));
+    return f;
+  };
+  const emit=(f,i,t,n=frames,r=rate)=>{f.tab.currentTime=8+i*frames/rate;f.packet(r,n,t,i);};
+  const late=1_050_899,returned=1_063_199;
+  const pcm=f=>f.count.filter(m=>m.type==='pcm');
+  const watch=f=>f.count.filter(m=>m.state==='start'||m.state==='stop').map(m=>m.state);
+  const f=start();emit(f,2,late);
+  assert.deepEqual(watch(f),['start']);
+  assert.equal(pcm(f).length,2,'never publish the held packet before proof');
+  f.tick(12.7);emit(f,3,returned);
+  assert.deepEqual(watch(f),['start']);
+  assert.deepEqual(pcm(f).map(m=>m.positionUs),Array.from({length:4},(_,i)=>Math.round(8e6+i*step)));
+  assert.deepEqual(pcm(f).map(m=>m.firstSample),[0,0,2,3]);
+  emit(f,4,1_084_532);f.tick(100);f.runTimers();
+  assert.equal(pcm(f).length,5);assert.deepEqual(watch(f),['start']);
+
+  for(const [name,alter,next,n,r] of [
+    ['no compensating return',()=>{},1_072_232],
+    ['zero instead of the original negative residual',()=>{},1_064_000],
+    ['fixed-anchor drift beyond 500us',()=>{},1_063_700],
+    ['whole buffer lost',()=>{},1_084_532],
+    ['duplicate',()=>{},late],
+    ['backward',()=>{},late-1],
+    ['discard increase',f=>f.updateTrackDiscards(8),returned],
+    ['discard unknown',f=>f.updateTrackDiscards(undefined),returned],
+    ['reader replacement',f=>f.replaceReader(),returned],
+    ['processor replacement',f=>f.trackDiscards(7),returned],
+    ['too late',f=>f.tick(100),returned],
+    ['geometry change',()=>{},returned,1536],
+    ['rate change',()=>{},returned,frames,44100],
+  ]){
+    const f=start();emit(f,2,late);
+    assert.equal(pcm(f).length,2,name);assert.deepEqual(watch(f),['start'],name);
+    alter(f);emit(f,3,next,n,r);
+    assert.deepEqual(watch(f),['start','stop'],name);
+    assert.equal(pcm(f).length,3,name);
+    assert.deepEqual(states(f.count).slice(-2),['stop','pcm'],name);
+  }
+  const timed=start();emit(timed,2,late);timed.tick(100);timed.runTimers();
+  assert.deepEqual(watch(timed),['start','stop']);assert.equal(pcm(timed).length,2);
+  for(const [name,prior,t] of [
+    ['existing cumulative cap exceeded',-935,1_051_201],
+    ['near half-buffer ambiguity',-1800,1_050_900],
+    ['positive previous residual cannot widen adjacent cap',166,1_051_201],
+    ['previous residual outside ordinary +-2ms',-2500,1_050_000],
+  ]){
+    const f=start(prior);emit(f,2,t);
+    assert.deepEqual(watch(f),['start','stop'],name);
+  }
+  const smaller=start(-935,512);
+  smaller.tab.currentTime=8+1536/rate;
+  smaller.packet(rate,frames,Math.round(1e6+1536*1e6/rate+8232));
+  assert.deepEqual(watch(smaller),['start','stop'],'a previous shorter buffer keeps its stricter cap');
+});

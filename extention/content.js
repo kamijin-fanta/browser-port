@@ -2449,10 +2449,22 @@ if (!window.__BrowserPort_listener) {
       && (first.intervalError > first.pairBound || first.residualUs > first.pairBound);
     const limit = extended ? first.extendedPairBound : first.pairBound;
     const anchorTolerance = extended ? 500 : first.strict;
-    if (first.intervalError > limit || first.residualUs > limit
-      || (!crossing && Math.abs(priorResidual) > anchorTolerance)) return false;
+    // The adjacent error can exceed the cumulative cap solely because the
+    // last genuine frame was slightly early. Chrome 160 produced -935us,
+    // +8232us, -801us residuals with +9167/-9033us adjacent errors and
+    // independently verified contiguous PCM (no TrackProcessor discards).
+    // Keep the same 40% cumulative cap; only the exact 1024/48k geometry
+    // with an ordinary negative bias can use a larger *adjacent* interval.
+    // Stay at least 1ms clear of the ambiguous half-buffer boundary and
+    // require the actual next packet to return to that same prior bias.
+    const negativeBiasReturn = extended && first.exactChromeGeometry
+      && priorResidual < -anchorTolerance && priorResidual >= -first.strict
+      && first.intervalError > limit && first.residualUs <= limit
+      && first.intervalError <= first.minStepUs / 2 - 1000;
+    if (first.residualUs > limit || (!negativeBiasReturn
+      && (first.intervalError > limit || (!crossing && Math.abs(priorResidual) > anchorTolerance)))) return false;
     const pending = { scope, c, reader: audioTrackReader, processor: audioTrackProcessor,
-      samples, rate, mediaSec, timestamp, first, extended, crossing, priorResidual,
+      samples, rate, mediaSec, timestamp, first, extended, crossing, negativeBiasReturn, priorResidual,
       deadline: performance.now() + Math.min(100, 2 * first.minStepUs / 1000 + 20) };
     pendingTrackClockPair = pending;
     pending.timer = setTimeout(() => {
@@ -2470,9 +2482,16 @@ if (!window.__BrowserPort_listener) {
     if (!second) return false;
     const limit = pending.extended ? second.extendedPairBound : second.pairBound;
     const anchorTolerance = pending.extended ? 500 : second.strict;
-    if (first.intervalError > limit || first.residualUs > limit
-      || second.intervalError >= -second.strict || -second.intervalError > limit) return false;
-    if (pending.crossing) {
+    if (first.residualUs > limit || second.intervalError >= -second.strict) return false;
+    if (pending.negativeBiasReturn) {
+      // Preserve the existing fixed sample anchor. Unlike an ordinary
+      // extended pair, the accepted pre-excursion residual is nonzero.
+      const adjacentLimit = second.minStepUs / 2 - 1000;
+      if (!second.exactChromeGeometry || first.intervalError > adjacentLimit
+        || -second.intervalError > adjacentLimit || Math.abs(second.residualUs) > second.strict
+        || Math.abs(second.residualUs - pending.priorResidual) > anchorTolerance) return false;
+    } else if (first.intervalError > limit || -second.intervalError > limit) return false;
+    else if (pending.crossing) {
       if (!second.exactChromeGeometry || Math.abs(second.residualUs) > second.bound
         || Math.abs(second.residualUs - pending.priorResidual) > 500) return false;
     } else if (Math.abs(second.residualUs) > anchorTolerance
