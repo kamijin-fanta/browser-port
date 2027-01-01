@@ -25,6 +25,8 @@ const variants=[
   ['deliberate drop', {CLOCK_PROBE:'1',FINGERPRINT_PROBE:'1',DROP_PROBE:'1'}],
   ['canonical waveform', {PAGE_IDENTITY_PROBE:'1',CANONICAL_WAVEFORM_PROBE:'1'}],
   ['handoff waveform', {CROSS_TAB_PROBE:'1',HANDOFF_CLOCK_PROBE:'1'}],
+  ['startup PCM clock', {CLOCK_PROBE:'1',FINGERPRINT_PROBE:'1',STARTUP_PCM_PROBE:'1'}],
+  ['startup PCM handoff', {CROSS_TAB_PROBE:'1',HANDOFF_CLOCK_PROBE:'1',STARTUP_PCM_PROBE:'1'}],
   ...['PAGE_IDENTITY','CROSS_TAB','PAUSE'].map(arm=>[
     'numeric metadata '+arm, {CLOCK_METADATA_PROBE:'1',[arm+'_PROBE']:'1'}
   ])

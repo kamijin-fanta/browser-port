@@ -13,6 +13,7 @@ import { fileURLToPath } from 'node:url';
 import {analyzeFixturePair,locateFixtureFrame} from './pcm-fingerprint.mjs';
 import {stageClockVariant} from './pcm-clock-variant.mjs';
 import {stageClockFaultTrace} from './clock-fault-trace.mjs';
+import {createStartupPcmProbe,stageStartupPcmProbe,analyzeStartupWindow} from './startup-pcm-probe.mjs';
 import {hdContinuousSpool,exportHdReplay} from './hd-continuous-spool.mjs';
 import {assessLoopPair,loopPairReceipt} from './loop-pair-receipt.mjs';
 import {stageWorkletProbe,workletRoute,workletSource,fixedWaveformMeter,waveformFocusSchedule,waveformReceiptReady,waveformWatchOptions} from './worklet-pcm-probe.mjs';
@@ -90,6 +91,8 @@ const negotiatedWaveformProbe=audioProbeSeconds===184||maxWaveformProbe;
 assert.ok(!negotiatedWaveformProbe||(clockProbe&&audioProbePath==='track-waveform'&&longWaveformFocus),
   'negotiated 180/383-second Watch uses only the production track path with focus evidence');
 const fingerprintProbe=process.env.BROWSER_PORT_CHROME_FINGERPRINT_PROBE==='1';
+const startupPcmProbe=process.env.BROWSER_PORT_CHROME_STARTUP_PCM_PROBE==='1';
+assert.ok(!startupPcmProbe||fingerprintProbe||independentWaveformProbe,'startup diagnostics require independent generated references');
 assert.ok(!fingerprintProbe||(clockProbe&&audioProbePath==='default'),'waveform diagnostics use the isolated normal track path');
 const clockVariant=process.env.BROWSER_PORT_CHROME_CLOCK_VARIANT || 'default';
 assert.ok(['default','bounded','strict'].includes(clockVariant));
@@ -498,9 +501,51 @@ async function stageProbeExtension(dir) {
     }
   }
   if(clockMetadataProbe)code=stageClockFaultTrace(code);
+  if(startupPcmProbe)code=stageStartupPcmProbe(code);
   await writeFile(path,code);
   return staged;
 }
+
+test('startup waveform receipt distinguishes continuous PCM from an invalid clock and isolates paths',()=>{
+  function noise(seed){
+    return Float32Array.from({length:8192},()=>{
+      seed^=seed<<13;seed^=seed>>>17;seed^=seed<<5;
+      return (seed>>>0)/0xffffffff*0.5-0.25;
+    });
+  }
+  const reference=noise(17),other=noise(29),receipts=[];
+  const probe=createStartupPcmProbe(row=>receipts.push(row));
+  const track=[{},{}],web=[{},{}];
+  function read(mode,id,i,clock,wall,scoped,ref=reference){
+    probe.observe(mode,id,ref.slice(i*512,(i+1)*512),48000,i*512/48000,clock,wall,scoped,0);
+  }
+  for(let i=0;i<4;i++)read('track',track,i,Math.floor(i/2)*21333,10+i,true);
+  // A different identity cannot be spliced into the same path receipt.
+  read('track',[{},{}],4,42666,14,true,other);
+  for(let i=0;i<8;i++)read('webaudio',web,i,Math.round(i*512*1e6/48000),20+i*11,i>=2);
+  for(let i=0;i<8;i++)read('webaudio',web,i,Math.round(i*512*1e6/48000),1020+i*11,true);
+  read('track',track,5,53333,1200,true);
+  read('webaudio',web,5,53333,1210,true);
+  assert.equal(receipts.length,3);
+  const [start,fallback,settled]=receipts.map(row=>analyzeStartupWindow(reference,other,row));
+  assert.equal(start.matchedFrames,4);
+  assert.equal(start.intervals[0].pcmGapMs,0);
+  assert.ok(start.intervals[0].clockGapMs<-10);
+  assert.equal(fallback.mode,'webaudio');
+  assert.equal(fallback.matchedFrames,8);
+  assert.ok(fallback.intervals.every(row=>row.pcmGapMs===0&&Math.abs(row.clockGapMs)<=0.001));
+  assert.equal(settled.scopedFrames,8);
+  assert.equal(analyzeStartupWindow(other,reference,receipts[0]).matchedFrames,0);
+  const resampled=[];
+  const fallbackProbe=createStartupPcmProbe(row=>resampled.push(row));
+  const id=[{},{}];
+  for(let i=0;i<8;i++)fallbackProbe.observe('webaudio',id,reference.slice(i*512,(i+1)*512),44100,
+    i*512/44100,Math.round(i*512*1e6/44100),i*12,true,null);
+  const result=analyzeStartupWindow({44100:reference},{44100:other},resampled[0]);
+  assert.equal(result.matchedFrames,8);
+  assert.ok(result.intervals.every(row=>row.pcmGapMs===0&&Math.abs(row.clockGapMs)<=0.001));
+  assert.equal(analyzeStartupWindow(reference,other,resampled[0]).matchedFrames,0);
+});
 
 // Exercise the actual staging hook even without a locally available Chrome.
 test('fixture-only capture variant preserves product source and clock guard', {
@@ -541,6 +586,8 @@ test('fixture-only capture variant preserves product source and clock guard', {
   assert.ok(!source.includes('fixtureObserveRead'));
   assert.equal(code.includes('fixtureClockFaultTrace.observe'),clockMetadataProbe);
   assert.ok(!source.includes('fixtureClockFaultTrace'));
+  assert.equal(code.includes('fixtureStartupPcm.observe'),startupPcmProbe);
+  assert.ok(!source.includes('fixtureStartupPcm'));
   execFileSync(process.execPath,['--check',join(staged,'content.js')]);
 });
 
@@ -810,13 +857,15 @@ function fixturePacketMatches(raw,player,reference){
   if(!pcmEvidence(raw,player))return false;
   const packet=Buffer.from(raw), rate=packet.readUInt32LE(20),
     channels=packet.readUInt16LE(24), frames=packet.readUInt16LE(26);
-  if(rate!==48000||channels!==1||frames<512||frames>8192)return false;
+  if(![44100,48000].includes(rate)||channels!==1||frames<512||frames>8192)return false;
+  const decoded=reference instanceof Float32Array?(rate===48000?reference:null):reference?.[rate];
+  if(!(decoded instanceof Float32Array))return false;
   const bytes=Buffer.alloc(Math.ceil(frames/4)*2);
   for(let i=0;i<frames;i+=4)
     bytes.writeInt16LE(Math.round(Math.max(-1,Math.min(0.999969,packet.readFloatLE(28+i*4)))*32768),i/2);
   const timestamp=Number(packet.readBigUInt64LE(8));
-  return !!locateFixtureFrame(reference,{rate,frames,timestamp,
-    position:timestamp/1e6,samples:bytes.toString('base64')});
+  return !!locateFixtureFrame(decoded,{rate,frames,timestamp,
+    position:timestamp/1e6,samples:bytes.toString('base64')},rate);
 }
 test('handoff waveform packet evidence rejects a different deck and a silent packet',()=>{
   const makeReference=seed=>Float32Array.from({length:64000},()=>{
@@ -824,11 +873,12 @@ test('handoff waveform packet evidence rejects a different deck and a silent pac
     return (seed/4294967296-0.5)*0.3;
   });
   const refs=[makeReference(440),makeReference(880)];
-  const start=24000, frames=1024;
-  const makePacket=(reference,player)=>{
+  const frames=1024;
+  const makePacket=(reference,player,rate=48000)=>{
+    const start=Math.floor(rate/8)*4;
     const raw=new ArrayBuffer(28+frames*4), b=Buffer.from(raw);
     b[0]=2;b[1]=1;b.writeUInt32LE(player,4);b.writeBigUInt64LE(500000n,8);
-    b.writeUInt32LE(b.length-20,16);b.writeUInt32LE(48000,20);
+    b.writeUInt32LE(b.length-20,16);b.writeUInt32LE(rate,20);
     b.writeUInt16LE(1,24);b.writeUInt16LE(frames,26);
     for(let i=0;i<frames;i++)b.writeFloatLE(reference[start+i],28+i*4);
     return raw;
@@ -839,6 +889,30 @@ test('handoff waveform packet evidence rejects a different deck and a silent pac
     assert.equal(fixturePacketMatches(packet,i+1,refs[1-i]),false);
   }
   assert.equal(fixturePacketMatches(makePacket(new Float32Array(64000),1),1,refs[0]),false);
+  for(const [i,reference] of refs.entries()){
+    const packet=makePacket(reference,i+1,44100);
+    assert.ok(fixturePacketMatches(packet,i+1,{44100:reference}));
+    assert.equal(fixturePacketMatches(packet,i+1,{44100:refs[1-i]}),false);
+    assert.equal(fixturePacketMatches(packet,i+1,{48000:reference}),false);
+  }
+});
+test('44.1 kHz fixed-reference receipt never reanchors after a repeated buffer',()=>{
+  let seed=11;
+  const reference=Float32Array.from({length:64000},()=>{
+    seed=(Math.imul(seed,1664525)+1013904223)>>>0;
+    return (seed/4294967296-0.5)*0.3;
+  });
+  const meter=fixedWaveformMeter(reference,44100);
+  const start=22048,frames=2048;
+  const packet=(i,source=i)=>({rate:44100,position:(start+i*frames)/44100,
+    samples:reference.slice(start+source*frames,start+(source+1)*frames)});
+  meter.accept(packet(0));meter.accept(packet(1));
+  assert.equal(meter.stats().verified,true);
+  meter.accept(packet(2,1));
+  meter.accept(packet(3));
+  assert.equal(meter.stats().verified,false);
+  assert.equal(meter.stats().failed,1);
+  assert.equal(meter.stats().faults.recoveredRuns,1);
 });
 test('post-retirement observation retains the original anchor only for the immediate same reader frame',()=>{
   const identity=[{}, {}, 'a', 'capture-1',0], mono=new Float32Array(1024);
@@ -963,7 +1037,7 @@ function pcmContinuity(player) {
   };
 }
 
-async function measureFixedAudio(t,address,label,changeFocus,references){
+async function measureFixedAudio(t,address,label,changeFocus,references,rateReferences){
   const taps=[];
   try {
     for(const player of [1,2]){
@@ -976,14 +1050,24 @@ async function measureFixedAudio(t,address,label,changeFocus,references){
     throw err;
   }
   const meters=[pcmContinuity(1),pcmContinuity(2)];
-  const waveformMeters=waveformClockProbe?references.map(fixedWaveformMeter):null;
+  const waveformMeters=waveformClockProbe?references.map(ref=>fixedWaveformMeter(ref)):null;
+  const startupMeters=startupPcmProbe?[null,null]:null;
+  const startupRates=[null,null];
   const toneSeen=[false,false];
   const drain=()=>taps.forEach((tap,i)=>tap.drain().forEach(raw=>{
     meters[i].accept(raw);
-    if(waveformMeters&&raw instanceof ArrayBuffer){
+    if((waveformMeters||startupMeters)&&raw instanceof ArrayBuffer){
       const b=Buffer.from(raw),rate=b.readUInt32LE(20),channels=b.readUInt16LE(24),n=b.readUInt16LE(26);
       const samples=channels===1?Float32Array.from({length:n},(_,k)=>b.readFloatLE(28+4*k)):null;
-      waveformMeters[i].accept({samples,rate,position:Number(b.readBigUInt64LE(8))/1e6});
+      const frame={samples,rate,position:Number(b.readBigUInt64LE(8))/1e6};
+      if(waveformMeters)waveformMeters[i].accept(frame);
+      if(startupMeters){
+        if(startupRates[i]===null){
+          startupRates[i]=rate;
+          if(rateReferences[i]?.[rate])startupMeters[i]=fixedWaveformMeter(rateReferences[i][rate],rate);
+        }
+        startupMeters[i]?.accept(frame);
+      }
     }
     if(!toneSeen[i]){
       const pcm=pcmEvidence(raw,i+1);
@@ -1019,6 +1103,11 @@ async function measureFixedAudio(t,address,label,changeFocus,references){
         &&waveformReceiptReady(result,waveform,audioProbeSeconds,focusEvidence)));
     }else{
       assert.ok(toneSeen.every(Boolean),label+' must contain the expected non-silent PCM on both decks');
+    }
+    if(startupMeters){
+      const evidence=startupMeters.map((m,i)=>({rate:startupRates[i],...m?.stats()}));
+      t.diagnostic(label+' same-rate fixed-reference waveform (diagnostic only): '+JSON.stringify(evidence));
+      t.diagnostic(label+' same-rate waveform ready: '+waveformReceiptReady(result,evidence,audioProbeSeconds,focusEvidence));
     }
     t.diagnostic(label+' '+audioProbeSeconds+'s, fixed generations: '+JSON.stringify(result));
     if([35,67,184,387].includes(audioProbeSeconds)){
@@ -1257,7 +1346,7 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
   assert.ok(manifest.permissions.includes('activeTab'));
   assert.equal(manifest.host_permissions,undefined);
   assert.equal(manifest.content_scripts,undefined);
-  const media={}, fingerprintReference=[];
+  const media={}, fingerprintReference=[], rateReference=[];
   const mediaSeconds=maxWaveformProbe?430:negotiatedWaveformProbe?220:hdCadenceProbe?(hdStress?75:40):(terminalProbe||loopPairProbe||clockProbe&&audioProbeSeconds>17)?120:90;
   for(const [deck,hz] of [['A',440],['B',880],...(crossTabProbe?[['C',660]]:[])]){
     const path=join(dir,deck+'.mp4');
@@ -1275,6 +1364,13 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
       const pcm=new Float32Array(raw.length/4);
       for(let i=0;i<pcm.length;i++)pcm[i]=raw.readFloatLE(i*4);
       fingerprintReference[deck==='A'?0:1]=pcm;
+      if(startupPcmProbe||independentWaveformProbe){
+        const resampled=execFileSync('ffmpeg',['-nostdin','-v','error','-i',path,'-map','0:a:0','-ac','1','-ar','44100','-f','f32le','pipe:1'],{maxBuffer:32*1024*1024,timeout:30000});
+        assert.equal(resampled.length%4,0);
+        const pcm441=new Float32Array(resampled.length/4);
+        for(let i=0;i<pcm441.length;i++)pcm441[i]=resampled.readFloatLE(i*4);
+        rateReference[deck==='A'?0:1]={48000:pcm,44100:pcm441};
+      }
     }
   }
   server=createServer((req,res)=>responseFor(req,res,media));
@@ -1379,6 +1475,13 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
   await observeIndependence(a,'A');
 
   const audioPaths=[[],[]], audioGraph=[[],[]], fingerprintPairs=[[],[]], rejectedPairs=[[],[]], postRetirementPairs=[[],[]], droppedPcm=[[],[]];
+  const startupReceipts=[[],[]];
+  if(startupPcmProbe)t.after(()=>{
+    for(const [i,deck] of ['A','B'].entries()){
+      const summaries=startupReceipts[i].map(row=>analyzeStartupWindow(rateReference[i],rateReference[1-i],row));
+      t.diagnostic('Startup PCM '+deck+' (diagnostic only): '+JSON.stringify(summaries));
+    }
+  });
   function observeAudioPath(page,i){
     if(!clockProbe&&!independentWaveformProbe) return;
     page.on('console',m=>{
@@ -1400,6 +1503,11 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
       if(independentWaveformProbe&&m.text().startsWith(postPrefix)&&postRetirementPairs[i].length<8){
         try{postRetirementPairs[i].push(JSON.parse(m.text().slice(postPrefix.length)));}
         catch{postRetirementPairs[i].push({kind:'unreadable'});}
+      }
+      const startupPrefix='[BrowserPort fixture] Startup PCM ';
+      if(startupPcmProbe&&m.text().startsWith(startupPrefix)&&startupReceipts[i].length<4){
+        try{startupReceipts[i].push(JSON.parse(m.text().slice(startupPrefix.length)));}
+        catch{startupReceipts[i].push(null);}
       }
       const dropPrefix='[BrowserPort fixture] dropped PCM ';
       if(dropProbe&&m.text().startsWith(dropPrefix)&&droppedPcm[i].length<1)
@@ -1842,14 +1950,14 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
     const previousGrant=previousControl.list.sources[0];previousControl.ws.close();
     await a.bringToFront();
     const [oldVideo,bv,oldAudio,bw]=await dualEvidence(t,address,null,'original candidate A and independent B',
-      handoffClockProbe?fingerprintReference:null);
+      handoffClockProbe?rateReference:null);
     t.diagnostic('Candidate handoff: original A/B Watches bound');
     assert.equal(oldVideo.source.generation,previousGrant.generation);
     assert.equal(oldVideo.source.youtubePageVideoId,fixtureVideoIds[0]);
     assert.equal(oldAudio.source.mediaIdentity,oldVideo.source.mediaIdentity);
     const bTime=await b.$eval('video',v=>v.currentTime);
     function correctB(raw){
-      if(handoffClockProbe)return fixturePacketMatches(raw,2,fingerprintReference[1]);
+      if(handoffClockProbe)return fixturePacketMatches(raw,2,rateReference[1]);
       const evidence=pcmEvidence(raw,2);
       return !!evidence&&Math.abs(evidence.hz-880)<100;
     }
@@ -1918,7 +2026,7 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
         oldVideo.drain();oldAudio.drain();
         await Promise.all([
           until(()=>oldVideo.drain().some(raw=>videoEvidence(raw,1)),label+' fresh A keyframe'),
-          until(()=>oldAudio.drain().some(raw=>fixturePacketMatches(raw,1,fingerprintReference[0])),label+' fresh A PCM')
+          until(()=>oldAudio.drain().some(raw=>fixturePacketMatches(raw,1,rateReference[0])),label+' fresh A PCM')
         ]);
         const c=await controls(address);
         try{
@@ -2048,9 +2156,9 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
     await a.bringToFront();
     await wait(800);
     const [av,bv,aw,bw]=await dualEvidence(t,address,null,'canonical synthetic A and loopback B',
-      canonicalWaveformProbe?fingerprintReference:null);
+      canonicalWaveformProbe?rateReference:null);
     const correctPcm=(raw,player)=>canonicalWaveformProbe
-      ? fixturePacketMatches(raw,player,fingerprintReference[player-1])
+      ? fixturePacketMatches(raw,player,rateReference[player-1])
       : Boolean(pcmEvidence(raw,player));
     assert.equal(av.source.youtubePageVideoId,fixtureVideoIds[0]);
     assert.equal(bv.source.youtubePageVideoId,undefined);
@@ -2908,7 +3016,7 @@ test(assignmentGrantProbe ? 'real Chrome one-click assignment and ordinary local
         }
       }else await until(async()=> (await sourceList(address,'audio')).sources.length===2,label+' A/B audio sources');
       [...retirements,...clockFaults].forEach(x=>x.length=0);
-      await measureFixedAudio(t,address,label,focus,fingerprintReference);
+      await measureFixedAudio(t,address,label,focus,fingerprintReference,rateReference);
       t.diagnostic(label+' retirements (A/B): '+JSON.stringify(retirements));
       t.diagnostic(label+' clock fault path/category/discard evidence (A/B): '+JSON.stringify(clockFaults));
     }

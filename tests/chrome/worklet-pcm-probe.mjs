@@ -118,13 +118,14 @@ export function stageWorkletProbe(source){
   return code;
 }
 
-export function fixedWaveformMeter(reference){
+export function fixedWaveformMeter(reference,samplesPerSecond=48000){
+  assert.ok([44100,48000].includes(samplesPerSecond));
+  const twoMs=Math.ceil(samplesPerSecond*0.002);
   let anchor=null,framesSeen=0,packets=0,checked=0,failed=0,minimum=1;
   let firstFault=null,lastFault=null,lastRelocationPacket=-Infinity,relocationAttempts=0,
     relocationMatches=0,unlocatedFaults=0,recoveredRuns=0,wasFault=false;
   let firstOffset=null,lastOffset=null,minOffset=Infinity,maxOffset=-Infinity;
   let minDisplacement=Infinity,maxDisplacement=-Infinity;
-  const samplesPerSecond=48000;
   // At most 1 bounded relocalization per ~second within a fault run,
   // plus the first faulty packet of a new run. Hard cap protects the
   // test's browser/event-loop cadence even with alternating good/bad PCM.
@@ -154,7 +155,7 @@ export function fixedWaveformMeter(reference){
       peaks.sort((a,b)=>b.correlation-a.correlation);
       const best=peaks[0];
       if(best&&best.correlation>=0.68){
-        const alternative=peaks.find(p=>Math.abs(p.index-best.index)>=96);
+        const alternative=peaks.find(p=>Math.abs(p.index-best.index)>=twoMs);
         const margin=best.correlation-Math.max(0,alternative?.correlation??0);
         if(margin>=0.08)return {...best,margin};
       }
@@ -165,7 +166,7 @@ export function fixedWaveformMeter(reference){
       raw.writeInt16LE(Math.round(Math.max(-1,Math.min(32767/32768,samples[i]))*32768),i/2);
     }
     return locateFixtureFrame(reference,{rate:samplesPerSecond,frames:samples.length,
-      position,timestamp:Math.round(position*1e6),samples:raw.toString('base64')});
+      position,timestamp:Math.round(position*1e6),samples:raw.toString('base64')},samplesPerSecond);
   }
   function recordOffset(index,expected,position){
     const offset=index-Math.round(position*samplesPerSecond);
@@ -217,8 +218,8 @@ export function fixedWaveformMeter(reference){
       verified:anchor!==null&&failed===0&&checked===packets,
       offsets:firstOffset===null?null:{firstSamples:firstOffset,lastSamples:lastOffset,
         minSamples:minOffset,maxSamples:maxOffset,minDisplacement,maxDisplacement,
-        spanSamples:maxOffset-minOffset,stable:maxOffset-minOffset<=96,
-        absoluteAligned:Math.max(Math.abs(minOffset),Math.abs(maxOffset))<=96},
+        spanSamples:maxOffset-minOffset,stable:maxOffset-minOffset<=twoMs,
+        absoluteAligned:Math.max(Math.abs(minOffset),Math.abs(maxOffset))<=twoMs},
       faults:{relocationAttempts,relocationMatches,unlocatedFaults,recoveredRuns,
         first:firstFault,last:lastFault}})
   };

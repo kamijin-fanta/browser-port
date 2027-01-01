@@ -5,10 +5,9 @@ const STRIDE=4;
 const SEARCH_SECONDS=0.6;
 const MIN_CORRELATION=0.68;
 const MIN_MARGIN=0.08;
-const SEPARATE=96; // two milliseconds; ignore neighboring peaks
 
-function decodeFrame(frame){
-  if(!frame||frame.rate!==RATE||!Number.isFinite(frame.position)
+function decodeFrame(frame,rate){
+  if(!frame||frame.rate!==rate||!Number.isFinite(frame.position)
     ||frame.position<0||!Number.isSafeInteger(frame.timestamp)
     ||!Number.isInteger(frame.frames)||frame.frames<512||frame.frames>8192
     ||typeof frame.samples!=='string') return null;
@@ -26,12 +25,15 @@ function decodeFrame(frame){
 // Search the currentTime neighborhood without assuming timestamp correctness.
 // Correlation is normalized and mean-subtracted. Reject weak or ambiguous
 // peaks and refine the best coarse sample rather than treating a bin as exact.
-export function locateFixtureFrame(reference,frame){
-  const data=decodeFrame(frame);
+export function locateFixtureFrame(reference,frame,referenceRate=RATE){
+  if(![44100,RATE].includes(referenceRate))return null;
+  const data=decodeFrame(frame,referenceRate);
+  const separate=Math.ceil(referenceRate*0.002); // two milliseconds
+
   if(!data||!(reference instanceof Float32Array)) return null;
   const {centered,energy,n}=data;
-  const lo=Math.max(0,Math.floor((frame.position-SEARCH_SECONDS)*RATE));
-  const hi=Math.min(reference.length-(n-1)*STRIDE-1,Math.ceil((frame.position+SEARCH_SECONDS)*RATE));
+  const lo=Math.max(0,Math.floor((frame.position-SEARCH_SECONDS)*referenceRate));
+  const hi=Math.min(reference.length-(n-1)*STRIDE-1,Math.ceil((frame.position+SEARCH_SECONDS)*referenceRate));
   if(hi<lo) return null;
   function score(start){
     let sum=0,squares=0,dot=0;
@@ -56,13 +58,13 @@ export function locateFixtureFrame(reference,frame){
   }
   let alternative=0;
   for(const point of coarse){
-    if(Math.abs(point.index-best.index)<SEPARATE) continue;
+    if(Math.abs(point.index-best.index)<separate) continue;
     // Verify separation using the same sub-bin refinement around each
     // plausible competitor, so one coarse alignment doesn't hide ambiguity.
     alternative=Math.max(alternative,point.correlation);
     if(point.correlation<MIN_CORRELATION-0.25) continue;
     for(let i=Math.max(lo,point.index-STRIDE+1);i<=Math.min(hi,point.index+STRIDE-1);i++){
-      if(Math.abs(i-best.index)>=SEPARATE) alternative=Math.max(alternative,score(i));
+      if(Math.abs(i-best.index)>=separate) alternative=Math.max(alternative,score(i));
     }
   }
   const margin=best.correlation-alternative;
