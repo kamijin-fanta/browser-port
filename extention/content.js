@@ -2494,9 +2494,23 @@ if (!window.__BrowserPort_listener) {
     else if (pending.crossing) {
       if (!second.exactChromeGeometry || Math.abs(second.residualUs) > second.bound
         || Math.abs(second.residualUs - pending.priorResidual) > 500) return false;
-    } else if (Math.abs(second.residualUs) > anchorTolerance
-      || (pending.extended
-        && Math.abs(second.residualUs - pending.priorResidual) > anchorTolerance)) return false;
+    } else {
+      // A small already-accepted negative bias must not become more
+      // restrictive than the existing negative-bias return above when
+      // both adjacent errors are *smaller*. Real 1024/48k Chrome PCM
+      // returned from +7699us to -534us (prior -468us, delta -66us).
+      // Keep the 500us return-to-prior limit and both 40% excursion caps.
+      // Only an already-admissible negative prior within 500us can use
+      // this case, and the final residual stays within the ordinary
+      // strict clock envelope. No re-anchor or accumulated drift.
+      const smallNegativeBiasReturn = pending.extended && second.exactChromeGeometry
+        && pending.priorResidual < 0 && pending.priorResidual >= -anchorTolerance
+        && second.residualUs < 0 && Math.abs(second.residualUs) <= second.strict
+        && Math.abs(second.residualUs - pending.priorResidual) <= anchorTolerance;
+      if ((Math.abs(second.residualUs) > anchorTolerance && !smallNegativeBiasReturn)
+        || (pending.extended
+          && Math.abs(second.residualUs - pending.priorResidual) > anchorTolerance)) return false;
+    }
     // Commit both real packets together, in source order, at the original
     // sample positions. No synthetic samples, provisional sends or new anchor.
     c.minStepUs = second.minStepUs;

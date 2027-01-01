@@ -810,6 +810,78 @@ test('observed 8ms Chrome excursion holds actual PCM until a tightly compensated
   assert.deepEqual(watch(smaller),['start','stop'],'previous smaller frame limits all subsequent holds');
 });
 
+test('small negative clock bias can return across the absolute 500us boundary without re-anchoring', () => {
+  // Actual candidate browsing CI: residual -468us, then +7699us and
+  // -534us. All three waveform landmarks were contiguous, with zero
+  // reported discard delta; both adjacent errors are below 40%.
+  const rate=48000,frames=1024,step=frames*1e6/rate;
+  const start=(prior=-468)=>{
+    const f=scopedFixture();f.enable();f.trackClockFixture();f.trackDiscards(7);
+    f.packet(rate,frames,1_000_000);f.tab.currentTime=8+frames/rate;
+    f.packet(rate,frames,Math.round(1e6+step+prior));return f;
+  };
+  const late=1_050_366,returned=1_063_466;
+  const emit=(f,i,t,n=frames,r=rate)=>{
+    f.tab.currentTime=8+i*frames/rate;f.packet(r,n,t,i);
+  };
+  const pcm=f=>f.count.filter(m=>m.type==='pcm');
+  const watch=f=>f.count.filter(m=>m.state==='start'||m.state==='stop').map(m=>m.state);
+  const good=start();emit(good,2,late);
+  assert.equal(pcm(good).length,2,'hold suspect actual PCM');
+  assert.deepEqual(watch(good),['start']);
+  good.tick(13.1);emit(good,3,returned);
+  assert.deepEqual(watch(good),['start']);
+  assert.deepEqual(pcm(good).map(m=>m.positionUs),Array.from({length:4},(_,i)=>Math.round(8e6+i*step)));
+  assert.deepEqual(pcm(good).map(m=>m.firstSample),[0,0,2,3]);
+  emit(good,4,1_084_799);good.tick(100);good.runTimers();
+  assert.equal(pcm(good).at(-1).positionUs,Math.round(8e6+4*step));
+  assert.deepEqual(watch(good),['start']);
+
+  // The original prior anchor remains binding. Over 500us return
+  // displacement, source/reader/geometry changes or real loss retire.
+  for(const [name,modify,next,n,r] of [
+    ['return displacement >500us',()=>{},1_063_000],
+    ['whole buffer missing',()=>{},1_084_799],
+    ['no compensation',()=>{},1_071_699],
+    ['duplicate',()=>{},late],
+    ['backward',()=>{},late-1],
+    ['discarded',f=>f.updateTrackDiscards(8),returned],
+    ['discard stat lost',f=>f.updateTrackDiscards(undefined),returned],
+    ['processor replaced',f=>f.trackDiscards(7),returned],
+    ['reader replaced',f=>f.replaceReader(),returned],
+    ['deadline elapsed',f=>f.tick(100),returned],
+    ['changed geometry',()=>{},returned,1536],
+    ['changed rate',()=>{},returned,frames,44100],
+  ]){
+    const f=start();emit(f,2,late);assert.equal(pcm(f).length,2,name);
+    modify(f);emit(f,3,next,n,r);
+    assert.deepEqual(watch(f),['start','stop'],name);
+    assert.equal(pcm(f).length,3,name);
+  }
+  // Isolate the prior-displacement limit with both intervals inside
+  // the 40% cap, rather than relying on an over-limit adjacent step.
+  const drift=start();emit(drift,2,1_049_900);
+  assert.equal(pcm(drift).length,2);
+  emit(drift,3,1_063_000);
+  assert.deepEqual(watch(drift),['start','stop']);
+  // A successive extended excursion cannot use the new case to ratchet
+  // the small prior bias toward the ordinary cumulative limit.
+  const repeated=start();emit(repeated,2,late);emit(repeated,3,returned);
+  assert.deepEqual(watch(repeated),['start']);
+  emit(repeated,4,1_093_001);
+  assert.deepEqual(watch(repeated),['start','stop']);
+  // A zero or positive prior cannot use the negative-bias case and
+  // cannot move the original sample anchor by more than 500us.
+  for(const prior of [0,200]){
+    const f=start(prior);emit(f,2,late);assert.equal(pcm(f).length,2);
+    emit(f,3,returned);assert.deepEqual(watch(f),['start','stop']);
+  }
+  const revised=start();emit(revised,2,late);revised.replaceRevision();
+  revised.tick(201);revised.runTimers();emit(revised,3,returned);
+  assert.deepEqual(watch(revised),['start','stop','start']);
+  assert.equal(pcm(revised).length,3);
+});
+
 test('Chrome crossing the fixed anchor only publishes a tightly returned pair', () => {
   // Chrome 160 candidate browsing: prior residual -4.699ms,
   // +5.366ms interval gives +0.667ms residual, then -5.432ms gives
